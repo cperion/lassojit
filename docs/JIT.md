@@ -160,7 +160,7 @@ Every HIR variable holds one dynamic value:
 |-----------|----------------------------------------------------------------------------|
 | `nil`     |                                                                            |
 | `false`, `true` | booleans. `nil` and `false` are **falsy**; every other value is truthy |
-| int       | 32-bit signed integer                                                      |
+| int       | 63-bit signed integer                                                      |
 | double    | IEEE-754 64-bit                                                            |
 | cptr      | raw C pointer                                                              |
 | closure   | a function prototype plus its captured upvalues                            |

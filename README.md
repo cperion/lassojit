@@ -1,0 +1,99 @@
+# lassojit
+
+A small, complete implementation of [`docs/architecture/JIT.md`](../docs/architecture/JIT.md): one
+partial evaluator, lazy basic block versioning over the interpreter's blocks, fusion of version cycles,
+and copy-and-patch native code.
+
+Linux x86-64, GCC, objdump, pkg-config, Lua 5.4 and its development headers.
+From the repository root:
+
+```sh
+lua poc/lassojit.lua                         # every example, fusion off and on, checked against the reference
+lua poc/lassojit.lua fib sum                 # only these examples
+lua poc/lassojit.lua fib --dump              # also print each native unit: stencils, offsets and operands
+lua poc/lassojit.lua compile fib fib.img     # write an example's image
+lua poc/lassojit.lua run fib.img 0 30 0      # run an image: main(n, f, k)
+make -j -C poc/native                        # build the native backend, the bundle and the executable
+```
+
+The first run builds the native backend with your GCC (`native/build.lua`) into `build/lassojit/`, and
+rebuilds it only when its sources change. `CC`, `OBJDUMP` and `LUA_PC` (the Lua pkg-config module,
+e.g. `lua5.4`) choose the tools. Use the same Lua version to build and run.
+
+### Two ways to ship
+
+`bundle.lua` (run by `make`) writes lassojit in one piece, two ways. Both take the same commands.
+
+- `build/lassojit/lassojit.lua` (`lua poc/bundle.lua [output]`): every module and the C sources in one
+  Lua file. Copy it anywhere with Lua 5.4; its first run builds the native backend with the user's GCC
+  into `~/.cache/lassojit/<hash>/`.
+- `build/lassojit/lassojit` (`lua poc/bundle.lua --exe [output]`): an executable. Lua, the native
+  runtime (`native/main.c`, `native/native.c`) and the stencils are built in; it only needs the Lua
+  shared library.
+
+```sh
+build/lassojit/lassojit compile all all.img
+build/lassojit/lassojit run all.img 100000 22 1000
+```
+
+## Reading order
+
+The modules follow the pipeline. Each starts with what it does and the section of `JIT.md` it implements.
+
+| Module | What it is |
+|---|---|
+| `lassojit.lua` | The driver: compile, load, run each example with fusion off and on, check the result. |
+| `programs.lua` | The example programs, written in HIR. |
+| `hir.lua` | The HIR: statements, one meaning per operation, run-time values, shapes, cell names. |
+| `reference.lua` | The concrete binding: a plain interpreter. Every result is checked against it. |
+| `vm.lua` | The stack VM: registers, frames, the cache ring, and `INTERP`, the VM written in HIR. |
+| `pe.lua` | The partial evaluator: values and locations, knowledge, memory, materialization. |
+| `lower.lua` | HIR to LIR: liveness and stack scheduling. |
+| `image.lua` | Compiling a program into its bytecode image, and loading it back. |
+| `context.lua` | Contexts: entering a block, leaving it at an exit, keys, generalization. |
+| `lbbv.lua` | Versions: PE of `INTERP`'s blocks under contexts, lazy linking, the run loop. |
+| `fusion.lua` | Cycles of versions: the component stack, Patricia dispatch, fused regions. |
+| `native/` | The copy-and-patch backend (below). |
+| `util.lua` | Small table helpers. |
+| `bundle.lua` | Writes all of the above as one Lua file, or as an executable. |
+
+A good first read is `hir.lua`, then `reference.lua` (the meaning of everything), then `vm.lua`
+(what the JIT specializes), then `pe.lua`.
+
+## The image
+
+`image.lua` compiles the program once (PE, then lowering to stack LIR) into a bytecode image. Everything
+after that runs from the image: varint operands, structure as `if`/`else`/`end` and
+`loop`/`block`/`end` markers, `ip` = position in the image.
+
+## The native backend
+
+`native/build.lua` runs the steps below; `native/files.lua` says from which sources and where, and
+`native/runtime.lua` loads what they built (the executable has both linked in).
+`native/generate.lua` emits C functions with the System V integer argument sequence
+`S, F, M, r0, r1, r2` (`rdi, rsi, rdx, rcx, r8, r9`): the state, the running
+frame, the top of the data stack and the registers. An operand is a register,
+a frame cell (`F`-relative), a data stack cell (`M`-relative) or a global cell
+(`S`-relative). `native/extract.lua` reads the ELF relocations and, with instruction
+boundaries from `objdump`, lays each stencil out so the common path falls
+through: branches to a `jmp NEXT/TARGET` trampoline go straight to the
+continuation, `jcc L; jmp K; L:` becomes `j!cc K`, and the trailing `NEXT` jump
+is removed. Set `OBJDUMP` to use another objdump.
+To inspect an unpatched register addition (`r0 = r1 + r2`):
+
+```sh
+objdump -dr -j .text.st_add012 build/lassojit/stencils.o
+```
+
+`native/backend.lua` maps `r0..r2` to argument positions, cells `L<k>` and `S<j>` to
+`F+k` and `M+j`, and residual temporaries and constants to global cells. `F` and
+`M` only move at the end of a unit (`bump`); a unit that reaches past its frame or
+above `M` first makes room (`ensure`). It patches branches and places arithmetic
+slow paths after the region. Every member of a fused component has a native entry
+in the same image, and internal edges jump directly to those labels. Dynamic edges
+use Patricia splits with exact leaves. `native/native.c` maps the bytes writable,
+then executable. Only use trusted stencil files and HIR; this is not a sandbox.
+
+The runtime keeps boxed values and objects for the lifetime of a run. Slow
+numeric operations use the Lua C API. A scalar result or dynamic exit value
+returns to Lua; guest registers and heap references stay in the native state.

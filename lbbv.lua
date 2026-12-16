@@ -54,7 +54,20 @@ local function compile_version(J, node, c)
     if id == vm.HEADER then id = assert(address[S.env.ip.const], "invalid dispatch address") end
     local n = nodes[id]
     if n.st.inputs then pe.bind_inputs(S, n.st.inputs) end
-    if hir.MEANING[n.op] then pe.data(S, n.st); id = n.next
+    local promoted = n.op == "promote" and pe.promotion(S, n.st)
+    if promoted then
+      -- promote a run-time word into the context: the version ends with a dynamic exit carrying it,
+      -- and the next version, which starts at this statement, knows it (like `ip` after a return)
+      local ip, k = S.env.ip.const, -n.st[3][2]
+      local t = context.cached_top(S)
+      local moves, x, facts = context.leave(S, { live = live[ip], map = vm.ring(t) }, promoted)
+      local word = hir.temp()
+      pe.emit(S, { "load", word, x, n.st[4] })
+      exits[#exits + 1] = { node = id, ctx = facts(ip, t), dynamic = { at = "S" .. -k .. ">" .. n.st[4] } }
+      for _, m in ipairs(moves) do S.out[#S.out + 1] = m end
+      pe.emit(S, { "exit", #exits, word })
+      break
+    elseif hir.MEANING[n.op] then pe.data(S, n.st); id = n.next
     elseif n.op == "if" then
       local cv = pe.read(S, n.cond)
       if cv.const ~= nil or cv.base then id = (cv.base or alu.truth(cv.const)) and n.t or n.e
@@ -75,22 +88,6 @@ local function compile_version(J, node, c)
         local kind = pe.kind_of(S, cv)
         pe.emit(S, { "if", cond, cat(moves, { { "exit", #exits - 1 } }), cat(moves, { { "exit", #exits } }),
                      after = {}, inputs = kind and { [cond] = kind } })
-        break
-      end
-    elseif n.op == "promote" then
-      -- promote a run-time value into the context: the version ends with a dynamic exit carrying it,
-      -- and the next version knows it (like `ip` after a return)
-      local ip, k = S.env.ip.const, n.st[2]
-      local v = pe.read(S, memory.name("M", S.env.M.offset - k))
-      if v.base or (v.id and S.env[memory.place(v.id, hir.SHAPE)]) then id = n.next
-      else
-        local t = context.cached_top(S)
-        local moves, x, facts = context.leave(S, { live = live[ip], map = vm.ring(t) }, v)
-        local sh = hir.temp()
-        pe.emit(S, hir.shape(sh, x))
-        exits[#exits + 1] = { node = n.next, ctx = facts(ip, t), dynamic = { at = "S" .. -k .. ">" .. hir.SHAPE } }
-        for _, m in ipairs(moves) do S.out[#S.out + 1] = m end
-        pe.emit(S, { "exit", #exits, sh })
         break
       end
     elseif n.op == "dispatch" then S.env.ip = pe.read(S, n.st[2]); id = vm.HEADER

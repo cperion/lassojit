@@ -361,6 +361,15 @@ function partial.load(S, o, i)
   return result(function(h) return { "load", h, x, y } end, {
     kind = (i.const == SHAPE or i.const == LEN) and INT or nil, at = o.id and off and { o.id, off } or nil })
 end
+-- Where nothing is promoted, a promotion is the load.
+function partial.promote(S, o, i) return partial.load(S, o, i) end
+-- The object whose word a `promote` statement asks for, when the word is not yet known: the version
+-- must end there (lbbv.lua). Nil when it is known, or in an object PE follows.
+function pe.promotion(S, st)
+  local x = partial.read(S, st[3])
+  if x.base or (x.id and S.env[place(x.id, st[4])]) then return nil end
+  return x
+end
 -- A store through a pointer PE did not allocate is written through. Another such pointer may be the
 -- same object, and two offsets that are not both numbers may be the same word: what PE knows of such
 -- words no longer holds. An index known not to be negative is not a header word.

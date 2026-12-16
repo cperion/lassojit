@@ -93,6 +93,10 @@ hir.MEANING = {
   alloc = function(h, n) h.write(n[2], h.alloc(h.read(n[3]))) end,
   load  = function(h, n) h.write(n[2], h.load(h.read(n[3]), h.read(n[4]))) end,
   store = function(h, n) h.store(h.read(n[2]), h.read(n[3]), h.read(n[4])) end,
+  -- promote dst x off: dst = load x off, and the word is made known to what follows. Concretely it is
+  -- the load; the partial evaluator, finding the word unknown, ends the version with an exit that
+  -- carries it, and the next version starts here knowing it (lbbv.lua).
+  promote = function(h, n) h.write(n[2], h.promote(h.read(n[3]), h.read(n[4]))) end,
   -- a constant table: kget dst name i [j]  is  SHAPES[name][i][j]
   kget  = function(h, n) h.write(n[2], h.kget(n[3], h.read(n[4]), n[5] and h.read(n[5]))) end,
   -- the VM's pointers move at a boundary; room on a stack is a matter of the unit that uses it
@@ -113,7 +117,7 @@ hir.MEANING = {
 
 -- The variables a statement writes.
 local WRITES_FIRST = { const = true, mov = true, kget = true, call = true, anew = true, alen = true,
-  aget = true, alloc = true, load = true, tag = true, tnew = true, tmeta = true, tget = true, fref = true }
+  aget = true, alloc = true, load = true, promote = true, tag = true, tnew = true, tmeta = true, tget = true, fref = true }
 function hir.defs(st)
   local op = st[1]
   if op == "bin" then return { st[3] } end

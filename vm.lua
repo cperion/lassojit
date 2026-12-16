@@ -113,7 +113,7 @@ function vm.INTERP(code)
     if p == "add" then
       -- a table's metatable goes on the stack, is checked, and its @add is called with (a, b)
       local hook = cat({ { "load", "x", at(2), META } }, PUSH "x",
-        checked({ is_test(hir.TABLE, 1) }, cat({ { "promote", 1, "shape" }, { "load", "sh", at(1), SHAPE },
+        checked({ is_test(hir.TABLE, 1) }, cat({ { "promote", "sh", at(1), SHAPE },
           { "kget", "hi", "slots", "sh", hir.SYM_ADD }, { "bin", "le", "c", 0, "hi" },
           { "if", "c", cat({ { "load", "hk", at(1), "hi" } }, DROP(1), call_to("hk", i.next)),
             { { "halt", ERR_TYPE } } } })))
@@ -129,7 +129,7 @@ function vm.INTERP(code)
   end
   -- a field access promotes the table's shape: with it known, the field's slot is a constant
   local function field(k, key, found, missing)
-    return checked({ is_test(hir.TABLE, k) }, cat({ { "promote", k, "shape" }, { "load", "sh", at(k), SHAPE },
+    return checked({ is_test(hir.TABLE, k) }, cat({ { "promote", "sh", at(k), SHAPE },
       { "kget", "ix", "slots", "sh", key }, { "bin", "le", "c", 0, "ix" }, { "if", "c", found, missing } }))
   end
   local function read_word(i)

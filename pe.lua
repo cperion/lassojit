@@ -606,11 +606,12 @@ local function run(S, list, loops, exits)
       emit(S, { "exit", st[2], value })
       return true
     elseif op == "halt" or op == "ret" then emit(S, { op, operand(S, partial.read(S, st[2])) }); return true
-    elseif op == "call" then
+    elseif op == "call" or op == "calli" then
       local a = {}
       for i, x in ipairs(st[4]) do a[i] = operand(S, partial.read(S, x)) end
+      local f = op == "calli" and operand(S, partial.read(S, st[3])) or st[3]
       for k in pairs(S.env) do if place_of(k) then S.env[k] = nil end end   -- the callee may store anywhere
-      partial.write(S, st[2], result(function(h) return { "call", h, st[3], a } end))
+      partial.write(S, st[2], result(function(h) return { op, h, f, a } end))
     elseif op == "tail" then
       local a = {}
       for i, x in ipairs(st[3]) do a[i] = operand(S, partial.read(S, x)) end

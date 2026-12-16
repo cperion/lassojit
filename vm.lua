@@ -107,21 +107,6 @@ function vm.INTERP(code)
   local function binary(p, i)
     return produce(i, 2, function(d) return { { "bin", p, d, at(2), at(1) } } end)
   end
-  local function arith(p, i)
-    local op = binary(p, i)
-    local other = op
-    if p == "add" then
-      -- a table's metatable goes on the stack, is checked, and its @add is called with (a, b)
-      local hook = cat({ { "load", "x", at(2), META } }, PUSH "x",
-        checked({ is_test(hir.TABLE, 1) }, cat({ { "promote", "sh", at(1), SHAPE },
-          { "kget", "hi", "slots", "sh", hir.SYM_ADD }, { "bin", "le", "c", 0, "hi" },
-          { "if", "c", cat({ { "load", "hk", at(1), "hi" } }, DROP(1), call_to("hk", i.next)),
-            { { "halt", ERR_TYPE } } } })))
-      other = cat(hir.has_tag("c", at(2), hir.TABLE), { { "if", "c", hook, op } })
-    end
-    return cat(hir.has_tag("c", at(2), hir.INT), { { "if", "c",
-      cat(hir.has_tag("c", at(1), hir.INT), { { "if", "c", op, op } }), other } })
-  end
   local function read_word(i)
     return produce(i, 2, function(d) return { { "load", d, at(2), at(1) } } end)
   end
@@ -138,11 +123,7 @@ function vm.INTERP(code)
       return l
     end,
     bin = function(i)
-      local p = i[2]
-      if p == "add" or p == "sub" or p == "mul" then return arith(p, i) end
-      if p == "mod" then return checked({ is_test(hir.INT, 2), is_test(hir.INT, 1),
-        { pre = { { "bin", "ne", "c", at(1), 0 } }, c = "c", err = ERR_ZERO } }, binary(p, i)) end
-      return binary(p, i)
+      return binary(i[2], i)
     end,
     tag = function(i) return produce(i, 1, function(d) return { { "tag", d, at(1) } } end) end,
     load = read_word,
@@ -156,6 +137,8 @@ function vm.INTERP(code)
       return produce(i, k, function(d) return { { "kget", d, i[2], at(k), k == 2 and at(1) or nil } } end)
     end,
     call = function(i) return call_to(i[2], i.next) end,
+    -- the function is on top of the stack, above its arguments
+    calli = function(i) return cat({ { "mov", "hk", at(1) } }, DROP(1), call_to("hk", i.next)) end,
     tail = function(i) return cat(clear_frame(), { { "dispatch", i[2] } }) end,
     ret = function()                             -- the callee's frame is gone with its cells
       local l = { { "bin", "sub", "F", "F", W }, { "load", "ip", "F", NLOC }, { "store", "F", NLOC, 0 } }

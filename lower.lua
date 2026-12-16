@@ -29,6 +29,11 @@ local function form(st)
   if op == "exit" then return { ops = { st[3] }, barrier = true } end
   if op == "halt" or op == "ret" then return { ops = { st[2] }, barrier = true } end
   if op == "call" then return { ops = st[4], dst = st[2] } end
+  if op == "calli" then
+    local ops = copy(st[4])
+    ops[#ops + 1] = st[3]                        -- the function is on top
+    return { ops = ops, dst = st[2] }
+  end
   if op == "tail" then return { ops = st[3], barrier = true } end
   if op == "promote" then return { ops = { st[3] }, dst = st[2] } end
   if op == "kget" then return { ops = { st[4], st[5] }, dst = st[2] } end
@@ -191,15 +196,14 @@ local function lower(body, slot, exit_live)
       elseif op == "kget" then ins = put(op, st[3])
       elseif op == "fref" then put("push", st[3]).symbol = true
       elseif op == "call" then put(op, st[3]).symbol = true
+      elseif op == "calli" then put(op)
       elseif op == "tail" then put(op, st[2]).symbol = true
       elseif op ~= "const" and op ~= "mov" then ins = put(op) end
-      -- An operation whose result goes into a variable writes it there (`to`). An `add` may call its
-      -- hook instead: its result comes back on the stack, at the next instruction, which pops it.
+      -- An operation whose result goes into a variable writes it there (`to`).
       if f.dst then
         if keep[i] then stack[#stack + 1] = f.dst
         elseif ins then
           ins.to = slot(f.dst)
-          if op == "bin" and st[2] == "add" then put("pop", slot(f.dst)).returned = true end
         else put("pop", slot(f.dst)) end
       end
       if inputs and code[start] then code[start].inputs = inputs end

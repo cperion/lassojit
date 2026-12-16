@@ -7,11 +7,6 @@ local expand = require "expand"
 local META = hir.META
 local SHAPES = hir.SHAPES
 
--- the @add hook of a metatable: the function a table's `@add` field names
-local function hook(meta)
-  local i = SHAPES.slots[meta[hir.SHAPE]][hir.SYM_ADD]
-  return i >= 0 and meta[i] or 0
-end
 local expanded = setmetatable({}, { __mode = "k" })   -- body -> its HIR over the primitives
 
 local reference = {}
@@ -35,13 +30,7 @@ function reference.call(prog, name, args)
       kget = function(name, i, j) local row = SHAPES[name][i]; if j then return row[j] end return row end,
       fref = function(fname) return fname end,
     }
-    -- `+` on a table calls its metatable's @add hook with both operands
-    h.prim = function(p, a, b)
-      if p == "add" and hir.tag(a) == hir.TABLE then
-        return reference.call(prog, hook(a[META]), { a, b })
-      end
-      return hir.PRIM[p](a, b)
-    end
+    h.prim = function(p, a, b) return hir.PRIM[p](a, b) end
 
     -- Run a list. Returns how it ended: "break"/"cont" with a depth, "ret" with a value, or "tail".
     local function exec(list)
@@ -65,6 +54,12 @@ function reference.call(prog, name, args)
           local a = {}
           for i, x in ipairs(st[4]) do a[i] = h.read(x) end
           local r, halted = reference.call(prog, st[3], a)
+          if halted then return "halt", r end
+          env[st[2]] = r
+        elseif op == "calli" then
+          local a = {}
+          for i, x in ipairs(st[4]) do a[i] = h.read(x) end
+          local r, halted = reference.call(prog, h.read(st[3]), a)
           if halted then return "halt", r end
           env[st[2]] = r
         elseif op == "tail" then

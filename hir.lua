@@ -7,6 +7,7 @@
 --   { "if", c, then_list, else_list }   { "loop", body }   { "block", body }
 --   { "break", depth }   { "cont", depth }   { "ret", x }   { "halt", x }
 --   { "call", dst, function_name, { args } }   { "tail", function_name, { args } }
+--   { "calli", dst, f, { args } }               a call of the function a variable holds (`fref`)
 --
 -- Every data operation has one meaning, written once against a binding `h` (MEANING below). The
 -- concrete binding (reference.lua) runs it on values; the partial binding (pe.lua) runs it on
@@ -110,7 +111,7 @@ hir.MEANING = {
 }
 
 -- The variables a statement writes.
-local WRITES_FIRST = { const = true, mov = true, kget = true, call = true, alloc = true, load = true,
+local WRITES_FIRST = { const = true, mov = true, kget = true, call = true, calli = true, alloc = true, load = true,
   promote = true, tag = true, fref = true }
 function hir.defs(st)
   local op = st[1]

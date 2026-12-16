@@ -34,6 +34,23 @@ local function cat(...)
   return l
 end
 
+-- a + b: a table on the left calls its metatable's @add hook with both operands; its result is the sum
+local function add(st)
+  local dst, a, b = st[3], st[4], st[5]
+  local bad = { { "halt", hir.ERR_TYPE } }
+  local hook = cat({ { "load", "_m", a, META } },
+    is("_m", hir.TABLE, cat(slot("_m", hir.SYM_ADD), { { "bin", "le", "_c", 0, "_x" },
+      { "if", "_c", { { "load", "_f", "_m", "_x" }, { "calli", dst, "_f", { a, b } } }, bad } })))
+  return { { "tag", "_c", a }, { "bin", "eq", "_c", "_c", hir.TABLE }, { "if", "_c", hook, { st } } }
+end
+-- a % b: two integers, and a divisor that is not zero
+local function mod(st)
+  local dst, a, b = st[3], st[4], st[5]
+  return is(a, hir.INT, is(b, hir.INT, { { "bin", "ne", "_c", b, 0 },
+    { "if", "_c", { st }, { { "halt", hir.ERR_ZERO } } } }))
+end
+local prims = { add = add, mod = mod }
+
 local library = {
   anew = function(st)                            -- anew dst n
     local dst, n = st[2], st[3]
@@ -76,6 +93,8 @@ function expand.list(list)
     local op = st[1]
     if library[op] then
       for _, s in ipairs(library[op](st)) do out[#out + 1] = s end
+    elseif op == "bin" and prims[st[2]] then
+      for _, s in ipairs(prims[st[2]](st)) do out[#out + 1] = s end
     elseif op == "if" then
       local copy = { op, st[2], expand.list(st[3]), expand.list(st[4]) }
       for k, v in pairs(st) do if type(k) ~= "number" then copy[k] = v end end

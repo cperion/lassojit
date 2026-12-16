@@ -55,7 +55,7 @@ function image.compile(prog, order)
 end
 
 local OPS = { "pushl", "pushi", "pushf", "pushfn", "pop", "perm", "tag", "load", "store", "alloc", "promote",
-  "kget slots", "kget count", "kget successor", "call", "tail", "ret", "halt",
+  "kget slots", "kget count", "kget successor", "call", "calli", "tail", "ret", "halt",
   "if", "else", "end", "loop", "block", "break", "cont" }
 for _, p in ipairs(util.sorted_keys(hir.PRIM)) do OPS[#OPS + 1] = "bin " .. p end
 local OPCODE = {}

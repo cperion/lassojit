@@ -1,4 +1,4 @@
--- Regression tests, under LuaJIT:  luajit test.lua
+-- Regression tests:  lua test.lua
 --
 -- 1. alu.lua against test/golden.lua: every operation on every pair of edge values, computed
 --    independently with Lua 5.4 (tools/golden.lua).

@@ -1,4 +1,4 @@
-// The runtime: plain C, no Lua API. LuaJIT's FFI calls these functions, and the stencils call the
+// The runtime: plain C, no Lua API (luart.c is the Lua module over it). The stencils call the
 // helpers in State. A helper that fails longjmps back to rt_run, which returns -1 and the message.
 // The Lua side owns the lifetime of a run (rt_free) and of each RX code image (rt_unlink).
 #include "abi.h"

@@ -44,7 +44,10 @@ The modules follow the pipeline. Each starts with what it does and the section o
 |---|---|
 | `lassojit.lua` | The driver: compile, load, run each example with fusion off and on, check the result. |
 | `programs.lua` | The example programs, written in HIR. |
-| `hir.lua` | The HIR: statements, one meaning per operation, run-time values, shapes, cell names. |
+| `hir.lua` | The HIR: a minimal set of statements, one meaning per operation, run-time values, shapes. |
+| `expand.lua` | The library: arrays, tables, `+` with its metatable hook and `%` with its guards, written once in HIR over the primitives. |
+| `memory.lua` | The names of the memory cells PE tracks (frame, stack, fresh object words, places). |
+| `alu.lua` | The guest's numbers: 63-bit ints, doubles, and what each primitive does with them. |
 | `reference.lua` | The concrete binding: a plain interpreter. Every result is checked against it. |
 | `vm.lua` | The stack VM: registers, frames, the cache ring, and `INTERP`, the VM written in HIR. |
 | `pe.lua` | The partial evaluator: values and locations, knowledge, memory, materialization. |
@@ -58,7 +61,7 @@ The modules follow the pipeline. Each starts with what it does and the section o
 | `test.lua` | Regression tests: small programs checked against `reference.lua`, types included. |
 | `bundle.lua` | Writes all of the above as one Lua file, or as an executable. |
 
-A good first read is `hir.lua`, then `reference.lua` (the meaning of everything), then `vm.lua`
+A good first read is `hir.lua`, then `expand.lua` (the library over it), then `reference.lua` (the meaning of everything), then `vm.lua`
 (what the JIT specializes), then `pe.lua`.
 
 ## The image

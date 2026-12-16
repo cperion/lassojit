@@ -1,7 +1,7 @@
 -- The library: the high-level operations of HIR, written once in HIR over the primitives.
 --
--- A program may use arrays and tables (`anew alen aget aset`, `tnew tmeta tsetmeta tget tset`). They are
--- not operations of the IR: each is replaced, before anything else sees the program, by the HIR that
+-- A program may use arrays and tables (`anew alen aget aset`, `tnew tmeta tsetmeta tget tset`), and
+-- `+` and `%` carry the checks and the hook of the language. None of them is an operation of the IR: each is replaced, before anything else sees the program, by the HIR that
 -- gives it its meaning (checks that halt with an error code, loads and stores of header words, a
 -- shape promoted so that a field's slot is a constant). The reference interpreter, the partial
 -- evaluator, lowering and the VM all run these same statements.

@@ -146,9 +146,50 @@ a Lisp's forms are already a structured CFG with one meaning per form, so there 
 design. What remains in every case is lowering — scheduling the HIR onto the VM's LIR (its stack, its
 registers, its calling convention).
 
-QuartzVM's HIR is QIR, described below. The proof of concept, lassojit (this repository), uses a tiny HIR of
-its own (`const`, `mov`, `bin`, `if`, `loop`, `block`, `break`, `cont` and a few data operations).
-Its fusion path uses the same lowering and VM projection before native copy-and-patch.
+QuartzVM's HIR is QIR, described after this section. The proof of concept, lassojit (this
+repository), uses a minimal HIR of its own, described next. Its fusion path uses the same lowering and VM
+projection before native copy-and-patch.
+
+### lassojit's HIR: minimal, with a library on top
+
+The HIR has to be flexible enough to write a VM's handlers (arithmetic, loads, stores) and the
+language's high-level operations in the same terms. Two properties make that work: **structured control
+flow**, and **value types that map to the low-level representation**, so a handler written in HIR has
+the same shape as the C handler that copy-and-patch stamps out.
+
+So the IR itself is small, and everything high-level is *library code*: HIR written once over the
+primitives (`expand.lua`), expanded before anything else sees the program. The reference, PE, lowering
+and the VM all run the same expansion, so there is one definition of each operation and nothing to keep
+in step.
+
+| Statement | Meaning |
+|-----------|---------|
+| `const dst c`, `mov dst x` | a literal; a copy |
+| `bin p dst a b` | a primitive of `alu.lua` (`add sub mul div mod`, comparisons, …) |
+| `tag dst x` | the kind of a value (int, float, array, table) |
+| `alloc dst n` | a fresh object of `n` payload words |
+| `load dst x off`, `store x off v` | read and write a word of an object; header words (`TAG`, `SHAPE`, `META`, `LEN`) sit at negative offsets |
+| `promote dst x off` | a `load` that also makes the loaded word *known* for what follows: PE ends the version with a dynamic exit carrying the word, and the next version starts knowing it |
+| `kget dst name i [j]` | a read of a constant shape table (`slots`, `count`, `successor`); folded when the shape is known |
+| `fref dst f` | a function as a value |
+| `call dst f args`, `calli dst f args`, `tail f args` | a call by name; a call through a variable; a tail call |
+| `if`, `loop`, `block`, `break`, `cont`, `ret`, `halt` | structured control; `halt` ends the program with a guest error code |
+
+The library on top:
+
+- **Arrays** `anew alen aget aset`: a type check (else `halt ERR_TYPE`), a bounds check (else
+  `halt ERR_BOUNDS`), then plain loads and stores.
+- **Tables** `tnew tmeta tsetmeta tget tset`: a table's shape is `promote`d, so a field's slot is a
+  constant after one `kget`; adding a field stores the value and moves the table to the successor shape.
+- **`+` on a table** calls the `@add` hook of its metatable: promote the metatable's shape, find the
+  hook's slot, `load` the function, `calli` it with both operands. Other operands go to the primitive.
+- **`%`** checks that both operands are ints (`ERR_TYPE`) and that the divisor is not zero (`ERR_ZERO`).
+
+Numbers are defined by `alu.lua`, not by the host language: an int is a 63-bit signed integer that
+wraps; a float is an IEEE double; mixed arithmetic converts the int; `/` always gives a float; `%` is
+floored and for ints only. The native word encoding follows: an int is shifted left one bit, a pointer
+has low bits `01`, and a float is a flonum (rotated double bits, low bits `11`) when its exponent is in
+range, and otherwise a boxed object. There are no boxed ints.
 
 ### QuartzVM's HIR (QIR)
 
@@ -525,8 +566,8 @@ uintptr_t handler(State *S, Val *F, Val *M, Val r0, Val r1, Val r2)   /* the VM'
   continuation, **inverts** `jcc L; jmp K; L:` into `j!cc K`, drops unreachable bytes and re-encodes
   branches, so the stencil ends with `jmp NEXT`, which it **strips**.
 - **Facts choose stencils**: when PE has proven a branch condition an integer, the branch has no
-  slow path (only zero is false). Arithmetic keeps its tag test even on integers when an integer that
-  overflows the unboxed range is boxed: the fact says the kind, not the representation.
+  slow path (only zero is false). An int is never boxed (it wraps at 63 bits), so a proven int has no
+  tag test at all; a float that leaves the flonum range is boxed, so float arithmetic keeps a slow path.
 
 So the interpreter and the JIT are the same machine: the JIT is the interpreter with dispatch removed
 and operands baked in. Code that runs threaded can be copied and patched, and vice versa.

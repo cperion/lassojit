@@ -22,6 +22,7 @@ local context = require "context"
 local fusion = require "fusion"
 local util = require "util"
 local alu = require "alu"
+local memory = require "memory"
 
 local cat, copy = util.cat, util.copy
 
@@ -80,8 +81,8 @@ local function compile_version(J, node, c)
       -- promote a run-time value into the context: the version ends with a dynamic exit carrying it,
       -- and the next version knows it (like `ip` after a return)
       local ip, k = S.env.ip.const, n.st[2]
-      local v = pe.read(S, hir.cell("M", S.env.M.offset - k))
-      if v.base or (v.id and S.env[hir.place(v.id, hir.SHAPE)]) then id = n.next
+      local v = pe.read(S, memory.name("M", S.env.M.offset - k))
+      if v.base or (v.id and S.env[memory.place(v.id, hir.SHAPE)]) then id = n.next
       else
         local t = context.cached_top(S)
         local moves, x, facts = context.leave(S, { live = live[ip], map = vm.ring(t) }, v)

@@ -29,7 +29,8 @@ local util = require "util"
 local alu = require "alu"
 
 local copy, count, only = util.copy, util.count, util.only
-local cell, cell_of, place, place_of, index_of = hir.cell, hir.cell_of, hir.place, hir.place_of, hir.index_of
+local memory = require "memory"
+local cell, cell_of, place, place_of, index_of = memory.name, memory.of, memory.place, memory.place_of, memory.index_of
 local TAG, SHAPE, LEN, INT, FLOAT = hir.TAG, hir.SHAPE, hir.LEN, hir.INT, hir.FLOAT
 
 local pe = {}

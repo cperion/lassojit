@@ -21,6 +21,7 @@ local pe = require "pe"
 local lower = require "lower"
 local util = require "util"
 local alu = require "alu"
+local memory = require "memory"
 
 local image = {}
 
@@ -67,7 +68,7 @@ function image.encode(compiled, order)
   local function uint(n) while math.ult(0x7f, n) do byte(n & 0x7f | 0x80); n = n >> 7 end byte(n) end
   local function int(n) uint((n << 1) ~ (n < 0 and -1 or 0)) end
   local function str(s) uint(#s); out[#out + 1] = s end
-  local function loc(x) local b, o = hir.cell_of(x); assert(b == "L", "not a local: " .. tostring(x)); uint(o) end
+  local function loc(x) local b, o = memory.of(x); assert(b == "L", "not a local: " .. tostring(x)); uint(o) end
   local fnum = {}
   for k, name in ipairs(order) do fnum[name] = k - 1 end
   local names = hir.symbol_names()
@@ -95,7 +96,7 @@ function image.encode(compiled, order)
         uint(#keys)
         for _, s in ipairs(keys) do
           local j = s:match("^@(%d+)$")
-          if j then uint(tonumber(j) << 1 | 1) else local _, o = hir.cell_of(s); uint(o << 1) end
+          if j then uint(tonumber(j) << 1 | 1) else local _, o = memory.of(s); uint(o << 1) end
           local kind = i.inputs[s]
           if kind.tag then uint(kind.tag << 1)
           else uint(#kind.not_tags << 1 | 1); for _, k in ipairs(kind.not_tags) do uint(k) end end

@@ -22,7 +22,8 @@ local vm = require "vm"
 local pe = require "pe"
 local alu = require "alu"
 
-local cell, cell_of, place, place_of, index_of = hir.cell, hir.cell_of, hir.place, hir.place_of, hir.index_of
+local memory = require "memory"
+local cell, cell_of, place, place_of, index_of = memory.name, memory.of, memory.place, memory.place_of, memory.index_of
 local NREGS, NLOC = vm.NREGS, vm.NLOC
 
 local context = {}

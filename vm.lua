@@ -17,7 +17,8 @@ local hir = require "hir"
 local util = require "util"
 local alu = require "alu"
 
-local cat, cell_of = util.cat, hir.cell_of
+local memory = require "memory"
+local cat, cell_of = util.cat, memory.of
 local TAG, SHAPE, META, LEN = hir.TAG, hir.SHAPE, hir.META, hir.LEN
 
 local vm = {}
@@ -73,7 +74,7 @@ function vm.INTERP(code)
   -- an LIR operand or destination: a cell of the frame or of the data stack, or a variable
   local function place_in(x)
     local b, o = cell_of(x)
-    return b and { hir.BASE[b], o } or x
+    return b and { memory.BASE[b], o } or x
   end
   local function fetch(x, dst)
     if alu.is(x) then return { { "const", dst, x } } end

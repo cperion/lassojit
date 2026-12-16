@@ -11,7 +11,8 @@ local pe = require "pe"
 local context = require "context"
 local lower = require "lower"
 
-local cell_of = hir.cell_of
+local memory = require "memory"
+local cell_of = memory.of
 
 local fusion = {}
 
@@ -147,7 +148,7 @@ local function fuse(J, component)
     -- variables must not meet INTERP's own. Its operand stack starts above the stack cells it names.
     local names, cells = {}, {}
     local function slot(s)
-      if hir.is_cell(s) or s:match("^r%d+$") then return s end
+      if memory.is(s) or s:match("^r%d+$") then return s end
       names[s] = names[s] or hir.temp()
       return names[s]
     end

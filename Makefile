@@ -1,6 +1,6 @@
 # Builds the native backend into build/ (native/build.lua, which `lua lassojit.lua` also runs on first
 # use), and writes lassojit as one Lua file and as an executable (bundle.lua).
-LUA ?= lua
+LUA ?= luajit
 OUT = build
 SOURCES = $(wildcard *.lua) $(wildcard native/*)
 

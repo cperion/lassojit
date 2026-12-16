@@ -11,6 +11,8 @@ local pe = require "pe"
 local context = require "context"
 local lower = require "lower"
 
+local bit = require "bit"
+
 local cell_of = hir.cell_of
 
 local fusion = {}
@@ -26,9 +28,9 @@ local function dispatch(keys, value, hit, miss)
       return { { "bin", "eq", test, value, keys[lo] },
                { "if", test, hit(keys[lo]), miss, after = {} } }
     end
-    local diff, bit = keys[lo] ~ keys[hi], 1
-    while diff > 1 do diff, bit = diff >> 1, bit << 1 end
-    local split = keys[hi] & -bit
+    local diff, power = bit.bxor(keys[lo], keys[hi]), 1
+    while diff > 1 do diff, power = math.floor(diff / 2), power * 2 end
+    local split = keys[hi] - keys[hi] % power
     local mid = lo + 1
     while keys[mid] < split do mid = mid + 1 end
     return { { "bin", "lt", test, value, split },

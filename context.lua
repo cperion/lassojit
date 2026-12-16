@@ -20,6 +20,7 @@
 local hir = require "hir"
 local vm = require "vm"
 local pe = require "pe"
+local alu = require "alu"
 
 local cell, cell_of, place, place_of, index_of = hir.cell, hir.cell_of, hir.place, hir.place_of, hir.index_of
 local NREGS, NLOC = vm.NREGS, vm.NLOC
@@ -61,7 +62,7 @@ end
 function context.key(c)
   local f = {}
   for _, e in ipairs(c.known) do f[#f + 1] = e.key .. "=" .. hir.lit(e.value) end
-  for s, x in pairs(c.places) do f[#f + 1] = s .. "=" .. (type(x) == "number" and hir.lit(x) or x) end
+  for s, x in pairs(c.places) do f[#f + 1] = s .. "=" .. (alu.is(x) and hir.lit(x) or x) end
   for s, x in pairs(c.equal) do f[#f + 1] = s .. "==" .. x end
   table.sort(f)
   return c.ip .. ":" .. c.cached .. ":" .. table.concat(f, ",") .. "|" .. objects_key(c.refs, c.objects, word_key)
@@ -139,7 +140,7 @@ function context.enter(c, map)
   for at, x in pairs(c.places) do
     local name, o = at:match("^(.-)>(.+)$")
     local off = tonumber(o) or "@" .. val(o:sub(2)).id
-    S.env[place(val(name).id, off)] = type(x) == "number" and { const = x } or val(x:sub(2))
+    S.env[place(val(name).id, off)] = alu.is(x) and { const = x } or val(x:sub(2))
   end
   return S
 end
@@ -362,7 +363,7 @@ function context.leave(S, target, value)
       local head, toks = parts(key)
       local args = {}
       for _, x in ipairs(toks) do
-        local arg = x:match("^k") and { const = tonumber(x:sub(2)) } or x:match("^v") and tree(tonumber(x:sub(2)))
+        local arg = x:match("^k") and { const = alu.parse(x:sub(2)) } or x:match("^v") and tree(tonumber(x:sub(2)))
         if not arg then return nil end
         args[#args + 1] = arg
       end
@@ -375,7 +376,7 @@ function context.leave(S, target, value)
         local head, toks = parts(key)
         local args = {}
         for _, t in ipairs(toks) do
-          local arg = t:match("^k") and { const = tonumber(t:sub(2)) } or t:match("^v") and tree(tonumber(t:sub(2)))
+          local arg = t:match("^k") and { const = alu.parse(t:sub(2)) } or t:match("^v") and tree(tonumber(t:sub(2)))
           if not arg then args = nil; break end
           args[#args + 1] = arg
         end

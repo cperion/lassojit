@@ -15,6 +15,7 @@
 -- read), `returned` (a pop only a return reaches) and `inputs` (what is known of its operands' kinds).
 local hir = require "hir"
 local util = require "util"
+local alu = require "alu"
 
 local cat, cell_of = util.cat, hir.cell_of
 local TAG, SHAPE, META, LEN = hir.TAG, hir.SHAPE, hir.META, hir.LEN
@@ -75,7 +76,7 @@ function vm.INTERP(code)
     return b and { hir.BASE[b], o } or x
   end
   local function fetch(x, dst)
-    if type(x) == "number" then return { { "const", dst, x } } end
+    if alu.is(x) then return { { "const", dst, x } } end
     return { { "mov", dst, place_in(x) } }
   end
   local function put(x, src) return { { "mov", place_in(x), src } } end

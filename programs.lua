@@ -1,6 +1,7 @@
 -- The example programs, written in HIR (see hir.lua). `main` takes the run-time inputs (n, f, k):
 -- they are unknown to every PE, so nothing is computed ahead of time.
 local util = require "util"
+local float = require("alu").float
 
 local F = {}
 
@@ -60,10 +61,10 @@ F.points = { params = { "k" }, body = {            -- two shapes alternate: {x, 
   { "ret", "s" } } }
 
 F.dots = { params = { "k" }, body = {              -- floats stored in fresh tables, then read back
-  { "const", "s", 0.0 }, { "const", "i", 0 },
+  { "const", "s", float(0.0) }, { "const", "i", 0 },
   { "loop", { { "bin", "lt", "c", "i", "k" },
     { "if", "c", {
-        { "bin", "div", "h", "i", 2 }, { "tnew", "p" }, { "tset", "p", "x", "h" }, { "tset", "p", "y", 0.5 },
+        { "bin", "div", "h", "i", 2 }, { "tnew", "p" }, { "tset", "p", "x", "h" }, { "tset", "p", "y", float(0.5) },
         { "tget", "px", "p", "x" }, { "tget", "py", "p", "y" }, { "bin", "mul", "q", "px", "py" },
         { "bin", "add", "s", "s", "q" }, { "bin", "add", "i", "i", 1 } },
       { { "break" } } } } },
@@ -110,14 +111,14 @@ main("count", { { "count", { "n", 0 } } })
 main("squares", { { "squares", { "k" } } })
 main("mean", { { "mean", { "n" } } })
 main("addall", { { "addall", { "n", "n" } } })
-main("addall.5", { { "addall", { "y", "n" }, pre = { { "bin", "add", "y", "n", 0.5 } } } })
+main("addall.5", { { "addall", { "y", "n" }, pre = { { "bin", "add", "y", "n", float(0.5) } } } })
 main("points", { { "points", { "n" } } })
 main("dots", { { "dots", { "n" } } })
 main("vecsum", { { "vecsum", { "n" } } })
 main("mean+sum", { { "mean", { "n" } }, { "sum", { "n" } } })
 main("all", {
   { "sum", { "n" } }, { "count", { "n", 0 } }, { "fib", { "f" } }, { "squares", { "k" } }, { "mean", { "n" } },
-  { "addall", { "n", "n" } }, { "addall", { "y", "n" }, pre = { { "bin", "add", "y", "n", 0.5 } } },
+  { "addall", { "n", "n" } }, { "addall", { "y", "n" }, pre = { { "bin", "add", "y", "n", float(0.5) } } },
   { "points", { "n" } }, { "vecsum", { "n" } } })
 
 -- The program whose main is `name`.

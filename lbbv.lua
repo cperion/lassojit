@@ -21,6 +21,7 @@ local pe = require "pe"
 local context = require "context"
 local fusion = require "fusion"
 local util = require "util"
+local alu = require "alu"
 
 local cat, copy = util.cat, util.copy
 
@@ -55,7 +56,7 @@ local function compile_version(J, node, c)
     if hir.MEANING[n.op] then pe.data(S, n.st); id = n.next
     elseif n.op == "if" then
       local cv = pe.read(S, n.cond)
-      if cv.const ~= nil or cv.base then id = (cv.base or cv.const ~= 0) and n.t or n.e
+      if cv.const ~= nil or cv.base then id = (cv.base or alu.truth(cv.const)) and n.t or n.e
       else
         local ip, t = S.env.ip.const, context.cached_top(S)
         local moves, cond, facts = context.leave(S, { live = live[ip], map = vm.ring(t) }, cv)

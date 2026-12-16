@@ -20,6 +20,7 @@
 local root = arg and arg[0] and arg[0]:match("^(.*[/])") or "./"
 package.path = root .. "?.lua;" .. package.path
 
+local alu = require "alu"
 local hir = require "hir"
 local vm = require "vm"
 local image = require "image"
@@ -66,12 +67,12 @@ elseif command == "compile" then
 
 elseif command == "run" then
   local f = assert(io.open(assert(words[2], "run <file> [input ...]"), "rb"))
-  local bytes = f:read("a")
+  local bytes = f:read("*a")
   f:close()
   local input = {}
-  for i = 3, #words do input[#input + 1] = assert(tonumber(words[i]), "not a number: " .. words[i]) end
+  for i = 3, #words do input[#input + 1] = alu.parse(assert(tonumber(words[i]) and words[i], "not a number: " .. words[i])) end
   local got, stats = run(bytes, input, true)
-  print(got)
+  print(alu.show(got))
   io.stderr:write(("versions %d  fusions %d  transfers %d  %.3fs\n"):format(
     stats.versions, stats.fusions, stats.transfers, stats.time))
 
@@ -83,9 +84,9 @@ else
     local expect = reference.call(prog, "main", programs.input)
     for _, fuse in ipairs { false, true } do
       local got, stats = run(bytes, programs.input, fuse)
-      local ok = hir.same_const(got, expect)
+      local ok = got == expect
       failed = failed or not ok
-      local result = tostring(got) .. (ok and " ok" or " WRONG, expected " .. tostring(expect))
+      local result = alu.show(got) .. (ok and " ok" or " WRONG, expected " .. alu.show(expect))
       print(("%-10s %5s  %-10s  %-20s  versions %-3d fusions %-3d transfers %-7d %.3fs"):format(
         fuse and "" or name, fuse and "" or #bytes .. " B", fuse and "fusion on" or "fusion off", result,
         stats.versions, stats.fusions, stats.transfers, stats.time))

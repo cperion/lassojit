@@ -2,23 +2,27 @@
 -- holes... }. Read GCC's ELF64 function sections directly. No instruction scanning for
 -- magic constants: operand locations and control edges are ELF relocations.
 local path = ...
+local B = require "bytes"
+local bit = require "bit"
 local file = assert(io.open(path, "rb"))
-local obj = file:read("a"); file:close()
-assert(obj:sub(1,6) == "\127ELF\2\1" and string.unpack("<I2",obj,19) == 62, "expected x86-64 ELF")
-local shoff = string.unpack("<I8", obj, 41)
-local stride, count, strings = string.unpack("<I2I2I2", obj, 59)
+local obj = file:read("*a"); file:close()
+assert(obj:sub(1,6) == "\127ELF\2\1" and B.u(obj, 19, 2) == 62, "expected x86-64 ELF")
+local shoff = B.u(obj, 41, 8)
+local stride, count, strings = B.u(obj, 59, 2), B.u(obj, 61, 2), B.u(obj, 63, 2)
 local sections = {}
 for i = 0, count-1 do
-  local name, kind, off, size, link, info, entsize = string.unpack("<I4I4xxxxxxxxxxxxxxxxI8I8I4I4xxxxxxxxI8", obj, shoff+stride*i+1)
+  local at = shoff + stride * i + 1
+  local name, kind, off, size, link, info, entsize = B.u(obj, at, 4), B.u(obj, at + 4, 4), B.u(obj, at + 24, 8),
+    B.u(obj, at + 32, 8), B.u(obj, at + 40, 4), B.u(obj, at + 44, 4), B.u(obj, at + 56, 8)
   sections[i] = { name=name, kind=kind, off=off, size=size, link=link, info=info, stride=entsize, holes={} }
 end
-local function str(index, offset) return (string.unpack("z",obj,sections[index].off+offset+1)) end
+local function str(index, offset) return B.z(obj, sections[index].off+offset+1) end
 for _, rel in pairs(sections) do
   if rel.kind == 4 then -- SHT_RELA
     local target, symbols = sections[rel.info], sections[rel.link]
     for i = rel.off, rel.off+rel.size-1, rel.stride do
-      local pos, kind, sym, add = string.unpack("<I8I4I4i8", obj, i+1)
-      local name = str(symbols.link, string.unpack("<I4",obj,symbols.off+symbols.stride*sym+1))
+      local pos, kind, sym, add = B.u(obj, i+1, 8), B.u(obj, i+9, 4), B.u(obj, i+13, 4), B.i(obj, i+17, 8)
+      local name = str(symbols.link, B.u(obj, symbols.off+symbols.stride*sym+1, 4))
       table.insert(target.holes, { pos, name, add, kind })
     end
   end
@@ -47,7 +51,7 @@ do
       end
     end
   end
-  assert(p:close())
+  p:close()
 end
 
 local function relayout(name, bytes, holes)
@@ -102,7 +106,7 @@ local function relayout(name, bytes, holes)
     for q = 1, #seq-2 do
       local x, y, z = seq[q], seq[q+1], seq[q+2]
       if x.br and x.br.cc and x.br.to == z and y.br and not y.br.cc and y.br.ext then
-        x.br = { cc = x.br.cc ~ 1, ext = y.br.ext }
+        x.br = { cc = bit.bxor(x.br.cc, 1), ext = y.br.ext }
         y.dead = true; changed = true; break
       end
     end
@@ -129,11 +133,11 @@ local function relayout(name, bytes, holes)
       local size = x.br.cc and 6 or 5
       out[#out+1] = x.br.cc and string.char(0x0f, 0x80+x.br.cc) or "\xe9"
       if x.br.ext then
-        out[#out+1] = string.pack("<i4", 0)
+        out[#out+1] = B.pack32(0)
         newholes[#newholes+1] = { x.new+size-4, x.br.ext, -4, 4 }
       else
         assert(x.br.to.new, name..": jump to a removed instruction")
-        out[#out+1] = string.pack("<i4", x.br.to.new - (x.new+size))
+        out[#out+1] = B.pack32(x.br.to.new - (x.new+size))
       end
     else
       out[#out+1] = bytes:sub(x.off+1, x.off+x.len)

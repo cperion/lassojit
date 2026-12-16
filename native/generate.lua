@@ -43,39 +43,39 @@ step("alloc", "DA", function(d,a) return d.."=S->alloc(S,"..a..");" end)
 step("load", "DAB", function(d,a,b) return d.."=S->load(S,"..a..","..b..");" end)
 step("store", "DAB", function(d,a,b) return "S->store(S,"..d..","..a..","..b..");" end)
 
--- Arithmetic stays in the stencil when it is on two integers (no overflow), on two flonums, or on an
--- integer and a flonum, and its result is an integer or a flonum. NaN, infinities, -0.0, very small and
--- very large results, boxed operands, modulo and everything else take the helper, which implements the
--- same Lua arithmetic: the slow continuation has the original arguments. In particular, do not commit
--- the destination before the last test: it may alias either operand.
+-- Arithmetic stays in the stencil when it is on two integers (+ - * wrap at 63 bits, so they never
+-- fail), or on numbers whose result is an integer or a flonum. An integer converts to a double when it
+-- meets a float. `/` always gives a float; `%` is floored and needs two integers and a divisor that is
+-- not zero. NaN, infinities, -0.0, very small and very large results, boxed operands and every error take
+-- the helper, which implements the same arithmetic: the slow continuation has the original arguments. In
+-- particular, do not commit the destination before the last test: it may alias either operand.
 local cmp = { lt="<", le="<=", eq="==", ne="!=" }
 local float = { add="+", sub="-", mul="*", div="/" }
 for _, p in ipairs { "add", "sub", "mul", "div", "mod", "lt", "le", "eq", "ne" } do
-  local split = p ~= "mod"
-  step(split and "slow"..p or p, "DAB", function(d,a,b)
+  step("slow"..p, "DAB", function(d,a,b)
     return ("%s=S->arith(S,%s,%s,%s);"):format(d,p:upper(),a,b)
   end)
-  if split then
-    step(p, "DAB", function(d,a,b)
-      local head = ("Val u=%s, v=%s, w; double p=0, q=0;"):format(a,b)
-      local slow = " { TAIL TARGET(ARGS); } "
-      if cmp[p] then                             -- an integer against a flonum must convert exactly
-        return head .. ("if (!((u|v)&1)) w=(int64_t)u%s(int64_t)v; "):format(cmp[p])
-          .. "else { if (TARGET_FIRST(!compare_pair(u,v,&p,&q)))" .. slow
-          .. ("w=p%sq; } "):format(cmp[p]) .. d .. "=2*w;"
-      end
-      local flo = ("if (TARGET_FIRST(!number_of(u,&p) || !number_of(v,&q) || !flonum_of(p%sq,&w)))"):format(float[p])
-        .. slow
-      if p == "div" then return head .. flo .. d .. "=w;" end
-      local x = p == "mul" and "(int64_t)u/2" or "(int64_t)u"
-      return head .. ("if (!((u|v)&1)) { int64_t z; if (TARGET_FIRST(__builtin_%s_overflow(%s,(int64_t)v,&z)))"):format(p,x)
-        .. slow .. "w=(Val)z; } else { " .. flo .. "} " .. d .. "=w;"
-    end)
-  end
+  step(p, "DAB", function(d,a,b)
+    local head = ("Val u=%s, v=%s, w; double p=0, q=0;"):format(a,b)
+    local slow = " { TAIL TARGET(ARGS); } "
+    local numbers = "if (TARGET_FIRST(!number_of(u,&p) || !number_of(v,&q)))" .. slow
+    if cmp[p] then
+      return head .. ("if (!((u|v)&1)) w=(int64_t)u%s(int64_t)v; else { "):format(cmp[p])
+        .. numbers .. ("w=p%sq; } "):format(cmp[p]) .. d .. "=2*w;"
+    end
+    if p == "mod" then
+      return ("Val u=%s, v=%s;"):format(a,b) .. "if (TARGET_FIRST((u|v)&1 || v==0))" .. slow
+        .. "int64_t x=(int64_t)u>>1, y=(int64_t)v>>1, m=0; if (y != -1) { m=x%y; if (m != 0 && (m^y) < 0) m+=y; } "
+        .. d .. "=(Val)m<<1;"
+    end
+    local flo = numbers .. ("if (TARGET_FIRST(!flonum_of(p%sq,&w)))"):format(float[p]) .. slow
+    local int = p == "add" and "u+v" or p == "sub" and "u-v" or p == "mul" and "u*(Val)((int64_t)v>>1)" or nil
+    if not int then return head .. flo .. d .. "=w;" end
+    return head .. ("if (!((u|v)&1)) w=%s; else { "):format(int) .. flo .. "} " .. d .. "=w;"
+  end)
 end
 
--- A branch on an integer has no slow path: only zero is false. (Arithmetic keeps
--- its tag test even on integers: an integer that overflowed 63 bits is boxed.)
+-- A branch on an integer has no slow path: only zero is false.
 generate("branchi", "A", function(a)
   return "if (__builtin_expect("..a.." == 0, 0)) { TAIL TARGET(ARGS); } TAIL NEXT(ARGS);"
 end)

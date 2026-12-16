@@ -1,6 +1,7 @@
 -- The reference semantics: the concrete binding of the HIR's operations, and a plain interpreter over
 -- programs. Every JIT result is checked against it.
 local hir = require "hir"
+local alu = require "alu"
 
 local TAG, SHAPE, META, LEN = hir.TAG, hir.SHAPE, hir.META, hir.LEN
 local SHAPES = hir.SHAPES
@@ -16,7 +17,7 @@ function reference.call(prog, name, args)
     for i, p in ipairs(f.params) do env[p] = args[i] end
     local h = {
       lit = function(k) return k end,
-      read = function(x) if type(x) == "number" then return x end return env[x] or 0 end,
+      read = function(x) if alu.is(x) then return x end return env[x] or 0 end,
       write = function(s, v) env[s] = v end,
       tag = hir.tag,
       load = function(t, i) return t[i] end,
@@ -55,7 +56,7 @@ function reference.call(prog, name, args)
         local op = st[1]
         if hir.MEANING[op] then hir.MEANING[op](h, st)
         elseif op == "if" then
-          local how, v = exec(h.read(st[2]) ~= 0 and st[3] or st[4])
+          local how, v = exec(alu.truth(h.read(st[2])) and st[3] or st[4])
           if how then return how, v end
         elseif op == "loop" then
           while true do

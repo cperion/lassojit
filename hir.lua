@@ -11,12 +11,14 @@
 -- Every data operation has one meaning, written once against a binding `h` (MEANING below). The
 -- concrete binding (reference.lua) runs it on values; the partial binding (pe.lua) runs it on
 -- known and unknown values. The two cannot disagree.
+require "compat"
+local alu = require "alu"
 local hir = {}
 
 ---------------------------------------------------------------------------------------------------------
 -- Run-time values
 ---------------------------------------------------------------------------------------------------------
--- Lua numbers are the scalars. An object is a Lua table: its payload words start at 0 and its header
+-- Numbers are the scalars (alu.lua says what they are). An object is a Lua table: its payload words start at 0 and its header
 -- words are negative: TAG (its kind), SHAPE (a table's field layout), META (its metatable) and LEN (an
 -- array's length).
 hir.TAG, hir.SHAPE, hir.META, hir.LEN = -1, -2, -3, -4
@@ -24,16 +26,12 @@ hir.TAG, hir.SHAPE, hir.META, hir.LEN = -1, -2, -3, -4
 -- The kinds of values, as tags. abi.h numbers them the same way.
 hir.INT, hir.ARRAY, hir.TABLE, hir.FLOAT = 1, 2, 3, 4
 
-local scalar = { integer = hir.INT, float = hir.FLOAT }
-function hir.tag(v) return scalar[math.type(v)] or v[hir.TAG] end
+local scalar = { int = hir.INT, float = hir.FLOAT }
+function hir.tag(v) return scalar[alu.kind(v)] or v[hir.TAG] end
 
--- Constants are the same when their type and their bits are: 0, 0.0 and -0.0 are three constants.
-function hir.lit(k)                              -- exact, and read back by tonumber
-  if math.type(k) ~= "float" then return tostring(k) end
-  if k == math.huge then return "1e999" elseif k == -math.huge then return "-1e999" end
-  return ("%a"):format(k)
-end
-function hir.same_const(a, b) return math.type(a) == math.type(b) and hir.lit(a) == hir.lit(b) end
+-- Constants are the same when they are the same Lua value: 0, 0.0 and -0.0 are three constants. A
+-- constant's exact text, read back by alu.parse:
+hir.lit = alu.lit
 
 -- Field names and hook names are symbols: small integers.
 local symbols, nsymbols = {}, 0
@@ -77,17 +75,7 @@ intern({}, 0)                                    -- shape 0: no fields
 -- Operations
 ---------------------------------------------------------------------------------------------------------
 -- The primitives of `bin`. A comparison gives 1 or 0.
-hir.PRIM = {
-  add = function(a, b) return a + b end,
-  sub = function(a, b) return a - b end,
-  mul = function(a, b) return a * b end,
-  lt  = function(a, b) return a <  b and 1 or 0 end,
-  le  = function(a, b) return a <= b and 1 or 0 end,
-  eq  = function(a, b) return a == b and 1 or 0 end,
-  ne  = function(a, b) return a ~= b and 1 or 0 end,
-  div = function(a, b) return a / b end,
-  mod = function(a, b) return a % b end,
-}
+hir.PRIM = alu.prim
 hir.CMP = { lt = true, le = true, eq = true, ne = true }
 
 -- Small HIR fragments that handlers, promotions and guards share.

@@ -26,6 +26,7 @@
 local hir = require "hir"
 local vm = require "vm"
 local util = require "util"
+local alu = require "alu"
 
 local copy, count, only = util.copy, util.count, util.only
 local cell, cell_of, place, place_of, index_of = hir.cell, hir.cell_of, hir.place, hir.place_of, hir.index_of
@@ -180,9 +181,9 @@ function pe.learn(S, c, truth)
   if op == "bin" and ((p == "eq" and truth) or (p == "ne" and not truth)) then
     local x, k = a:match("^v(%d+)$"), b:match("^k(.+)$")
     if not x then x, k = b:match("^v(%d+)$"), a:match("^k(.+)$") end
-    x, k = tonumber(x), k and tonumber(k)
+    x = tonumber(x)
     -- 1 == 1.0: equality gives the value only between integers
-    if x and math.type(k) == "integer" and tag_of(S, { id = x }) == INT then S.learned[x] = k end
+    if x and k and k:match("^%-?%d+$") and tag_of(S, { id = x }) == INT then S.learned[x] = alu.parse(k) end
   end
 end
 
@@ -230,7 +231,7 @@ escape = function(S, v)
   for _, w in ipairs(words) do
     local x = w[2].base == id and { id = obj } or refine(S, w[2])
     local o = x.base and escape(S, x) or x.const or where(S, x.id)   -- a fresh object it holds escapes first
-    if not (x.const == 0 and math.type(x.const) == "integer") then S.out[#S.out + 1] = { "store", t, w[1], o } end
+    if x.const ~= 0 then S.out[#S.out + 1] = { "store", t, w[1], o } end
     S.env[place(obj, w[1])] = x.base and { id = S.holder[o] } or x   -- PE still knows its words
     if w[1] == TAG and x.const then S.ops["tag v" .. obj] = { const = x.const } end
   end
@@ -266,7 +267,7 @@ end
 local partial = {}
 function partial.lit(_, k) return { const = k } end
 function partial.read(S, x)
-  if type(x) == "number" then return { const = x } end
+  if alu.is(x) then return { const = x } end
   x = slot_of(S, x)
   if x:match("^O%d+:") then return refine(S, S.env[x] or { const = 0 }) end   -- fresh words start at zero
   return refine(S, bind(S, x))
@@ -482,7 +483,7 @@ local function copy_state(S)
            stack_base = S.stack_base }
 end
 local function same(a, b)
-  return (a.const ~= nil and b.const ~= nil and hir.same_const(a.const, b.const)) or (a.id ~= nil and a.id == b.id)
+  return (a.const ~= nil and a.const == b.const) or (a.id ~= nil and a.id == b.id)
       or (a.base ~= nil and a.base == b.base and a.offset == b.offset)
 end
 
@@ -499,7 +500,7 @@ local function run(S, list, loops, exits)
     elseif op == "if" then
       local c = partial.read(S, st[2])
       if c.const ~= nil or c.base then           -- an address is never zero
-        if run(S, (c.base or c.const ~= 0) and st[3] or st[4], loops, exits) then return true end
+        if run(S, (c.base or alu.truth(c.const)) and st[3] or st[4], loops, exits) then return true end
       else
         local cond = operand(S, c)
         local arms = {}

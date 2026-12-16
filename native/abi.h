@@ -9,20 +9,20 @@
 typedef uint64_t Val;
 typedef struct State State;
 typedef struct Box Box;
-typedef struct lua_State lua_State;
 enum { INT = 1, ARRAY, TABLE, FLOAT };
 enum { ADD, SUB, MUL, DIV, MOD, LT, LE, EQ, NE };
 
 // A word is one of three things, by its low bits:
-//   ...0  a signed 63-bit integer, shifted left by one
+//   ...0  an INT: a signed 63-bit integer, shifted left by one. + - * wrap around at 63 bits
+//         (the shifted words add, subtract and, with one operand unshifted, multiply as they are).
 //   ...01 a pointer into the run's heap, plus one
 //   ...11 a flonum: a double whose exponent is within about 2^-255 .. 2^256, and +0.0
-// Every other double (NaN, infinities, -0.0, tiny and huge ones) and every integer beyond 63 bits is a
-// Box. The last four header words of a Box are exactly the offsets used in HIR.
+// A FLOAT outside that range (NaN, infinities, -0.0, tiny and huge ones) is a Box. So is an object.
+// The last four header words of a Box are exactly the offsets used in HIR.
 struct Box {
     Box *next;
     size_t size;
-    union { int64_t integer; double number; };
+    double number;
     Val header[4];
     Val data[];
 };
@@ -50,18 +50,12 @@ static inline __attribute__((always_inline)) int flonum_of(double d, Val *x) {
     *x = ((t << 3) | (t >> 61)) | 3;
     return 1;
 }
-// An integer or a flonum as a double (an integer converts as Lua converts it in arithmetic).
+// A number as a double: an INT converts to its nearest double.
 static inline __attribute__((always_inline)) int number_of(Val x, double *d) {
     if (!(x & 1)) { *d = (double)((int64_t)x >> 1); return 1; }
     if (is_flonum(x)) { *d = flonum_value(x); return 1; }
+    if (box(x)->header[3] == 2 * FLOAT) { *d = box(x)->number; return 1; }
     return 0;
-}
-// Two numbers for a comparison, as doubles, when at least one of them is not an integer. An integer
-// that meets a float must convert without rounding: it fits in 53 bits.
-static inline __attribute__((always_inline)) int compare_pair(Val u, Val v, double *p, double *q) {
-    if (!number_of(u, p) || !number_of(v, q)) return 0;
-    Val i = !(u & 1) ? u : !(v & 1) ? v : 1;
-    return (i & 1) || (uint64_t)(((int64_t)i >> 1) + (1ll << 53)) <= (1ull << 54);
 }
 
 static inline __attribute__((always_inline)) Val tag(Val x) {
@@ -89,7 +83,7 @@ struct State {
     Val *rbase, *rend, *mbase, *mend;
     size_t frame, fields, nglobals;          // words per frame, table capacity, global cells
     Box *heap;
-    lua_State *L;
+    void *jump;                              // where a helper's error returns to (rt_run)
     Val r[3], out;
     Val globals[];
 };

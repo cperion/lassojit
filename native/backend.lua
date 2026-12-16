@@ -8,18 +8,21 @@
 --   compile  lays out residual units in one native image; `destinations[id]` is the unit an exit jumps
 --            to directly (any other exit returns to Lua). Returns one callable entry per unit.
 local hir = require "hir"
+local alu = require "alu"
+local B = require "bytes"
+local ffi = require "ffi"
 
 return function(dump)
-local runtime = require "native.runtime"         -- the C runtime and the stencils
-local native, stencils = runtime.lib, runtime.stencils
+local native = require "native.runtime"          -- the C runtime and the stencils
+local stencils = native.stencils
 
 return function(frame, fields, args)
-  local state = native.new(frame, fields, table.unpack(args))
+  local state = native.new(frame, fields, args)
   -- Scratch storage is shared across units: no temporary is live across a
   -- version exit. Constants never alias it.
   local scratch, literals = {}, {}
   local function literal(n)
-    local key = math.type(n) == "integer" and string.pack("bi8", 0, n) or string.pack("bd", 1, n)
+    local key = alu.lit(n)
     if not literals[key] then literals[key] = native.slot(state, n) end
     return literals[key]
   end
@@ -31,7 +34,7 @@ return function(frame, fields, args)
     -- A cell of the frame or of the data stack is addressed from F or M; literals and residual
     -- temporaries are global cells.
     local function operand(x)
-      if type(x) == "number" then return "g", literal(x) end
+      if alu.is(x) then return "g", literal(x) end
       local reg = x:match("^r([0-2])$")
       if reg then return reg end
       local loc = x:match("^L(%-?%d+)$")
@@ -74,7 +77,7 @@ return function(frame, fields, args)
           chunks[#chunks+1] = ""
         else
           local value = key == "NEXT" and (#bytes-pos) or assert(values[key], key)
-          chunks[#chunks+1] = string.pack("<i4", value+add)
+          chunks[#chunks+1] = B.pack32(value+add)
         end
         start = pos+4
       end
@@ -85,7 +88,7 @@ return function(frame, fields, args)
     local loops = {}
     -- an operand PE has proven an integer
     local function int(st, x)
-      if type(x) == "number" then return math.type(x) == "integer" end
+      if alu.is(x) then return alu.kind(x) == "int" end
       local f = st.inputs and st.inputs[x]
       return f ~= nil and f.tag == hir.INT
     end
@@ -138,7 +141,7 @@ return function(frame, fields, args)
     for _, fix in ipairs(fixups) do
       local index, label, base = table.unpack(fix)
       assert(label.pc and label.pc < pc, "unbound continuation")
-      chunks[index] = string.pack("<i4", label.pc-base)
+      chunks[index] = B.pack32(label.pc-base)
     end
     local bytes = table.concat(chunks)
     assert(#bytes == pc)

@@ -5,9 +5,9 @@
 local dir = debug.getinfo(1, "S").source:match("^@(.*[/])") or "./"
 
 local sources = {}
-for _, name in ipairs { "abi.h", "native.c", "main.c", "generate.lua", "extract.lua" } do
+for _, name in ipairs { "abi.h", "rt.c", "main.c", "generate.lua", "extract.lua" } do
   local f = assert(io.open(dir .. name, "rb"))
-  sources[name] = f:read("a")
+  sources[name] = f:read("*a")
   f:close()
 end
 

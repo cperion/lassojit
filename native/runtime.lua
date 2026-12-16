@@ -1,11 +1,9 @@
--- The native backend's two built parts: `lib`, the C runtime (native.c) as a Lua C module, and
--- `stencils`, the stencil table (extract.lua).
+-- The native backend's two built parts: the C runtime (rt.c) as a shared object, and the stencil
+-- table (extract.lua), through native/api.lua.
 --
 -- Here they are built on first use (native/build.lua). The executable has both built in: bundle.lua
--- --exe replaces this module with one that returns them.
+-- --exe replaces this module with one that links the runtime in and carries the stencils.
+local ffi = require "ffi"
 local dir = require("native.build").ensure(require "native.files")
 
-return {
-  lib = assert(package.loadlib(dir .. "native.so", "luaopen_native"))(),
-  stencils = dofile(dir .. "stencils.lua"),
-}
+return require "native.api"(ffi.load(dir .. "rt.so"), dofile(dir .. "stencils.lua"))

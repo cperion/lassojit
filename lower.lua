@@ -12,6 +12,7 @@
 local hir = require "hir"
 local vm = require "vm"
 local util = require "util"
+local alu = require "alu"
 
 local copy = util.copy
 
@@ -140,7 +141,7 @@ local function lower(body, slot, exit_live)
 
     local code, stack = {}, {}      -- stack: the kept values, by name, bottom first
     local function put(...) local i = { ... }; code[#code + 1] = i; return i end
-    local function operand(x) return type(x) == "number" and x or slot(x) end
+    local function operand(x) return alu.is(x) and x or slot(x) end
     for i, st in ipairs(list) do
       local op, f, start = st[1], forms[i], #code + 1
       local kept, n = {}, 0

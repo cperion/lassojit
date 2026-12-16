@@ -12,6 +12,7 @@ lua lassojit.lua fib sum                 # only these examples
 lua lassojit.lua fib --dump              # also print each native unit: stencils, offsets and operands
 lua lassojit.lua compile fib fib.img     # write an example's image
 lua lassojit.lua run fib.img 0 30 0      # run an image: main(n, f, k)
+lua test.lua                             # regression tests against the reference
 make -j                                  # build the native backend, the bundle and the executable
 ```
 
@@ -54,6 +55,7 @@ The modules follow the pipeline. Each starts with what it does and the section o
 | `fusion.lua` | Cycles of versions: the component stack, Patricia dispatch, fused regions. |
 | `native/` | The copy-and-patch backend (below). |
 | `util.lua` | Small table helpers. |
+| `test.lua` | Regression tests: small programs checked against `reference.lua`, types included. |
 | `bundle.lua` | Writes all of the above as one Lua file, or as an executable. |
 
 A good first read is `hir.lua`, then `reference.lua` (the meaning of everything), then `vm.lua`

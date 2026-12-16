@@ -113,7 +113,7 @@ pe.new_value, pe.hold, pe.drop, pe.where, pe.bind = new_value, hold, drop, where
 ---------------------------------------------------------------------------------------------------------
 -- A value as an operand of an operation key: "k3", "v12", or "pO1+2".
 local function value_key(v)
-  return v.const ~= nil and "k" .. v.const or v.id and "v" .. v.id or "p" .. v.base .. "+" .. v.offset
+  return v.const ~= nil and "k" .. hir.lit(v.const) or v.id and "v" .. v.id or "p" .. v.base .. "+" .. v.offset
 end
 -- What an arm has learned replaces the unknown.
 local function refine(S, v)
@@ -131,7 +131,9 @@ local function tag_of(S, v)
   if v.const ~= nil then return hir.tag(v.const) end
   if v.base then local t = S.env[cell(v.base, TAG)]; return t and t.const end
   local t = known(S, "tag " .. value_key(v))
-  return t and t.const
+  if t then return t.const end
+  local op, p = (OP_OF[v.id] or ""):match("^(%S+) (%S+)")   -- a tag or a comparison is an integer
+  if op == "tag" or (op == "bin" and hir.CMP[p]) then return INT end
 end
 local function number(S, v) local t = tag_of(S, v); return t == INT or t == FLOAT end
 -- An operation PE knows of without having computed it: a value of its own, until it is computed.
@@ -174,11 +176,13 @@ function pe.learn(S, c, truth)
   local key = OP_OF[c.id]
   local op, p, a, b = (key or ""):match("^(%S+) (%S+) (%S+) (%S+)$")
   if op == "bin" and hir.CMP[p] then S.learned[c.id] = truth and 1 or 0
-  elseif not truth then S.learned[c.id] = 0 end
+  elseif not truth and tag_of(S, c) == INT then S.learned[c.id] = 0 end   -- else it may be 0.0
   if op == "bin" and ((p == "eq" and truth) or (p == "ne" and not truth)) then
     local x, k = a:match("^v(%d+)$"), b:match("^k(.+)$")
     if not x then x, k = b:match("^v(%d+)$"), a:match("^k(.+)$") end
-    if x and k then S.learned[tonumber(x)] = tonumber(k) end
+    x, k = tonumber(x), k and tonumber(k)
+    -- 1 == 1.0: equality gives the value only between integers
+    if x and math.type(k) == "integer" and tag_of(S, { id = x }) == INT then S.learned[x] = k end
   end
 end
 
@@ -226,7 +230,7 @@ escape = function(S, v)
   for _, w in ipairs(words) do
     local x = w[2].base == id and { id = obj } or refine(S, w[2])
     local o = x.base and escape(S, x) or x.const or where(S, x.id)   -- a fresh object it holds escapes first
-    if x.const ~= 0 then S.out[#S.out + 1] = { "store", t, w[1], o } end
+    if not (x.const == 0 and math.type(x.const) == "integer") then S.out[#S.out + 1] = { "store", t, w[1], o } end
     S.env[place(obj, w[1])] = x.base and { id = S.holder[o] } or x   -- PE still knows its words
     if w[1] == TAG and x.const then S.ops["tag v" .. obj] = { const = x.const } end
   end
@@ -307,7 +311,10 @@ function partial.prim(S, p, a, b)
     end
   end
   if a.const ~= nil and b.const ~= nil then return { const = hir.PRIM[p](a.const, b.const) } end
-  if (p == "eq" or p == "ne") and a.id and a.id == b.id then return { const = p == "eq" and 1 or 0 } end
+  local ta = tag_of(S, a)
+  if (p == "eq" or p == "ne") and a.id and a.id == b.id and ta and ta ~= FLOAT then   -- NaN ~= NaN
+    return { const = p == "eq" and 1 or 0 }
+  end
   local key = "bin " .. p .. " " .. value_key(a) .. " " .. value_key(b)
   local done = computed(S, key)
   if done then return done end
@@ -475,7 +482,7 @@ local function copy_state(S)
            stack_base = S.stack_base }
 end
 local function same(a, b)
-  return (a.const ~= nil and a.const == b.const) or (a.id ~= nil and a.id == b.id)
+  return (a.const ~= nil and b.const ~= nil and hir.same_const(a.const, b.const)) or (a.id ~= nil and a.id == b.id)
       or (a.base ~= nil and a.base == b.base and a.offset == b.offset)
 end
 

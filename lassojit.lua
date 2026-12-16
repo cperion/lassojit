@@ -83,7 +83,7 @@ else
     local expect = reference.call(prog, "main", programs.input)
     for _, fuse in ipairs { false, true } do
       local got, stats = run(bytes, programs.input, fuse)
-      local ok = got == expect
+      local ok = hir.same_const(got, expect)
       failed = failed or not ok
       local result = tostring(got) .. (ok and " ok" or " WRONG, expected " .. tostring(expect))
       print(("%-10s %5s  %-10s  %-20s  versions %-3d fusions %-3d transfers %-7d %.3fs"):format(

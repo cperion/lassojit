@@ -27,6 +27,14 @@ hir.INT, hir.ARRAY, hir.TABLE, hir.FLOAT = 1, 2, 3, 4
 local scalar = { integer = hir.INT, float = hir.FLOAT }
 function hir.tag(v) return scalar[math.type(v)] or v[hir.TAG] end
 
+-- Constants are the same when their type and their bits are: 0, 0.0 and -0.0 are three constants.
+function hir.lit(k)                              -- exact, and read back by tonumber
+  if math.type(k) ~= "float" then return tostring(k) end
+  if k == math.huge then return "1e999" elseif k == -math.huge then return "-1e999" end
+  return ("%a"):format(k)
+end
+function hir.same_const(a, b) return math.type(a) == math.type(b) and hir.lit(a) == hir.lit(b) end
+
 -- Field names and hook names are symbols: small integers.
 local symbols, nsymbols = {}, 0
 function hir.symbol(name)

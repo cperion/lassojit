@@ -165,7 +165,8 @@ local function lower(body, slot, exit_live)
         if not kept[x] then
           local ins = put("push", operand(x)); layout[#layout + 1] = x
           reads[x] = reads[x] - 1
-          if type(x) == "string" and reads[x] == 0 and (defines(st, x) or not after[st][x]) then ins.last = true end
+          if type(x) == "string" and reads[x] == 0 and (defines(st, x) or not after[st][x])
+             and not (f.nested and mentions(f.nested, x)) then ins.last = true end   -- an arm may still read it
         end
       end
       local perm, taken, moved = { "perm", #layout }, {}, false

@@ -30,7 +30,7 @@ local context = {}
 -- Keys
 ---------------------------------------------------------------------------------------------------------
 local function word_key(w)
-  return w.const ~= nil and "k" .. w.const or w.reg or w.cell and "c" .. w.cell or "#" .. w.object
+  return w.const ~= nil and "k" .. hir.lit(w.const) or w.reg or w.cell and "c" .. w.cell or "#" .. w.object
 end
 local function objects_key(refs, objects, word)
   local f = {}
@@ -45,7 +45,7 @@ local function objects_key(refs, objects, word)
   return table.concat(f, ",")
 end
 local function tree_key(t)
-  if t.cell then return "c" .. t.cell elseif t.const ~= nil then return "k" .. t.const end
+  if t.cell then return "c" .. t.cell elseif t.const ~= nil then return "k" .. hir.lit(t.const) end
   local a = {}
   for _, x in ipairs(t.args) do a[#a + 1] = tree_key(x) end
   return "(" .. t.op .. " " .. table.concat(a, " ") .. ")"
@@ -60,8 +60,8 @@ end
 -- The identity of a context: versions of a block are keyed by it.
 function context.key(c)
   local f = {}
-  for _, e in ipairs(c.known) do f[#f + 1] = e.key .. "=" .. e.value end
-  for s, x in pairs(c.places) do f[#f + 1] = s .. "=" .. x end
+  for _, e in ipairs(c.known) do f[#f + 1] = e.key .. "=" .. hir.lit(e.value) end
+  for s, x in pairs(c.places) do f[#f + 1] = s .. "=" .. (type(x) == "number" and hir.lit(x) or x) end
   for s, x in pairs(c.equal) do f[#f + 1] = s .. "==" .. x end
   table.sort(f)
   return c.ip .. ":" .. c.cached .. ":" .. table.concat(f, ",") .. "|" .. objects_key(c.refs, c.objects, word_key)
@@ -70,7 +70,7 @@ end
 -- A context without the values of its constants: what versions of a block are compared by.
 function context.skeleton(node, c)
   local f = {}
-  for _, e in ipairs(c.known) do f[#f + 1] = e.key .. "=" .. e.value end
+  for _, e in ipairs(c.known) do f[#f + 1] = e.key .. "=" .. hir.lit(e.value) end
   for x, rep in pairs(c.equal) do f[#f + 1] = x .. "==" .. rep end
   f[#f + 1] = objects_key(c.refs, c.objects, function(w)
     return (w.const ~= nil or w.reg) and "v" or w.cell and "c" .. w.cell or "#" .. w.object

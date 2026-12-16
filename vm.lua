@@ -39,19 +39,6 @@ function vm.ring(t)
   return m
 end
 
-local ERR_TYPE, ERR_ZERO = hir.ERR_TYPE, hir.ERR_ZERO
-
--- A handler checks values in place, before consuming them. A test is { pre = statements computing
--- the condition, c = the condition, err = the error to halt with when it fails }.
-local function checked(tests, body)
-  local function from(i)
-    if i > #tests then return body end
-    local t = tests[i]
-    return cat(t.pre or {}, { { "if", t.c, from(i + 1), { { "halt", t.err } } } })
-  end
-  return from(1)
-end
-
 -- The handlers' own variables. They end with the instruction.
 local SCRATCH = {}
 for _, s in ipairs { "v", "x", "c", "n", "hk", "hi", "ix", "sh", "ns" } do SCRATCH[s] = true end
@@ -91,9 +78,6 @@ function vm.INTERP(code)
     l[1].ends = {}
     for j = 1, k do l[1].ends[j] = at(j) end
     return l
-  end
-  local function is_test(tag, k)                 -- the k-th value from the top has tag `tag`
-    return { pre = hir.has_tag("c", at(k), tag), c = "c", err = ERR_TYPE }
   end
   local function clear_frame()
     local l = {}

@@ -4,30 +4,30 @@ A small, complete implementation of [`docs/JIT.md`](docs/JIT.md): one
 partial evaluator, lazy basic block versioning over the interpreter's blocks, fusion of version cycles,
 and copy-and-patch native code.
 
-Linux x86-64, GCC, objdump, pkg-config and LuaJIT 2.1 (with its development files, for the executable).
+Linux x86-64, GCC, objdump, pkg-config, Lua 5.4 and its development headers.
 
 ```sh
-luajit lassojit.lua                         # every example, fusion off and on, checked against the reference
-luajit lassojit.lua fib sum                 # only these examples
-luajit lassojit.lua fib --dump              # also print each native unit: stencils, offsets and operands
-luajit lassojit.lua compile fib fib.img     # write an example's image
-luajit lassojit.lua run fib.img 0 30 0      # run an image: main(n, f, k)
-luajit test.lua                             # regression tests against the reference
+lua lassojit.lua                         # every example, fusion off and on, checked against the reference
+lua lassojit.lua fib sum                 # only these examples
+lua lassojit.lua fib --dump              # also print each native unit: stencils, offsets and operands
+lua lassojit.lua compile fib fib.img     # write an example's image
+lua lassojit.lua run fib.img 0 30 0      # run an image: main(n, f, k)
+lua test.lua                             # regression tests against the reference
 make -j                                  # build the native backend, the bundle and the executable
 ```
 
 The first run builds the native backend with your GCC (`native/build.lua`) into `build/`, and
-rebuilds it only when its sources change. `CC` and `OBJDUMP` choose the tools.
+rebuilds it only when its sources change. `CC`, `OBJDUMP` and `LUA_PC` (the Lua pkg-config module, e.g. `lua5.4`) choose the tools. Use the same Lua version to build and run.
 
 
 ### Two ways to ship
 
 `bundle.lua` (run by `make`) writes lassojit in one piece, two ways. Both take the same commands.
 
-- `build/lassojit.lua` (`luajit bundle.lua [output]`): every module and the C sources in one
-  Lua file. Copy it anywhere with LuaJIT; its first run builds the native backend with the user's GCC
+- `build/lassojit.lua` (`lua bundle.lua [output]`): every module and the C sources in one
+  Lua file. Copy it anywhere with Lua 5.4; its first run builds the native backend with the user's GCC
   into `~/.cache/lassojit/<hash>/`.
-- `build/lassojit` (`luajit bundle.lua --exe [output]`): an executable. Lua, the native
+- `build/lassojit` (`lua bundle.lua --exe [output]`): an executable. Lua, the native
   runtime (`native/main.c`, `native/native.c`) and the stencils are built in; it only needs the Lua
   shared library.
 

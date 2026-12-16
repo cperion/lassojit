@@ -1,6 +1,6 @@
 -- Writes test/golden.lua: the expected result of every operation on every pair of edge values, under the
 -- rules of alu.lua, computed independently with the arithmetic of Lua 5.4 (64-bit integers and doubles).
--- Run it with Lua 5.4 (not LuaJIT):  lua5.4 tools/golden.lua > test/golden.lua
+-- Run it with Lua 5.4:  lua5.4 tools/golden.lua > test/golden.lua
 assert(math.type and 1 // 1 == 1, "run me with Lua 5.4")
 
 local inf = math.huge

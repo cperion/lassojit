@@ -9,8 +9,6 @@
 --            to directly (any other exit returns to Lua). Returns one callable entry per unit.
 local hir = require "hir"
 local alu = require "alu"
-local B = require "bytes"
-local ffi = require "ffi"
 
 return function(dump)
 local native = require "native.runtime"          -- the C runtime and the stencils
@@ -77,7 +75,7 @@ return function(frame, fields, args)
           chunks[#chunks+1] = ""
         else
           local value = key == "NEXT" and (#bytes-pos) or assert(values[key], key)
-          chunks[#chunks+1] = B.pack32(value+add)
+          chunks[#chunks+1] = string.pack("<i4", value+add)
         end
         start = pos+4
       end
@@ -141,7 +139,7 @@ return function(frame, fields, args)
     for _, fix in ipairs(fixups) do
       local index, label, base = table.unpack(fix)
       assert(label.pc and label.pc < pc, "unbound continuation")
-      chunks[index] = B.pack32(label.pc-base)
+      chunks[index] = string.pack("<i4", label.pc-base)
     end
     local bytes = table.concat(chunks)
     assert(#bytes == pc)

@@ -11,7 +11,6 @@
 -- Every data operation has one meaning, written once against a binding `h` (MEANING below). The
 -- concrete binding (reference.lua) runs it on values; the partial binding (pe.lua) runs it on
 -- known and unknown values. The two cannot disagree.
-require "compat"
 local alu = require "alu"
 local hir = {}
 

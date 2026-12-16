@@ -329,40 +329,31 @@ function partial.prim(S, p, a, b)
   local x, y = operand(S, a), operand(S, b)
   return result(function(h) return { "bin", p, h, x, y } end, { key = key, kind = kind })
 end
-function partial.kget(_, name, i, j)
-  local row = hir.SHAPES[name][assert(i.const, "unknown constant table index")]
-  return { const = j and row[assert(j.const, "unknown constant row index")] or row }
+function partial.kget(S, name, i, j)
+  if i.const == nil or (j and j.const == nil) then          -- a shape not promoted yet: left for later
+    local x, y = operand(S, i), j and operand(S, j)
+    return result(function(h) return { "kget", h, name, x, y } end)
+  end
+  local row = hir.SHAPES[name][i.const]
+  return { const = j and row[j.const] or row }
 end
-function partial.anew(S, n)
-  local x = operand(S, n)
-  return result(function(h) return { "anew", h, x } end, { kind = hir.ARRAY })
-end
-function partial.alen(S, a)
-  local x = operand(S, a)
-  return result(function(h) return { "alen", h, x } end, { kind = INT })
-end
-function partial.aget(S, a, i)
-  local x, y = operand(S, a), operand(S, i)
-  return result(function(h) return { "aget", h, x, y } end)
-end
-function partial.aset(S, a, i, v) emit(S, { "aset", operand(S, a), operand(S, i), operand(S, v) }) end
 -- An allocation of known size is an object PE follows; it only exists in memory if it escapes.
 function partial.alloc(S, n)
-  if n.const ~= nil then return { base = pe.new_object(S, n.const), offset = 0 } end
+  if n.const ~= nil and not S.static then return { base = pe.new_object(S, n.const), offset = 0 } end
   local x = operand(S, n)
   return result(function(h) return { "alloc", h, x } end)
 end
 -- A word at a known offset, or at an index PE has a value for, is a place, whatever the base.
-function partial.load(S, o, i)
+function partial.load(S, o, i, op)
   if o.base and i.const ~= nil then return partial.read(S, cell(o.base, o.offset + i.const)) end
   local off = i.const ~= nil and i.const or i.id and "@" .. i.id
   if o.id and off and S.env[place(o.id, off)] then return refine(S, S.env[place(o.id, off)]) end
   local x, y = operand(S, o), operand(S, i)
-  return result(function(h) return { "load", h, x, y } end, {
+  return result(function(h) return { op or "load", h, x, y } end, {
     kind = (i.const == SHAPE or i.const == LEN) and INT or nil, at = o.id and off and { o.id, off } or nil })
 end
 -- Where nothing is promoted, a promotion is the load.
-function partial.promote(S, o, i) return partial.load(S, o, i) end
+function partial.promote(S, o, i) return partial.load(S, o, i, "promote") end
 -- The object whose word a `promote` statement asks for, when the word is not yet known: the version
 -- must end there (lbbv.lua). Nil when it is known, or in an object PE follows.
 function pe.promotion(S, st)
@@ -397,17 +388,6 @@ function partial.store(S, o, i, v)
   S.env[place(o.id, off)] = v
   if i.const == TAG then S.ops["tag v" .. o.id] = v end
 end
-function partial.tnew() return result(function(h) return { "tnew", h } end) end
-function partial.tmeta(S, o)
-  local x = operand(S, o)
-  return result(function(h) return { "tmeta", h, x } end)
-end
-function partial.tsetmeta(S, o, m) emit(S, { "tsetmeta", operand(S, o), operand(S, m) }) end
-function partial.tget(S, o, name)
-  local x = operand(S, o)
-  return result(function(h) return { "tget", h, x, name } end)
-end
-function partial.tset(S, o, name, v) emit(S, { "tset", operand(S, o), name, operand(S, v) }) end
 function partial.fref(_, name) return result(function(h) return { "fref", h, name } end) end
 pe.read, pe.write = partial.read, partial.write
 
@@ -481,8 +461,10 @@ end
 ---------------------------------------------------------------------------------------------------------
 -- Structured PE
 ---------------------------------------------------------------------------------------------------------
-function pe.new_state()
-  return { env = {}, locations = {}, holder = {}, ops = {}, learned = {}, out = {}, objects = {}, stack_base = 0 }
+-- `static`: PE of source code, before it is lowered. Its objects are not followed: what an object's words
+-- hold at a join is for the versions of the VM to know (context.lua), not for this PE.
+function pe.new_state(static)
+  return { static = static, env = {}, locations = {}, holder = {}, ops = {}, learned = {}, out = {}, objects = {}, stack_base = 0 }
 end
 -- A copy of S for one arm of an `if`.
 local function copy_state(S)
@@ -490,7 +472,7 @@ local function copy_state(S)
   for id, l in pairs(S.locations) do locations[id] = copy(l) end
   return { env = copy(S.env), locations = locations, holder = copy(S.holder), ops = copy(S.ops),
            learned = copy(S.learned), out = {}, objects = S.objects, turn = S.turn, cache = S.cache,
-           stack_base = S.stack_base }
+           stack_base = S.stack_base, static = S.static }
 end
 local function same(a, b)
   return (a.const ~= nil and a.const == b.const) or (a.id ~= nil and a.id == b.id)

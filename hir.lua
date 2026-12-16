@@ -22,6 +22,9 @@ local hir = {}
 -- array's length).
 hir.TAG, hir.SHAPE, hir.META, hir.LEN = -1, -2, -3, -4
 
+-- What a program halts with when a check fails (expand.lua, vm.lua).
+hir.ERR_TYPE, hir.ERR_BOUNDS, hir.ERR_ZERO = -1, -2, -3
+
 -- The kinds of values, as tags. abi.h numbers them the same way.
 hir.INT, hir.ARRAY, hir.TABLE, hir.FLOAT = 1, 2, 3, 4
 
@@ -102,22 +105,13 @@ hir.MEANING = {
   -- the VM's pointers move at a boundary; room on a stack is a matter of the unit that uses it
   bump  = function(h, n) h.write(n[2], h.prim("add", h.read(n[2]), h.lit(n[3]))) end,
   ensure = function() end,
-  -- the language level: arrays, tables with named fields, function references
-  anew  = function(h, n) h.write(n[2], h.anew(h.read(n[3]))) end,                -- new array of n zeros
-  alen  = function(h, n) h.write(n[2], h.alen(h.read(n[3]))) end,
-  aget  = function(h, n) h.write(n[2], h.aget(h.read(n[3]), h.read(n[4]))) end,
-  aset  = function(h, n) h.aset(h.read(n[2]), h.read(n[3]), h.read(n[4])) end,
-  tnew     = function(h, n) h.write(n[2], h.tnew()) end,
-  tmeta    = function(h, n) h.write(n[2], h.tmeta(h.read(n[3]))) end,
-  tsetmeta = function(h, n) h.tsetmeta(h.read(n[2]), h.read(n[3])) end,
-  tget     = function(h, n) h.write(n[2], h.tget(h.read(n[3]), n[4])) end,
-  tset     = function(h, n) h.tset(h.read(n[2]), n[3], h.read(n[4])) end,
+  -- a function reference
   fref     = function(h, n) h.write(n[2], h.fref(n[3])) end,
 }
 
 -- The variables a statement writes.
-local WRITES_FIRST = { const = true, mov = true, kget = true, call = true, anew = true, alen = true,
-  aget = true, alloc = true, load = true, promote = true, tag = true, tnew = true, tmeta = true, tget = true, fref = true }
+local WRITES_FIRST = { const = true, mov = true, kget = true, call = true, alloc = true, load = true,
+  promote = true, tag = true, fref = true }
 function hir.defs(st)
   local op = st[1]
   if op == "bin" then return { st[3] } end

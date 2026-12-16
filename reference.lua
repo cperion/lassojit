@@ -3,8 +3,16 @@
 local hir = require "hir"
 local alu = require "alu"
 
-local TAG, SHAPE, META, LEN = hir.TAG, hir.SHAPE, hir.META, hir.LEN
+local expand = require "expand"
+local META = hir.META
 local SHAPES = hir.SHAPES
+
+-- the @add hook of a metatable: the function a table's `@add` field names
+local function hook(meta)
+  local i = SHAPES.slots[meta[hir.SHAPE]][hir.SYM_ADD]
+  return i >= 0 and meta[i] or 0
+end
+local expanded = setmetatable({}, { __mode = "k" })   -- body -> its HIR over the primitives
 
 local reference = {}
 
@@ -23,29 +31,14 @@ function reference.call(prog, name, args)
       load = function(t, i) return t[i] end,
       store = function(t, i, v) t[i] = v end,
       alloc = function(n) local a = {}; for j = 0, n - 1 do a[j] = 0 end; return a end,
-      anew = function(n) local a = { [TAG] = hir.ARRAY, [LEN] = n }; for j = 0, n - 1 do a[j] = 0 end; return a end,
-      alen = function(a) return a[LEN] end,
-      aget = function(a, i) return a[i] end,
-      aset = function(a, i, v) a[i] = v end,
-      tnew = function() return { [TAG] = hir.TABLE, [SHAPE] = 0, [META] = 0 } end,
-      tmeta = function(t) return t[META] end,
-      tsetmeta = function(t, m) t[META] = m end,
-      tget = function(t, field)
-        local i = SHAPES.slots[t[SHAPE]][hir.symbol(field)]
-        return i >= 0 and t[i] or 0
-      end,
-      tset = function(t, field, v)
-        local sh, k = t[SHAPE], hir.symbol(field)
-        local i = SHAPES.slots[sh][k]
-        if i < 0 then i, t[SHAPE] = SHAPES.count[sh], SHAPES.successor[sh][k] end
-        t[i] = v
-      end,
+      promote = function(t, i) return t[i] end,
+      kget = function(name, i, j) local row = SHAPES[name][i]; if j then return row[j] end return row end,
       fref = function(fname) return fname end,
     }
     -- `+` on a table calls its metatable's @add hook with both operands
     h.prim = function(p, a, b)
       if p == "add" and hir.tag(a) == hir.TABLE then
-        return reference.call(prog, h.tget(a[META], "@add"), { a, b })
+        return reference.call(prog, hook(a[META]), { a, b })
       end
       return hir.PRIM[p](a, b)
     end
@@ -67,10 +60,13 @@ function reference.call(prog, name, args)
           end
         elseif op == "break" or op == "cont" then return op, st[2] or 0
         elseif op == "ret" then return "ret", h.read(st[2])
+        elseif op == "halt" then return "halt", h.read(st[2])
         elseif op == "call" then
           local a = {}
           for i, x in ipairs(st[4]) do a[i] = h.read(x) end
-          env[st[2]] = reference.call(prog, st[3], a)
+          local r, halted = reference.call(prog, st[3], a)
+          if halted then return "halt", r end
+          env[st[2]] = r
         elseif op == "tail" then
           local a = {}
           for i, x in ipairs(st[3]) do a[i] = h.read(x) end
@@ -78,8 +74,9 @@ function reference.call(prog, name, args)
         else error("reference: " .. op) end
       end
     end
-    local how, v = exec(f.body)
-    if how == "tail" then name, args = v[1], v[2] else return v end
+    expanded[f.body] = expanded[f.body] or expand.list(f.body)
+    local how, v = exec(expanded[f.body])
+    if how == "tail" then name, args = v[1], v[2] else return v, how == "halt" end
   end
 end
 

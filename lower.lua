@@ -30,8 +30,8 @@ local function form(st)
   if op == "halt" or op == "ret" then return { ops = { st[2] }, barrier = true } end
   if op == "call" then return { ops = st[4], dst = st[2] } end
   if op == "tail" then return { ops = st[3], barrier = true } end
-  if op == "tget" then return { ops = { st[3] }, dst = st[2] } end
-  if op == "tset" then return { ops = { st[2], st[4] } } end
+  if op == "promote" then return { ops = { st[3] }, dst = st[2] } end
+  if op == "kget" then return { ops = { st[4], st[5] }, dst = st[2] } end
   if op == "fref" then return { ops = {}, dst = st[2] } end
   if hir.MEANING[op] then
     local dst, ops = hir.defs(st)[1], {}
@@ -187,8 +187,8 @@ local function lower(body, slot, exit_live)
       elseif op == "bump" then put(op, st[2], st[3])
       elseif op == "exit" then put(op, st[2], st[3] ~= nil)
       elseif op == "bin" then ins = put(op, st[2])
-      elseif op == "tget" then ins = put(op, hir.symbol(st[4]))
-      elseif op == "tset" then put(op, hir.symbol(st[3]))
+      elseif op == "promote" then ins = put(op, st[4])
+      elseif op == "kget" then ins = put(op, st[3])
       elseif op == "fref" then put("push", st[3]).symbol = true
       elseif op == "call" then put(op, st[3]).symbol = true
       elseif op == "tail" then put(op, st[2]).symbol = true

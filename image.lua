@@ -21,6 +21,7 @@ local pe = require "pe"
 local lower = require "lower"
 local util = require "util"
 local alu = require "alu"
+local expand = require "expand"
 local memory = require "memory"
 
 local image = {}
@@ -38,7 +39,7 @@ function image.compile(prog, order)
   end
   for _, name in ipairs(order) do
     local f, loc, n = prog[name], {}, 0
-    local body = pe.unit(pe.new_state(), f.body)
+    local body = pe.unit(pe.new_state(true), expand.list(f.body))
     local function slot(s)
       if not loc[s] then assert(n < vm.NLOC, name .. ": frame too big"); loc[s] = "L" .. n; n = n + 1 end
       return loc[s]
@@ -53,8 +54,8 @@ function image.compile(prog, order)
   return { code = functions, params = params }
 end
 
-local OPS = { "pushl", "pushi", "pushf", "pushfn", "pop", "perm", "tag", "load", "store", "alloc", "anew",
-  "alen", "aget", "aset", "tnew", "tget", "tset", "tmeta", "tsetmeta", "call", "tail", "ret", "halt",
+local OPS = { "pushl", "pushi", "pushf", "pushfn", "pop", "perm", "tag", "load", "store", "alloc", "promote",
+  "kget slots", "kget count", "kget successor", "call", "tail", "ret", "halt",
   "if", "else", "end", "loop", "block", "break", "cont" }
 for _, p in ipairs(util.sorted_keys(hir.PRIM)) do OPS[#OPS + 1] = "bin " .. p end
 local OPCODE = {}
@@ -81,14 +82,14 @@ function image.encode(compiled, order)
       if op == "push" then
         if i.symbol then name = "pushfn" elseif type(i[2]) == "string" then name = "pushl"
         elseif alu.kind(i[2]) == "float" then name = "pushf" else name = "pushi" end
-      elseif op == "bin" then name = "bin " .. i[2] end
+      elseif op == "bin" or op == "kget" then name = op .. " " .. i[2] end
       byte(assert(OPCODE[name], name) | ((i.last or i.returned or i.to) and 0x40 or 0) | (i.inputs and 0x80 or 0))
       if name == "pushl" or name == "pop" then loc(i[2])
       elseif name == "pushi" then int(i[2])
       elseif name == "pushf" then out[#out + 1] = string.pack("<d", i[2].float)
       elseif name == "pushfn" or op == "call" or op == "tail" then uint(fnum[i[2]])
       elseif op == "perm" then for j = 2, 2 + i[2] do uint(i[j]) end
-      elseif op == "tget" or op == "tset" then uint(i[2] - 1)
+      elseif op == "promote" then int(i[2])
       elseif op == "break" or op == "cont" then uint(i[2]) end
       if i.to then loc(i.to) end
       if i.inputs then                           -- "@j" (a stack position) or a local, then a kind
@@ -151,7 +152,8 @@ function image.load(bytes)
         i = { "perm", uint() }
         for j = 3, 2 + i[2] do i[j] = uint() end
       elseif name:match("^bin ") then i = { "bin", name:sub(5) }
-      elseif name == "tget" or name == "tset" then i = { name, syms[uint() + 1] }
+      elseif name:match("^kget ") then i = { "kget", name:sub(6) }
+      elseif name == "promote" then i = { name, int() }
       elseif name == "call" or name == "tail" then i = { name, uint() }; i.symbol = true
       elseif name == "break" or name == "cont" then i = { name, uint() }
       else i = { name } end

@@ -19,7 +19,7 @@ local alu = require "alu"
 
 local memory = require "memory"
 local cat, cell_of = util.cat, memory.of
-local TAG, SHAPE, META, LEN = hir.TAG, hir.SHAPE, hir.META, hir.LEN
+local SHAPE, META = hir.SHAPE, hir.META
 
 local vm = {}
 
@@ -39,7 +39,7 @@ function vm.ring(t)
   return m
 end
 
-local ERR_TYPE, ERR_BOUNDS, ERR_ZERO = -1, -2, -3
+local ERR_TYPE, ERR_ZERO = hir.ERR_TYPE, hir.ERR_ZERO
 
 -- A handler checks values in place, before consuming them. A test is { pre = statements computing
 -- the condition, c = the condition, err = the error to halt with when it fails }.
@@ -122,23 +122,10 @@ function vm.INTERP(code)
     return cat(hir.has_tag("c", at(2), hir.INT), { { "if", "c",
       cat(hir.has_tag("c", at(1), hir.INT), { { "if", "c", op, op } }), other } })
   end
-  -- an index is in bounds: below the length, and not negative; each is a test of its own
-  local function in_bounds(ka, ki)
-    return { pre = { { "load", "n", at(ka), LEN }, { "bin", "lt", "c", at(ki), "n" } }, c = "c", err = ERR_BOUNDS },
-           { pre = { { "bin", "le", "c", 0, at(ki) } }, c = "c", err = ERR_BOUNDS }
-  end
-  -- a field access promotes the table's shape: with it known, the field's slot is a constant
-  local function field(k, key, found, missing)
-    return checked({ is_test(hir.TABLE, k) }, cat({ { "promote", "sh", at(k), SHAPE },
-      { "kget", "ix", "slots", "sh", key }, { "bin", "le", "c", 0, "ix" }, { "if", "c", found, missing } }))
-  end
   local function read_word(i)
     return produce(i, 2, function(d) return { { "load", d, at(2), at(1) } } end)
   end
   local function write_word() return cat({ { "store", at(3), at(2), at(1) } }, DROP(3)) end
-  local function header(i, offset)
-    return produce(i, 1, function(d) return { { "load", d, at(1), offset } } end)
-  end
 
   local handlers = {
     push = function(i) return cat(fetch(i[2], "v"), PUSH "v", i.last and put(i[2], 0) or {}) end,
@@ -161,30 +148,13 @@ function vm.INTERP(code)
     load = read_word,
     store = write_word,
     alloc = function(i) return produce(i, 1, function(d) return { { "alloc", d, at(1) } } end) end,
-    anew = function(i) return checked({ is_test(hir.INT, 1) }, cat({ { "mov", "n", at(1) } },
-      produce(i, 1, function(d) return { { "alloc", d, "n" }, { "store", d, TAG, hir.ARRAY },
-        { "store", d, LEN, "n" } } end))) end,
-    alen = function(i) return checked({ is_test(hir.ARRAY, 1) }, header(i, LEN)) end,
-    aget = function(i)
-      return checked({ is_test(hir.ARRAY, 2), is_test(hir.INT, 1), in_bounds(2, 1) }, read_word(i))
+    -- the word at offset i[2] of an object, promoted into the context (docs/JIT.md § Writing handlers)
+    promote = function(i) return produce(i, 1, function(d) return { { "promote", d, at(1), i[2] } } end) end,
+    -- a constant table of shapes, read at one or two keys on the stack
+    kget = function(i)
+      local k = i[2] == "count" and 1 or 2
+      return produce(i, k, function(d) return { { "kget", d, i[2], at(k), k == 2 and at(1) or nil } } end)
     end,
-    aset = function()
-      return checked({ is_test(hir.ARRAY, 3), is_test(hir.INT, 2), in_bounds(3, 2) }, write_word())
-    end,
-    tnew = function(i) return produce(i, 0, function(d) return { { "alloc", d, 0 }, { "store", d, TAG, hir.TABLE },
-      { "store", d, META, 0 }, { "store", d, SHAPE, 0 } } end) end,
-    tget = function(i)
-      return field(1, i[2], produce(i, 1, function(d) return { { "load", d, at(1), "ix" } } end),
-        produce(i, 1, function(d) return { { "const", d, 0 } } end))
-    end,
-    tset = function(i)
-      return field(2, i[2], cat({ { "store", at(2), "ix", at(1) } }, DROP(2)), cat({
-        { "kget", "ix", "count", "sh" }, { "kget", "ns", "successor", "sh", i[2] },
-        { "store", at(2), "ix", at(1) }, { "store", at(2), SHAPE, "ns" } }, DROP(2)))
-    end,
-    tmeta = function(i) return checked({ is_test(hir.TABLE, 1) }, header(i, META)) end,
-    tsetmeta = function() return checked({ is_test(hir.TABLE, 2) },
-      cat({ { "store", at(2), META, at(1) } }, DROP(2))) end,
     call = function(i) return call_to(i[2], i.next) end,
     tail = function(i) return cat(clear_frame(), { { "dispatch", i[2] } }) end,
     ret = function()                             -- the callee's frame is gone with its cells

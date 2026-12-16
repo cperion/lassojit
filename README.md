@@ -95,6 +95,25 @@ in the same image, and internal edges jump directly to those labels. Dynamic edg
 use Patricia splits with exact leaves. `native/native.c` maps the bytes writable,
 then executable. Only use trusted stencil files and HIR; this is not a sandbox.
 
+### Values
+
+A value is one 64-bit word (`native/abi.h`), told apart by its low bits:
+
+| low bits | what |
+|---|---|
+| `0` | an integer, 63 bits, shifted left by one |
+| `01` | a pointer into the run's heap |
+| `11` | a *flonum*: a double stored in the word |
+
+A flonum is the double's bits rotated left by three, with the two low bits set (Ruby's trick). It covers
+`+0.0` and the doubles whose exponent is within about 2^-255 .. 2^257, which is nearly every number a
+program computes; they cost no allocation anywhere: in registers, in cells, in tables and arrays. NaN,
+the infinities, `-0.0`, the very small and the very large doubles, and integers beyond 63 bits are boxes
+in the heap. Arithmetic and comparison stencils handle integers, flonums and an integer with a flonum
+inline, and send everything else (a box, an overflow, a result outside the range) to the helper, which
+runs Lua's own arithmetic. `test.lua` checks every operation on every pair of such edge values against
+the reference.
+
 The runtime keeps boxed values and objects for the lifetime of a run. Slow
 numeric operations use the Lua C API. A scalar result or dynamic exit value
 returns to Lua; guest registers and heap references stay in the native state.

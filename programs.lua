@@ -59,6 +59,16 @@ F.points = { params = { "k" }, body = {            -- two shapes alternate: {x, 
       { { "break" } } } } },
   { "ret", "s" } } }
 
+F.dots = { params = { "k" }, body = {              -- floats stored in fresh tables, then read back
+  { "const", "s", 0.0 }, { "const", "i", 0 },
+  { "loop", { { "bin", "lt", "c", "i", "k" },
+    { "if", "c", {
+        { "bin", "div", "h", "i", 2 }, { "tnew", "p" }, { "tset", "p", "x", "h" }, { "tset", "p", "y", 0.5 },
+        { "tget", "px", "p", "x" }, { "tget", "py", "p", "y" }, { "bin", "mul", "q", "px", "py" },
+        { "bin", "add", "s", "s", "q" }, { "bin", "add", "i", "i", 1 } },
+      { { "break" } } } } },
+  { "ret", "s" } } }
+
 F.vadd = { params = { "a", "b" }, body = {         -- the @add hook: a new vector, same metatable
   { "tnew", "r" }, { "tget", "ax", "a", "x" }, { "tget", "bx", "b", "x" }, { "bin", "add", "sx", "ax", "bx" },
   { "tset", "r", "x", "sx" }, { "tmeta", "m", "a" }, { "tsetmeta", "r", "m" }, { "ret", "r" } } }
@@ -85,7 +95,7 @@ local function sum_of(calls)
 end
 
 local programs = {
-  order = { "main", "sum", "count", "fib", "squares", "mean", "addall", "points", "vadd", "vecsum" },
+  order = { "main", "sum", "count", "fib", "squares", "mean", "addall", "points", "dots", "vadd", "vecsum" },
   input = { 100000, 22, 1000 },                  -- (n, f, k)
   mains = {},                                    -- name -> main body, in `runs` order
   runs = {},
@@ -102,6 +112,7 @@ main("mean", { { "mean", { "n" } } })
 main("addall", { { "addall", { "n", "n" } } })
 main("addall.5", { { "addall", { "y", "n" }, pre = { { "bin", "add", "y", "n", 0.5 } } } })
 main("points", { { "points", { "n" } } })
+main("dots", { { "dots", { "n" } } })
 main("vecsum", { { "vecsum", { "n" } } })
 main("mean+sum", { { "mean", { "n" } }, { "sum", { "n" } } })
 main("all", {

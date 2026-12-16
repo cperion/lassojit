@@ -30,6 +30,8 @@ static Val encode(State *s, int index) {
         return (uintptr_t)p | 1;
     }
     double n = luaL_checknumber(L, index);
+    Val x;
+    if (flonum_of(n, &x)) return x;
     Box *p = allocate(s, 0); p->header[3] = 2*FLOAT; p->number = n;
     return (uintptr_t)p | 1;
 }
@@ -40,7 +42,8 @@ static int64_t integer(State *s, Val x) {
     return box(x)->integer;
 }
 static void number(State *s, Val x) {
-    if (tag(x) == 2*FLOAT) lua_pushnumber(s->L, box(x)->number);
+    if (is_flonum(x)) lua_pushnumber(s->L, flonum_value(x));
+    else if (tag(x) == 2*FLOAT) lua_pushnumber(s->L, box(x)->number);
     else lua_pushinteger(s->L, integer(s, x));
 }
 

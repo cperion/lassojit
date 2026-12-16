@@ -43,25 +43,33 @@ step("alloc", "DA", function(d,a) return d.."=S->alloc(S,"..a..");" end)
 step("load", "DAB", function(d,a,b) return d.."=S->load(S,"..a..","..b..");" end)
 step("store", "DAB", function(d,a,b) return "S->store(S,"..d..","..a..","..b..");" end)
 
--- In-range integer arithmetic stays in the stencil. The helper implements
--- the same Lua arithmetic for floats, overflow, division and modulo.
+-- Arithmetic stays in the stencil when it is on two integers (no overflow), on two flonums, or on an
+-- integer and a flonum, and its result is an integer or a flonum. NaN, infinities, -0.0, very small and
+-- very large results, boxed operands, modulo and everything else take the helper, which implements the
+-- same Lua arithmetic: the slow continuation has the original arguments. In particular, do not commit
+-- the destination before the last test: it may alias either operand.
 local cmp = { lt="<", le="<=", eq="==", ne="!=" }
+local float = { add="+", sub="-", mul="*", div="/" }
 for _, p in ipairs { "add", "sub", "mul", "div", "mod", "lt", "le", "eq", "ne" } do
-  local split = p ~= "div" and p ~= "mod"
+  local split = p ~= "mod"
   step(split and "slow"..p or p, "DAB", function(d,a,b)
     return ("%s=S->arith(S,%s,%s,%s);"):format(d,p:upper(),a,b)
   end)
-  -- The slow continuation has the original arguments. In particular, do
-  -- not commit the destination on overflow: it may alias either operand.
   if split then
     step(p, "DAB", function(d,a,b)
-      local head = ("int64_t x=(int64_t)%s, y=(int64_t)%s;"):format(a,b)
+      local head = ("Val u=%s, v=%s, w; double p=0, q=0;"):format(a,b)
       local slow = " { TAIL TARGET(ARGS); } "
-      if cmp[p] then
-        return head .. "if (TARGET_FIRST((x|y)&1))" .. slow .. ("%s=2*(x%s y);"):format(d,cmp[p])
+      if cmp[p] then                             -- an integer against a flonum must convert exactly
+        return head .. ("if (!((u|v)&1)) w=(int64_t)u%s(int64_t)v; "):format(cmp[p])
+          .. "else { if (TARGET_FIRST(!compare_pair(u,v,&p,&q)))" .. slow
+          .. ("w=p%sq; } "):format(cmp[p]) .. d .. "=2*w;"
       end
-      local x = p == "mul" and "x/2" or "x"
-      return head .. ("int64_t z; if (TARGET_FIRST(((x|y)&1) || __builtin_%s_overflow(%s,y,&z)))"):format(p,x) .. slow .. d.."=(Val)z;"
+      local flo = ("if (TARGET_FIRST(!number_of(u,&p) || !number_of(v,&q) || !flonum_of(p%sq,&w)))"):format(float[p])
+        .. slow
+      if p == "div" then return head .. flo .. d .. "=w;" end
+      local x = p == "mul" and "(int64_t)u/2" or "(int64_t)u"
+      return head .. ("if (!((u|v)&1)) { int64_t z; if (TARGET_FIRST(__builtin_%s_overflow(%s,(int64_t)v,&z)))"):format(p,x)
+        .. slow .. "w=(Val)z; } else { " .. flo .. "} " .. d .. "=w;"
     end)
   end
 end

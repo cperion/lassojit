@@ -1,4 +1,4 @@
--- Compiling the program into an image, and loading it (docs/architecture/JIT.md § Compiling the program).
+-- Compiling the program into an image, and loading it (docs/JIT.md § Compiling the program).
 --
 -- The image is the only artifact: versions, contexts, traces and native code are all derived at run
 -- time from it and INTERP. It is the program's LIR as compact bytecode:

@@ -1,22 +1,21 @@
 # lassojit
 
-A small, complete implementation of [`docs/architecture/JIT.md`](../docs/architecture/JIT.md): one
+A small, complete implementation of [`docs/JIT.md`](docs/JIT.md): one
 partial evaluator, lazy basic block versioning over the interpreter's blocks, fusion of version cycles,
 and copy-and-patch native code.
 
 Linux x86-64, GCC, objdump, pkg-config, Lua 5.4 and its development headers.
-From the repository root:
 
 ```sh
-lua poc/lassojit.lua                         # every example, fusion off and on, checked against the reference
-lua poc/lassojit.lua fib sum                 # only these examples
-lua poc/lassojit.lua fib --dump              # also print each native unit: stencils, offsets and operands
-lua poc/lassojit.lua compile fib fib.img     # write an example's image
-lua poc/lassojit.lua run fib.img 0 30 0      # run an image: main(n, f, k)
-make -j -C poc/native                        # build the native backend, the bundle and the executable
+lua lassojit.lua                         # every example, fusion off and on, checked against the reference
+lua lassojit.lua fib sum                 # only these examples
+lua lassojit.lua fib --dump              # also print each native unit: stencils, offsets and operands
+lua lassojit.lua compile fib fib.img     # write an example's image
+lua lassojit.lua run fib.img 0 30 0      # run an image: main(n, f, k)
+make -j                                  # build the native backend, the bundle and the executable
 ```
 
-The first run builds the native backend with your GCC (`native/build.lua`) into `build/lassojit/`, and
+The first run builds the native backend with your GCC (`native/build.lua`) into `build/`, and
 rebuilds it only when its sources change. `CC`, `OBJDUMP` and `LUA_PC` (the Lua pkg-config module,
 e.g. `lua5.4`) choose the tools. Use the same Lua version to build and run.
 
@@ -24,16 +23,16 @@ e.g. `lua5.4`) choose the tools. Use the same Lua version to build and run.
 
 `bundle.lua` (run by `make`) writes lassojit in one piece, two ways. Both take the same commands.
 
-- `build/lassojit/lassojit.lua` (`lua poc/bundle.lua [output]`): every module and the C sources in one
+- `build/lassojit.lua` (`lua bundle.lua [output]`): every module and the C sources in one
   Lua file. Copy it anywhere with Lua 5.4; its first run builds the native backend with the user's GCC
   into `~/.cache/lassojit/<hash>/`.
-- `build/lassojit/lassojit` (`lua poc/bundle.lua --exe [output]`): an executable. Lua, the native
+- `build/lassojit` (`lua bundle.lua --exe [output]`): an executable. Lua, the native
   runtime (`native/main.c`, `native/native.c`) and the stencils are built in; it only needs the Lua
   shared library.
 
 ```sh
-build/lassojit/lassojit compile all all.img
-build/lassojit/lassojit run all.img 100000 22 1000
+build/lassojit compile all all.img
+build/lassojit run all.img 100000 22 1000
 ```
 
 ## Reading order
@@ -82,7 +81,7 @@ is removed. Set `OBJDUMP` to use another objdump.
 To inspect an unpatched register addition (`r0 = r1 + r2`):
 
 ```sh
-objdump -dr -j .text.st_add012 build/lassojit/stencils.o
+objdump -dr -j .text.st_add012 build/stencils.o
 ```
 
 `native/backend.lua` maps `r0..r2` to argument positions, cells `L<k>` and `S<j>` to

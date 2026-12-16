@@ -1,4 +1,4 @@
--- Copy-and-patch for the structured residual HIR (docs/architecture/JIT.md § The backends).
+-- Copy-and-patch for the structured residual HIR (docs/JIT.md § The backends).
 -- Each stencil is GCC's function body for one operation and one combination of operand kinds, plus
 -- the list of its operand and continuation relocations (generate.lua, extract.lua).
 --

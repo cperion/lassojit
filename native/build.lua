@@ -1,4 +1,4 @@
--- Building the native backend with the user's compiler (docs/architecture/JIT.md § The backends).
+-- Building the native backend with the user's compiler (docs/JIT.md § The backends).
 --
 -- From the sources native/files.lua gives, into its directory:
 --   stencils.c    generate.lua: every operation, for every combination of operand kinds

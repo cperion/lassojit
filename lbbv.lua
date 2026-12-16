@@ -1,4 +1,4 @@
--- Lazy basic block versioning (docs/architecture/JIT.md § Block versioning, § Running).
+-- Lazy basic block versioning (docs/JIT.md § Block versioning, § Running).
 --
 -- A version is PE of one block of INTERP under a context. Versions are compiled lazily: an exit is
 -- linked to its target version the first time it is taken. The run loop executes native code, and on

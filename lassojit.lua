@@ -1,4 +1,4 @@
--- lassojit: a small, complete implementation of docs/architecture/JIT.md.
+-- lassojit: a small, complete implementation of docs/JIT.md.
 --
 --   programs.lua   HIR programs
 --      │  image.compile: PE each function on what is known statically (pe.lua), lower to LIR (lower.lua)
@@ -10,11 +10,11 @@
 --                  to native code (native/), linked lazily as exits are taken; cycles of versions
 --                  are fused into native regions (fusion.lua)
 --
---   lua poc/lassojit.lua [program ...] [--dump]      compile and run the examples, fusion off and on,
+--   lua lassojit.lua [program ...] [--dump]      compile and run the examples, fusion off and on,
 --                                                    checked against the reference interpreter
---   lua poc/lassojit.lua compile <program> <file>    write an example's image
---   lua poc/lassojit.lua run <file> [input ...] [--dump]   run an image (fusion on); `main` gets the inputs
---   lua poc/lassojit.lua build                       build the native backend (the first run does too)
+--   lua lassojit.lua compile <program> <file>    write an example's image
+--   lua lassojit.lua run <file> [input ...] [--dump]   run an image (fusion on); `main` gets the inputs
+--   lua lassojit.lua build                       build the native backend (the first run does too)
 --
 -- bundle.lua writes all of it as one Lua file, or as an executable taking the same commands.
 local root = arg and arg[0] and arg[0]:match("^(.*[/])") or "./"

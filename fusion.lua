@@ -1,4 +1,4 @@
--- SCC fusion (docs/architecture/JIT.md § Running: incremental strongly connected components,
+-- SCC fusion (docs/JIT.md § Running: incremental strongly connected components,
 -- § Fusing a region).
 --
 -- The run loop (lbbv.lua) records the path of components it walks on a stack. Returning to a component

@@ -1,7 +1,7 @@
 -- Write lassojit as one self-contained Lua file, or as an executable.
 --
---   lua poc/bundle.lua [output]          default output: build/lassojit/lassojit.lua
---   lua poc/bundle.lua --exe [output]    default output: build/lassojit/lassojit
+--   lua bundle.lua [output]          default output: build/lassojit.lua
+--   lua bundle.lua --exe [output]    default output: build/lassojit
 --
 -- Starting from lassojit.lua, it follows every `require "name"` to the module's source and embeds it as
 -- package.preload[name]; lassojit.lua itself runs last. A required name with no Lua source is a C
@@ -14,7 +14,7 @@
 local root = arg[0]:match("^(.*[/])") or "./"
 package.path = root .. "?.lua;" .. package.path
 local exe = arg[1] == "--exe"
-local output = arg[exe and 2 or 1] or root .. "../build/lassojit/lassojit" .. (exe and "" or ".lua")
+local output = arg[exe and 2 or 1] or root .. "build/lassojit" .. (exe and "" or ".lua")
 local util = require "util"
 local build = require "native.build"
 local files = require "native.files"
@@ -57,7 +57,7 @@ local function visit(name, source)
 end
 visit("lassojit", read(root .. "lassojit.lua"))
 
-local out = { "-- lassojit, bundled from poc/ by poc/bundle.lua. Commands: see lassojit.lua at the end.\n"
+local out = { "-- lassojit, bundled by bundle.lua. Commands: see lassojit.lua at the end.\n"
            .. (exe and "" or "-- The first run builds the native backend (GCC, objdump, pkg-config, the Lua headers).\n") }
 for _, name in ipairs(order) do
   if name ~= "lassojit" then

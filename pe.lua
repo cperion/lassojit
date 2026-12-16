@@ -1,4 +1,4 @@
--- The partial evaluator (docs/architecture/JIT.md § The partial evaluator).
+-- The partial evaluator (docs/JIT.md § The partial evaluator).
 --
 -- PE runs HIR on what it knows. Each data operation runs its one meaning (hir.MEANING) through the
 -- partial binding below: on known values it evaluates; on unknown values it emits the operation once,

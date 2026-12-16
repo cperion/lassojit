@@ -1,4 +1,4 @@
--- Lowering: HIR to the VM's LIR (docs/architecture/JIT.md § Why a stack).
+-- Lowering: HIR to the VM's LIR (docs/JIT.md § Why a stack).
 --
 -- Lowering is stack scheduling. A statement pushes its operands, its instruction consumes them and
 -- leaves its result on top. The result goes into a variable (the instruction's destination `to`),

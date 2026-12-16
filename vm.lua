@@ -1,4 +1,4 @@
--- The stack VM, and its interpreter INTERP written in HIR (docs/architecture/JIT.md § The registerized VM).
+-- The stack VM, and its interpreter INTERP written in HIR (docs/JIT.md § The registerized VM).
 --
 -- The VM's state is two pointers, F (the running frame, on the return stack) and M (the top of the
 -- data stack), plus memory. Its registers r0 .. r(NREGS-1) cache the top cells of the data stack.

@@ -1,4 +1,4 @@
--- The HIR: the one IR of the technique (docs/architecture/JIT.md § HIR).
+-- The HIR: the one IR of the technique (docs/JIT.md § HIR).
 --
 -- Programs are written in it, PE runs on it, versions and traces are made of it, and the VM's
 -- interpreter (vm.lua) is written in it. A statement is an array { op, operands... }. An operand is a

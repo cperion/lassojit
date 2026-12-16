@@ -1,4 +1,4 @@
--- Contexts and boundaries (docs/architecture/JIT.md § Data, § Memory, § Generalization).
+-- Contexts and boundaries (docs/JIT.md § Data, § Memory, § Generalization).
 --
 -- A context is what is known at the entry of a block:
 --   ip       the LIR instruction the block starts at (nil when only known at run time)

@@ -239,6 +239,20 @@ function context.leave(S, target, value)
       assert(v and v.base and S.objects[v.base], "a fresh object the target follows has escaped")
       mine[n] = v.base
     end
+    -- an object only another object holds is the one in that object's word
+    local more = true
+    while more do
+      more = false
+      for n, o in pairs(objects.objects) do
+        for off, w in pairs(o.words) do
+          if w.object and mine[n] and not mine[w.object] then
+            local v = S.env[cell(mine[n], off)]
+            assert(v and v.base and S.objects[v.base], "a fresh object the target follows has escaped")
+            mine[w.object], more = v.base, true
+          end
+        end
+      end
+    end
     for n, o in pairs(objects.objects) do
       for off, w in pairs(o.words) do if w.reg then regs_of[cell(mine[n], off)] = w.reg end end
     end
@@ -426,24 +440,37 @@ function context.generalize(c, old)
   for _, o in ipairs(c.objects) do for _, w in pairs(o.words) do if w.reg then used[w.reg] = true end end end
   local free = {}
   for _, r in ipairs(vm.REGS) do if not used[r] then free[#free + 1] = r end end
-  local keep, n = {}, {}
+  local words_of, gone = {}, {}
   for i, o in ipairs(c.objects) do
-    local words, gone = {}, false
+    local words = {}
     for off, w in pairs(o.words) do
       local w0 = old.objects[i] and old.objects[i].words[off]
       if w.const ~= nil and not (w0 and w0.const == w.const) then
         changed = true
         local r = table.remove(free, 1)
-        if r then words[off] = { reg = r } else gone = true end
-      else words[off] = w end
+        if r then words[off] = { reg = r } else gone[i] = true end
+      else words[off] = w.object and { object = w.object } or w end
     end
-    if not gone then keep[#keep + 1] = { size = o.size, words = words }; n[i] = #keep end
+    words_of[i] = words
   end
   if not changed then return nil end
-  for i, o in ipairs(keep) do                     -- renumbered: an escaping object's referents go too
-    for off, w in pairs(o.words) do
-      if w.object then if n[w.object] then w.object = n[w.object] else o.words[off] = nil end end
+  -- An object escapes together with the objects it refers to and those that refer to it: a word that
+  -- held an escaping object would otherwise read as a fresh word, zero.
+  local more = true
+  while more do
+    more = false
+    for i, o in ipairs(c.objects) do
+      for _, w in pairs(o.words) do
+        if w.object and gone[i] ~= gone[w.object] then gone[i], gone[w.object], more = true, true, true end
+      end
     end
+  end
+  local keep, n = {}, {}
+  for i, o in ipairs(c.objects) do
+    if not gone[i] then keep[#keep + 1] = { size = o.size, words = words_of[i] }; n[i] = #keep end
+  end
+  for i, o in ipairs(keep) do                     -- renumbered
+    for _, w in pairs(o.words) do if w.object then w.object = n[w.object] end end
     g.objects[i] = o
   end
   for cl, i in pairs(c.refs) do if n[i] then g.refs[cl] = n[i] end end

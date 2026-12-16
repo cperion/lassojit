@@ -1,6 +1,6 @@
 // The runtime: plain C, no Lua API (luart.c is the Lua module over it). The stencils call the
 // helpers in State. A helper that fails longjmps back to rt_run, which returns -1 and the message.
-// The Lua side owns the lifetime of a run (rt_free) and of each RX code image (rt_unlink).
+// The Lua side owns the lifetime of a run (rt_free), and with it its code arena.
 #include "abi.h"
 #include <setjmp.h>
 #include <stdio.h>
@@ -8,7 +8,11 @@
 #include <sys/mman.h>
 #include <errno.h>
 
-typedef struct { size_t used; jmp_buf jump; char error[160]; State state; } Run;   // state last: globals follow
+typedef struct {
+    size_t used; jmp_buf jump; char error[160];
+    unsigned char *code; size_t size;            // the code arena
+    State state;                                 // last: globals follow
+} Run;
 enum { GLOBALS = 1 << 16 };
 #define RUN(s) ((Run *)((char *)(s) - offsetof(Run, state)))
 
@@ -132,6 +136,7 @@ State *rt_new(size_t frame, size_t fields) {
 }
 void rt_free(State *s) {
     if (!s) return;
+    if (RUN(s)->code) munmap(RUN(s)->code, RUN(s)->size);
     while (s->heap) { Box *p = s->heap; s->heap = p->next; free(p); }
     free(s->rbase); free(s->mbase);
     free(RUN(s));
@@ -164,21 +169,27 @@ long rt_slot(State *s, Val v) {
     s->globals[run->used] = v;
     return (char *)&s->globals[run->used++] - (char *)s;
 }
-// Code is written, then made read-only and executable. Only the trusted in-process stencil linker
-// supplies it.
-void *rt_link(const void *bytes, size_t size) {
-    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return NULL;
-    memcpy(p, bytes, size);
-    if (mprotect(p, size, PROT_READ | PROT_EXEC)) { munmap(p, size); return NULL; }
-    return p;
+// The code arena: one mapping, so that every jump between units fits a rel32. Code is appended to it
+// and patched in place (an exit linked to its target), so it stays writable and executable. Only
+// the trusted in-process stencil linker writes it.
+int rt_code(State *s, size_t size) {
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return 0;
+    RUN(s)->code = p; RUN(s)->size = size;
+    return 1;
 }
-void rt_unlink(void *code, size_t size) { munmap(code, size); }
-// Run from `fn`, a stencil's address. Returns the exit id, or -1 and rt_error. `out` is the exit's value.
-long rt_run(State *s, void *fn, int64_t *i, double *d, int *kind) {
+int rt_write(State *s, size_t at, const void *bytes, size_t n) {
     Run *run = RUN(s);
+    if (!run->code || at > run->size || n > run->size - at) return 0;
+    memcpy(run->code + at, bytes, n);
+    return 1;
+}
+// Run from offset `at` of the arena. Returns the exit id, or -1 and rt_error. `out` is the exit's value.
+long rt_run(State *s, size_t at, int64_t *i, double *d, int *kind) {
+    Run *run = RUN(s);
+    if (!run->code || at >= run->size) { snprintf(run->error, sizeof run->error, "invalid entry point"); return -1; }
     if (setjmp(run->jump)) return -1;
-    uintptr_t id = ((Handler *)fn)(s, s->F, s->M, s->r[0], s->r[1], s->r[2]);
+    uintptr_t id = ((Handler *)(run->code + at))(s, s->F, s->M, s->r[0], s->r[1], s->r[2]);
     *kind = rt_unpack(s->out, i, d);
     return (long)id;
 }

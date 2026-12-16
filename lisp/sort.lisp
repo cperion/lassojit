@@ -1,0 +1,20 @@
+; n pseudo-random numbers, sorted by insertion, then a checksum of the sorted array.
+(define (random seed) (mod (+ (* seed 1103515245) 12345) 2147483648))
+
+(define (checksum a n)
+  (let ((s 0))
+    (for (i 0 n) (set! s (+ (* s 31) (aref a i))))
+    s))
+
+(define (main n)
+  (let ((a (array n)) (seed 42))
+    (for (i 0 n)
+      (set! seed (random seed))
+      (aset! a i (mod seed 1000)))
+    (for (i 1 n)
+      (let ((x (aref a i)) (j (- i 1)))
+        (while (and (>= j 0) (> (aref a j) x))
+          (aset! a (+ j 1) (aref a j))
+          (set! j (- j 1)))
+        (aset! a (+ j 1) x)))
+    (checksum a n)))

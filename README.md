@@ -12,6 +12,7 @@ lua lassojit.lua fib sum                 # only these examples
 lua lassojit.lua fib --dump              # also print each native unit: stencils, offsets and operands
 lua lassojit.lua compile fib fib.img     # write an example's image
 lua lassojit.lua run fib.img 0 30 0      # run an image: main(n, f, k)
+lua lassojit.lua lisp lisp/queens.lisp 8 # run a lassolisp program, checked against the reference
 lua test.lua                             # regression tests against the reference
 make -j                                  # build the native backend, the bundle and the executable
 ```
@@ -44,6 +45,7 @@ The modules follow the pipeline. Each starts with what it does and the section o
 |---|---|
 | `lassojit.lua` | The driver: compile, load, run each example with fusion off and on, check the result. |
 | `programs.lua` | The example programs, written in HIR. |
+| `lisp.lua` | lassolisp: a small Lisp read and compiled to HIR; programs in `lisp/`. |
 | `hir.lua` | The HIR: a minimal set of statements, one meaning per operation, run-time values, shapes. |
 | `expand.lua` | The library: arrays, tables, `+` with its metatable hook and `%` with its guards, written once in HIR over the primitives. |
 | `memory.lua` | The names of the memory cells PE tracks (frame, stack, fresh object words, places). |
@@ -92,11 +94,17 @@ objdump -dr -j .text.st_add012 build/stencils.o
 `native/backend.lua` maps `r0..r2` to argument positions, cells `L<k>` and `S<j>` to
 `F+k` and `M+j`, and residual temporaries and constants to global cells. `F` and
 `M` only move at the end of a unit (`bump`); a unit that reaches past its frame or
-above `M` first makes room (`ensure`). It patches branches and places arithmetic
-slow paths after the region. Every member of a fused component has a native entry
-in the same image, and internal edges jump directly to those labels. Dynamic edges
-use Patricia splits with exact leaves. `native/native.c` maps the bytes writable,
-then executable. Only use trusted stencil files and HIR; this is not a sandbox.
+above `M` first makes room (`ensure`). All code goes into one code arena per run: main code
+from its start, arithmetic slow paths and exit stubs in a cold half. A static exit is a `jmp` to a
+stub that returns to Lua; the first time it is taken, its target is compiled and the `jmp` patched
+to it, or, when that `jmp` is the last code compiled, the target is compiled over it and the
+code falls through. Only stubs, dynamic exits and `halt` return to Lua. Every member of a fused
+component has a native entry and internal edges jump directly to those labels; the jumps linked to
+a member are patched to its new entry, and code that falls into its old entry finds a `jmp` there.
+An arm going to a stub waits in the cold half; if it is taken first, its `if` is laid out again the
+other way round, so that its target can be placed. Dynamic edges use Patricia splits with exact leaves.
+`native/rt.c` maps the arena writable and executable, since linking patches it. Only use
+trusted stencil files and HIR; this is not a sandbox.
 
 ### Values
 

@@ -15,6 +15,9 @@
 --   lua lassojit.lua compile <program> <file>    write an example's image
 --   lua lassojit.lua run <file> [input ...] [--dump]   run an image (fusion on); `main` gets the inputs
 --   lua lassojit.lua build                       build the native backend (the first run does too)
+--   lua lassojit.lua lisp <file> [input ...]     run a lassolisp program (lisp.lua) like the examples:
+--                                                    fusion off and on, checked against the reference
+-- --hot N fuses a cycle of versions once it has run N times (default lbbv.HOT); --dump prints the code.
 --
 -- bundle.lua writes all of it as one Lua file, or as an executable taking the same commands.
 local root = arg and arg[0] and arg[0]:match("^(.*[/])") or "./"
@@ -28,9 +31,14 @@ local lbbv = require "lbbv"
 local reference = require "reference"
 local programs = require "programs"
 
-local dump, words = false, {}
-for _, a in ipairs(arg) do
-  if a == "--dump" then dump = true else words[#words + 1] = a end
+local dump, hot, words = false, nil, {}
+local i = 1
+while arg[i] do
+  local a = arg[i]
+  if a == "--dump" then dump = true
+  elseif a == "--hot" then i = i + 1; hot = assert(math.tointeger(tonumber(arg[i])), "--hot N: a count")
+  else words[#words + 1] = a end
+  i = i + 1
 end
 local command = words[1]
 
@@ -48,7 +56,7 @@ local function run(bytes, input, fuse)
   local program = vm.instantiate(loaded.functions, loaded.order)
   program.live = image.liveness(loaded.code)
   local new_backend = require "native.backend" (dump)
-  local J = lbbv.new(program, new_backend(vm.W, #hir.symbol_names(), input), { fuse = fuse, dump = dump })
+  local J = lbbv.new(program, new_backend(vm.W, #hir.symbol_names(), input), { fuse = fuse, dump = dump, hot = hot })
   local t0 = os.clock()
   local got = lbbv.run(J, loaded.entry.main, input)
   J.stats.time = os.clock() - t0
@@ -77,19 +85,38 @@ elseif command == "run" then
     stats.versions, stats.fusions, stats.transfers, stats.time))
 
 else
-  local selected = #words > 0 and words or programs.runs
-  local failed = false
-  for _, name in ipairs(selected) do
-    local prog, bytes = example(name)
-    local expect = reference.call(prog, "main", programs.input)
+  -- Run `prog` on `input` with fusion off and on, checked against the reference. Returns whether both agree.
+  local function check(name, prog, bytes, input)
+    local t0 = os.clock()
+    local expect, halted = reference.call(prog, "main", input)
+    local tref = os.clock() - t0
+    local ok_all = true
     for _, fuse in ipairs { false, true } do
-      local got, stats = run(bytes, programs.input, fuse)
+      local got, stats = run(bytes, input, fuse)
       local ok = got == expect
-      failed = failed or not ok
+      ok_all = ok_all and ok
       local result = alu.show(got) .. (ok and " ok" or " WRONG, expected " .. alu.show(expect))
-      print(("%-10s %5s  %-10s  %-20s  versions %-3d fusions %-3d transfers %-7d %.3fs"):format(
+      print(("%-10s %5s  %-10s  %-20s  versions %-3d fusions %-3d transfers %-7d %.3fs%s"):format(
         fuse and "" or name, fuse and "" or #bytes .. " B", fuse and "fusion on" or "fusion off", result,
-        stats.versions, stats.fusions, stats.transfers, stats.time))
+        stats.versions, stats.fusions, stats.transfers, stats.time,
+        fuse and "" or ("   (reference %.3fs%s)"):format(tref, halted and ", halted" or "")))
+    end
+    return ok_all
+  end
+  local failed = false
+  if command == "lisp" then
+    local file = assert(words[2], "lisp <file> [input ...]")
+    local f = assert(io.open(file, "rb"))
+    local prog, order = require("lisp").program(f:read("a"))
+    f:close()
+    local input = {}
+    for i = 3, #words do input[#input + 1] = alu.parse(assert(tonumber(words[i]) and words[i], "not a number: " .. words[i])) end
+    local bytes = image.encode(image.compile(prog, order), order)
+    failed = not check(file:match("([^/]*)%.%w+$") or file, prog, bytes, input)
+  else
+    for _, name in ipairs(#words > 0 and words or programs.runs) do
+      local prog, bytes = example(name)
+      failed = not check(name, prog, bytes, programs.input) or failed
     end
   end
   if failed then os.exit(1) end

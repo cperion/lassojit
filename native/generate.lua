@@ -93,6 +93,14 @@ generate("jump", "", function() return "TAIL TARGET(ARGS);" end)
 generate("branch", "A", function(a)
   return "if (TARGET_FIRST(!truth("..a.."))) { TAIL TARGET(ARGS); } TAIL NEXT(ARGS);"
 end)
+-- The same branches the other way round, to TARGET when the condition holds: an `if` laid out with
+-- its else arm first (backend.flip).
+generate("branchit", "A", function(a)
+  return "if (__builtin_expect("..a.." != 0, 0)) { TAIL TARGET(ARGS); } TAIL NEXT(ARGS);"
+end)
+generate("brancht", "A", function(a)
+  return "if (TARGET_FIRST(truth("..a.."))) { TAIL TARGET(ARGS); } TAIL NEXT(ARGS);"
+end)
 generate("exit", "A", function(a)
   return "S->out="..a.."; S->F=F; S->M=M; S->r[0]=r0; S->r[1]=r1; S->r[2]=r2; return (uintptr_t)ID;"
 end)

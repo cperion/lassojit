@@ -2,7 +2,8 @@
 --
 -- 1. alu.lua against test/golden.lua: every operation on every pair of edge values, computed
 --    independently with Lua 5.4 (tools/golden.lua).
--- 2. Small HIR programs whose result, type included, must match the reference.
+-- 2. Small HIR programs whose result, type included, must match the reference, and lassolisp
+--    programs: the ones in lisp/ on small inputs, and the shapes that found bugs.
 -- 3. The same operations on the same pairs through the JIT: the stencils and the runtime's helpers.
 local root = arg[0]:match("^(.*[/])") or "./"
 package.path = root .. "?.lua;" .. package.path
@@ -13,14 +14,17 @@ local vm = require "vm"
 local image = require "image"
 local lbbv = require "lbbv"
 local reference = require "reference"
+local lisp = require "lisp"
 local backend = require "native.backend" (false)
 local F = alu.float
 
-local function jit(prog, input, fuse)
-  local loaded = image.load(image.encode(image.compile(prog, { "main" }), { "main" }))
+local function jit(prog, input, fuse, order)
+  order = order or { "main" }
+  local loaded = image.load(image.encode(image.compile(prog, order), order))
   local program = vm.instantiate(loaded.functions, loaded.order)
   program.live = image.liveness(loaded.code)
-  local J = lbbv.new(program, backend(vm.W, #hir.symbol_names(), input), { fuse = fuse })
+  -- a cycle is fused at once, so that small inputs exercise fusion too
+  local J = lbbv.new(program, backend(vm.W, #hir.symbol_names(), input), { fuse = fuse, hot = 1 })
   return lbbv.run(J, loaded.entry.main, input)
 end
 
@@ -34,6 +38,12 @@ local function show(v) return v == nil and "nothing" or alu.show(v) end
 local inf = math.huge
 local big = alu.parse("4611686018427387903")      -- 2^62 - 1, the largest INT
 local tests = {                                  -- name, inputs (n, f, k), body of main
+  -- n*f - (f*k - (k*n - (n-f))): left first it needs 5 stack cells, in Sethi–Ullman order 3 (lower.lua).
+  -- (`+` would not do: the check for its hook reads each operand twice, so no tree goes through it.)
+  { "a right-deep expression", { 3, 5, 7 },
+    { { "bin", "mul", "t1", "n", "f" }, { "bin", "mul", "t2", "f", "k" }, { "bin", "mul", "t3", "k", "n" },
+      { "bin", "sub", "t4", "n", "f" }, { "bin", "sub", "t5", "t3", "t4" }, { "bin", "sub", "t6", "t2", "t5" },
+      { "bin", "sub", "t7", "t1", "t6" }, { "ret", "t7" } } },
   -- a condition an arm reads again is still live (lower.lua)
   { "if n: return n", { 42, 0, 0 }, { { "if", "n", { { "ret", "n" } }, { { "ret", 7 } } } } },
   { "if n: return n + 1", { 42, 0, 0 },
@@ -139,6 +149,53 @@ for _, t in ipairs(tests) do
     if not (ok0 == ok and (not ok or same(got, expect))) then
       fail(("FAIL %s (fusion %s): expected %s, got %s"):format(name, fuse and "on" or "off",
         ok0 and show(expect) or "an error", ok and show(got) or got))
+    end
+  end
+end
+
+-- lassolisp: name, source (or a file in lisp/), input
+local lisp_tests = {
+  { "sieve", "sieve.lisp", 100 }, { "sort", "sort.lisp", 30 }, { "mandel", "mandel.lisp", 10 },
+  { "queens", "queens.lisp", 5 }, { "bodies", "bodies.lisp", 10 }, { "interp", "interp.lisp", 20 },
+  -- main has no caller: its tail call is a call (image.lua)
+  { "a tail call out of main", "(define (twice x) (* 2 x)) (define (main n) (twice n))", 10 },
+  -- a generalized context follows a fresh table only a fresh array holds (context.leave)
+  { "a table in a fresh array", [[
+      (define (mk) (let ((b (table))) (put! b 'x 1.0) b))
+      (define (main n)
+        (let ((a (array 1)))
+          (aset! a 0 (mk))
+          (for (s 0 n) (let ((b (aref a 0))) (put! b 'x (+ (get b 'x) 1.0))))
+          (get (aref a 0) 'x)))]], 10 },
+  -- an `if`'s arms read `good` only through their exits: it is not dead after the test (lower.lua)
+  { "a cell the exits read", [[
+      (define (main n)
+        (let ((t 0))
+          (for (row 0 n)
+            (for (col 0 n)
+              (let ((good 1) (r 0))
+                (while (and good (< r row))
+                  (when (= r col) (set! good 0))
+                  (set! r (+ r 1)))
+                (set! t (+ t good)))))
+          t))]], 4 },
+}
+for _, t in ipairs(lisp_tests) do
+  local name, src, n = table.unpack(t)
+  if src:match("%.lisp$") then
+    local f = assert(io.open(root .. "lisp/" .. src, "rb"))
+    src = f:read("a")
+    f:close()
+  end
+  local prog, order = lisp.program(src)
+  local input = { n }
+  local ok0, expect = pcall(reference.call, prog, "main", input)
+  for _, fuse in ipairs { false, true } do
+    local ok, got = pcall(jit, prog, input, fuse, order)
+    runs = runs + 1
+    if not (ok0 and ok and same(got, expect)) then
+      fail(("FAIL lisp %s (fusion %s): expected %s, got %s"):format(name, fuse and "on" or "off",
+        ok0 and show(expect) or expect, ok and show(got) or got))
     end
   end
 end

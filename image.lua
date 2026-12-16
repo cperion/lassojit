@@ -37,9 +37,30 @@ function image.compile(prog, order)
       for _, x in ipairs(i) do if type(x) == "table" and type(x[1]) == "table" then halts(x) end end
     end
   end
+  -- `main` has no caller to return to: a tail call out of it is a call, then the end of the program.
+  local function calls(list)
+    local out = {}
+    for _, st in ipairs(list) do
+      if st[1] == "tail" then
+        local t = hir.temp()
+        out[#out + 1] = { "call", t, st[2], st[3] }
+        out[#out + 1] = { "ret", t }
+      else
+        local c = st
+        if st[1] == "if" or st[1] == "loop" or st[1] == "block" then
+          c = {}
+          for k, v in pairs(st) do c[k] = v end
+          if st[1] == "if" then c[3], c[4] = calls(st[3]), calls(st[4]) else c[2] = calls(st[2]) end
+        end
+        out[#out + 1] = c
+      end
+    end
+    return out
+  end
   for _, name in ipairs(order) do
     local f, loc, n = prog[name], {}, 0
     local body = pe.unit(pe.new_state(true), expand.list(f.body))
+    if name == "main" then body = calls(body) end
     local function slot(s)
       if not loc[s] then assert(n < vm.NLOC, name .. ": frame too big"); loc[s] = "L" .. n; n = n + 1 end
       return loc[s]

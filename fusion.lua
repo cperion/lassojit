@@ -194,15 +194,15 @@ local function fuse(J, component)
     entry[#entry + 1] = { "exit", #exits }
     bodies[n + i] = entry
   end
-  local functions = J.backend(bodies, destinations)
-  component.exits = exits
-  for i, e in ipairs(members) do e.fn = functions[n + i] end
+  -- Every member is entered at its new entry, by the run loop and by the jumps already linked to it.
+  local entries = J.compile(bodies, destinations, exits)
+  for i, e in ipairs(members) do J.move(e, entries[n + i]) end
 end
 
 -- A newly reached entry. The graph is the history of one walk, so its condensation is exactly the
 -- stack: every component on it reaches the top, and returning to a component on it proves the suffix
--- can reach its start. That suffix is contracted into one component and fused. No traversal of the
--- graph is needed.
+-- can reach its start. That suffix is contracted into one component, to be fused once it runs hot. No
+-- traversal of the graph is needed.
 function fusion.observe(J, stack, entry)
   local c = entry.component
   if not c.position then
@@ -217,6 +217,13 @@ function fusion.observe(J, stack, entry)
     end
     stack[i] = nil
   end
+  -- it is fused once it has run hot (lbbv.run)
+  if not c.pending then c.pending, c.heat = true, 0 end
+end
+
+-- Fuse a pending component.
+function fusion.fuse(J, c)
+  c.pending = nil
   fuse(J, c)
 end
 

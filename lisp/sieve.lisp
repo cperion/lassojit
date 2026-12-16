@@ -1,0 +1,12 @@
+; The primes below n, by the sieve of Eratosthenes.
+(define (main n)
+  (let ((flags (array n)) (count 0))
+    (for (i 2 n) (aset! flags i 1))
+    (for (i 2 n)
+      (when (= (aref flags i) 1)
+        (set! count (+ count 1))
+        (let ((j (* i i)))
+          (while (< j n)
+            (aset! flags j 0)
+            (set! j (+ j i))))))
+    count))

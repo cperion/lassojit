@@ -100,6 +100,17 @@ struct State {
     Val globals[];
 };
 
+// A C function, called through the FFI. System V passes integers in rdi, rsi, ... and doubles in xmm0,
+// xmm1, ... whatever their order, so one prototype of 6 integers and 8 doubles calls any function that
+// takes at most that many of each; it reads the ones it has. The doubles are passed as variadic
+// arguments: the same registers, and `al` says 8 of them may be used, so a variadic function (printf)
+// is called the same way, declared with the types of the call. A float argument is its bits in the
+// low half of its double.
+typedef int64_t CFunI(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, ...);
+typedef double CFunD(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, ...);
+typedef float CFunF(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, ...);
+#define CARGS(i, d) i[0], i[1], i[2], i[3], i[4], i[5], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+
 #define PARAMS State *S, Val *F, Val *M, Val r0, Val r1, Val r2, Val r3, Val r4, Val r5, Val r6, Val r7, Val r8, \
     double f0, double f1, double f2, double f3, double f4, double f5, double f6, double f7
 #define ARGS S, F, M, r0, r1, r2, r3, r4, r5, r6, r7, r8, f0, f1, f2, f3, f4, f5, f6, f7

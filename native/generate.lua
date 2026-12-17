@@ -101,6 +101,47 @@ step("box", "DA", function(d,a)
   return ("{ Val w; if (!flonum_of(%s,&w)) w=S->box(S,%s); %s=w; }"):format(a,a,d)
 end, "wf")
 
+-- The FFI (backend.lua), one stencil of each kind per C type (hir.CTYPES; ptr, cstr and bool are i64,
+-- i64 and u8). An int crosses as its 63 bits converted to the C type, a number as a double converted to
+-- it; what comes back is converted to an int, or boxed as a float.
+--   <t>arg D A   the argument A, as a <t>, into its staging cell D (6 integers, then 8 doubles)
+--   <t>cc D      the call of the C function whose address (an int) is in the global cell at offset B,
+--                its arguments in the staging area at offset A; its result, a <t>, in D (voidcc: 0)
+--   <t>ld D A    D = the <t> at pointer A (an int) plus ID bytes
+--   <t>st A B    the <t> at pointer A plus ID bytes = B
+local CTYPES = { { "i8", "int8_t" }, { "u8", "uint8_t" }, { "i16", "int16_t" }, { "u16", "uint16_t" },
+  { "i32", "int32_t" }, { "u32", "uint32_t" }, { "i64", "int64_t" }, { "u64", "uint64_t" },
+  { "f32", "float" }, { "f64", "double" } }
+local CALL = "int64_t *gi=(int64_t *)&CELL(S,A); double *gd=(double *)&CELL(S,A)+6; "
+  .. "void *fn=(void *)(uintptr_t)(CELL(S,B)>>1); "
+local ADDR = "char *p=(char *)(uintptr_t)((int64_t)%s>>1)+(intptr_t)ID; "
+local function boxed(d) return ("Val w; if (!flonum_of(r,&w)) w=S->box(S,r); %s=w;"):format(d) end
+for _, ct in ipairs(CTYPES) do
+  local t, c = ct[1], ct[2]
+  if t:sub(1, 1) == "f" then
+    local from = "double x=0; number_of(%s,&x); " .. c .. " y=(" .. c .. ")x; "
+    step(t.."arg", "DA", function(d,a) return ("{ "..from.."Val w=0; memcpy(&w,&y,sizeof y); %s=w; }"):format(a,d) end)
+    local f = t == "f32" and "CFunF" or "CFunD"
+    step(t.."cc", "D", function(d) return CALL .. "{ double r=((" .. f .. " *)fn)(CARGS(gi,gd)); " .. boxed(d) .. " }" end)
+    step(t.."ld", "DA", function(d,a)
+      return ("{ "..ADDR..c.." y; memcpy(&y,p,sizeof y); double r=y; "..boxed(d).." }"):format(a)
+    end)
+    step(t.."st", "AB", function(a,b) return ("{ "..ADDR..from.."memcpy(p,&y,sizeof y); }"):format(a,b) end)
+  else
+    step(t.."arg", "DA", function(d,a) return ("%s=(Val)(int64_t)("..c..")((int64_t)%s>>1);"):format(d,a) end)
+    step(t.."cc", "D", function(d)
+      return CALL .. ("%s=(Val)(int64_t)("..c..")((CFunI *)fn)(CARGS(gi,gd))<<1;"):format(d)
+    end)
+    step(t.."ld", "DA", function(d,a)
+      return ("{ "..ADDR..c.." y; memcpy(&y,p,sizeof y); %s=(Val)(int64_t)y<<1; }"):format(a,d)
+    end)
+    step(t.."st", "AB", function(a,b)
+      return ("{ "..ADDR..c.." y=("..c..")((int64_t)%s>>1); memcpy(p,&y,sizeof y); }"):format(a,b)
+    end)
+  end
+end
+step("voidcc", "D", function(d) return CALL .. ("((CFunI *)fn)(CARGS(gi,gd)); %s=0;"):format(d) end)
+
 -- A branch on an integer has no slow path: only zero is false.
 generate("branchi", "A", function(a)
   return "if (__builtin_expect("..a.." == 0, 0)) { TAIL TARGET(ARGS); } TAIL NEXT(ARGS);"

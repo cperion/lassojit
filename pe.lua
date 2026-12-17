@@ -394,6 +394,25 @@ function partial.store(S, o, i, v)
   if i.const == TAG then S.ops["tag v" .. o.id] = v end
 end
 function partial.fref(_, name) return result(function(h) return { "fref", h, name } end) end
+-- C is residual: it acts on the world, and keeps its place among the rest. What a C call or a load
+-- gives is of the kind its C type says. C memory is not the VM's: PE knows nothing of it, and C never
+-- reaches the VM's memory (nothing gives it an address there).
+local function c_kind(t) return t ~= "void" and hir.ctype(t).class == "f" and FLOAT or INT end
+function partial.ffi(S, name, sig, args)
+  local _, r = hir.signature(sig)
+  local ops = {}
+  for i, v in ipairs(args) do ops[i] = operand(S, v) end
+  return result(function(h) return { "ffi", h, name, sig, table.unpack(ops) } end, { kind = c_kind(r) })
+end
+function partial.cload(S, t, p, off)
+  local x = operand(S, p)
+  return result(function(h) return { "cload", h, t, x, off } end, { kind = c_kind(t) })
+end
+function partial.cstore(S, t, p, off, v)
+  emit(S, { "cstore", t, operand(S, p), off, operand(S, v) })
+end
+-- a C string's address is only known where the program runs: the backend asks the runtime for it
+function partial.cstr(_, text) return result(function(h) return { "cstr", h, text } end, { kind = INT }) end
 pe.read, pe.write = partial.read, partial.write
 
 -- The binding `h` hir.MEANING runs against, for state S.

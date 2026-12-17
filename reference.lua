@@ -11,6 +11,14 @@ local expanded = setmetatable({}, { __mode = "k" })   -- body -> its HIR over th
 
 local reference = {}
 
+-- C (hir.CTYPES), through the native runtime: a value as the runtime takes it for C type t, and back.
+local function native() return require "native.runtime" end
+local function c_in(t, x) return hir.ctype(t).class == "f" and alu.double(x) or x end
+local function c_out(t, r)
+  if t == "void" then return 0 end
+  return hir.ctype(t).class == "f" and alu.float(r) or alu.int(r)
+end
+
 -- Call function `name` of `prog` with `args` and return its result. A function reference is the
 -- function's name.
 function reference.call(prog, name, args)
@@ -29,6 +37,15 @@ function reference.call(prog, name, args)
       promote = function(t, i) return t[i] end,
       kget = function(name, i, j) local row = SHAPES[name][i]; if j then return row[j] end return row end,
       fref = function(fname) return fname end,
+      ffi = function(name, sig, args)
+        local types, result = hir.signature(sig)
+        local values = {}
+        for j, x in ipairs(args) do values[j] = c_in(types[j], x) end
+        return c_out(result, native().ccall(assert(native().symbol(name), "no C function " .. name), types, result, values))
+      end,
+      cload = function(t, p, off) return c_out(t, native().cload(t, p + off)) end,
+      cstore = function(t, p, off, v) native().cstore(t, p + off, c_in(t, v)) end,
+      cstr = function(text) return native().cstr(text) end,
     }
     h.prim = function(p, a, b) return hir.PRIM[p](a, b) end
 

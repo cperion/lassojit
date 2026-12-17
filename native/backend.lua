@@ -55,6 +55,18 @@ return function(frame, fields, args)
     return literals[key]
   end
   local ends = { main = 0, cold = COLD }         -- where the next code goes
+  -- The FFI's staging area: 6 int64 and 8 double arguments, in consecutive global cells (generate.lua).
+  local staging = native.slot(state)
+  for k = 1, 13 do assert(native.slot(state) == staging + 8 * k, "the staging area is not contiguous") end
+  -- the stencils' C scalar for a C type (generate.lua)
+  local function scalar(t) return t == "ptr" and "i64" or t == "cstr" and "i64" or t == "bool" and "u8" or t end
+  local functions = {}                           -- a C function's name -> the global cell of its address
+  local function cfunction(name)
+    if not functions[name] then
+      functions[name] = literal(alu.int(assert(native.symbol(name), "no C function " .. name)))
+    end
+    return functions[name]
+  end
   local backend = {}
 
   -- Can code be laid out over the site's jump? Only when that jump is the last code, and is not the
@@ -75,6 +87,8 @@ return function(frame, fields, args)
     -- temporaries are global cells.
     local function operand(x)
       if alu.is(x) then return "g", literal(x) end
+      local k = x:match("^~(%d+)$")               -- a cell of the FFI's staging area
+      if k then return "g", staging + 8 * tonumber(k) end
       local reg = x:match("^r(%d)$") or x:match("^xmm(%d)$")
       if reg then return reg end
       local loc = x:match("^R(%-?%d+)$")
@@ -93,8 +107,10 @@ return function(frame, fields, args)
     local unit = names and names.unit            -- the label of the unit being laid out
     local function bind(label) label.pc = out.pc; bound[#bound+1] = label end
     -- Copy a stencil at the end of the current stream; returns its offset in the arena.
-    local function emit(op, d, a, b, id, target)
+    -- `holes`: hole values that are not operands (the FFI's A and B)
+    local function emit(op, d, a, b, id, target, holes)
       local suffix, values = "", { ID = id }
+      for k, v in pairs(holes or {}) do values[k] = v end
       local function arg(key, x)
         if x == nil then return end
         local mode, offset = operand(x)
@@ -222,6 +238,10 @@ return function(frame, fields, args)
       if op == "mov" or op == "const" or op == "tag" or op == "alloc" then return { st[3] }, st[2] end
       if op == "load" then return { st[3], st[4] }, st[2] end
       if op == "store" then return { st[2], st[3], st[4] }, nil end
+      if op == "ffi" then return { table.unpack(st, 5) }, st[2] end
+      if op == "cload" then return { st[4] }, st[2] end
+      if op == "cstore" then return { st[3], st[5] }, nil end
+      if op == "cstr" then return {}, st[2] end
       return {}, nil
     end
     local function word_op(st)
@@ -263,10 +283,33 @@ return function(frame, fields, args)
       bind(other); local no = gen(st[4]); settle(); bind(join)
       return yes and no
     end
+    -- C: a call, its arguments first into the staging area (6 integers, then 8 doubles), its result in
+    -- dst; a load or a store at a pointer plus a constant offset; a C string, the runtime's address.
+    local function ffi(st)
+      local types, result = hir.signature(st[4])
+      local ni, nd = 0, 0
+      for j, t in ipairs(types) do
+        if hir.ctype(t).class == "i" then emit(scalar(t) .. "arg", "~" .. ni, st[4 + j]); ni = ni + 1
+        else emit(scalar(t) .. "arg", "~" .. (6 + nd), st[4 + j]); nd = nd + 1 end
+      end
+      local call = result == "void" and "voidcc" or scalar(result) .. "cc"
+      emit(call, st[2], nil, nil, nil, nil, { A = staging, B = cfunction(st[3]) })
+    end
+    local function c(st)
+      local op = st[1]
+      if op == "ffi" then ffi(st)
+      elseif op == "cload" then emit(scalar(st[3]) .. "ld", st[2], st[4], nil, st[5])
+      elseif op == "cstore" then emit(scalar(st[2]) .. "st", nil, st[3], st[5], st[4])
+      else emit("mov", st[2], alu.int(native.cstr(st[3]))) end
+    end
     gen = function(body)
       for _, st in ipairs(body) do
         local op = st[1]
-        if op == "bin" and floaty(st) then float_op(st)
+        if op == "ffi" or op == "cload" or op == "cstore" or op == "cstr" then
+          local w = word_op(st)
+          c(st)
+          if w then forget(w) end
+        elseif op == "bin" and floaty(st) then float_op(st)
         elseif op == "bin" or op == "mov" or op == "const" or op == "tag" or op == "alloc" or op == "load"
                or op == "store" then
           local w = word_op(st)

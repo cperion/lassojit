@@ -8,6 +8,9 @@
 --   { "break", depth }   { "cont", depth }   { "ret", x }   { "halt", x }
 --   { "call", dst, function_name, { args } }   { "tail", function_name, { args } }
 --   { "calli", dst, f, { args } }               a call of the function a variable holds (`fref`)
+--   { "ccall", dst, name, signature, args... }  a call of a C function (hir.signature)
+--   { "cget", dst, type, ptr, offset }  { "cput", type, ptr, offset, value }  a C value in C memory
+--   { "cstr", dst, text }                        a pointer to a C string
 --
 -- Every data operation has one meaning, written once against a binding `h` (MEANING below). The
 -- concrete binding (reference.lua) runs it on values; the partial binding (pe.lua) runs it on
@@ -108,11 +111,54 @@ hir.MEANING = {
   ensure = function() end,
   -- a function reference
   fref     = function(h, n) h.write(n[2], h.fref(n[3])) end,
+  -- C, which acts on the world: never folded, each keeps its place among the others. The arguments
+  -- are of the kinds the C types say (the library checks them, expand.lua).
+  -- ffi dst name signature args...: the C function `name`, called
+  ffi = function(h, n)
+    local args = {}
+    for i = 5, #n do args[#args + 1] = h.read(n[i]) end
+    h.write(n[2], h.ffi(n[3], n[4], args))
+  end,
+  -- cload dst type pointer offset, cstore type pointer offset value: a C value of type `type` in C
+  -- memory, at a pointer (an int) plus a constant offset in bytes
+  cload = function(h, n) h.write(n[2], h.cload(n[3], h.read(n[4]), n[5])) end,
+  cstore = function(h, n) h.cstore(n[2], h.read(n[3]), n[4], h.read(n[5])) end,
+  -- cstr dst text: a pointer to a C string, `text` and a zero byte, that lives as long as the program
+  cstr = function(h, n) h.write(n[2], h.cstr(n[3])) end,
 }
+
+-- The C types, as C knows them: `class` is "i" for an integer (a pointer is one too) and "f" for a
+-- floating point number, and says how a value crosses: an int, or a float. `c` is the C type's name.
+hir.CTYPES = {
+  i8  = { class = "i", size = 1, c = "int8_t" },  u8  = { class = "i", size = 1, c = "uint8_t" },
+  i16 = { class = "i", size = 2, c = "int16_t" }, u16 = { class = "i", size = 2, c = "uint16_t" },
+  i32 = { class = "i", size = 4, c = "int32_t" }, u32 = { class = "i", size = 4, c = "uint32_t" },
+  i64 = { class = "i", size = 8, c = "int64_t" }, u64 = { class = "i", size = 8, c = "uint64_t" },
+  f32 = { class = "f", size = 4, c = "float" },   f64 = { class = "f", size = 8, c = "double" },
+  bool = { class = "i", size = 1, c = "uint8_t" }, ptr = { class = "i", size = 8, c = "int64_t" },
+  cstr = { class = "i", size = 8, c = "int64_t" },
+}
+for _, t in pairs(hir.CTYPES) do t.align = t.size end   -- System V: a scalar aligns on its size
+function hir.ctype(name) return (assert(hir.CTYPES[name], "not a C type: " .. tostring(name))) end
+
+-- A C function's signature, "<types>><result>": "f64,i32>f64" is double f(double, int32_t); "void"
+-- as the result gives 0. Returns the argument types, as a list of names, and the result's.
+function hir.signature(sig)
+  local list, result = sig:match("^([%w,]*)>(%w+)$")
+  assert(list, "a C signature is <type>,...><type>: " .. tostring(sig))
+  local args, ni, nf = {}, 0, 0
+  for t in list:gmatch("[^,]+") do
+    args[#args + 1] = t
+    if hir.ctype(t).class == "i" then ni = ni + 1 else nf = nf + 1 end
+  end
+  assert(result == "void" or hir.ctype(result), sig)
+  assert(ni <= 6 and nf <= 8, "at most 6 integer and 8 floating point arguments: " .. sig)
+  return args, result
+end
 
 -- The variables a statement writes.
 local WRITES_FIRST = { const = true, mov = true, kget = true, call = true, calli = true, alloc = true, load = true,
-  promote = true, tag = true, fref = true }
+  promote = true, tag = true, fref = true, ffi = true, ccall = true, cload = true, cstr = true, cget = true }
 function hir.defs(st)
   local op = st[1]
   if op == "bin" then return { st[3] } end

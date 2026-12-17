@@ -109,6 +109,32 @@ other way round, so that its target can be placed. Dynamic edges use Patricia sp
 `native/rt.c` maps the arena writable and executable, since linking patches it. Only use
 trusted stencil files and HIR; this is not a sandbox.
 
+### C
+
+C types are named (`hir.CTYPES`): `i8 u8 i16 u16 i32 u32 i64 u64 f32 f64`, and `bool`, `ptr`, `cstr`. A
+pointer is an int. The HIR has four primitives for C, each with one meaning; the library (`expand.lua`)
+checks the kinds of what they are given, which PE folds when it knows them:
+
+- `ffi dst name sig args...` calls a C function: `name` is `"symbol"` or `"library:symbol"` (the
+  library is loaded the first time), `sig` its signature, `"f64,i32>f64"`.
+- `cload dst type ptr off` and `cstore type ptr off v` read and write C memory, at a constant offset.
+- `cstr dst text` is the address of a C string, which the runtime keeps for as long as the program runs.
+
+C acts on the world: PE keeps each in its place, and never follows C memory, which is not the VM's (C
+gets no address in it). In lassolisp, `(extern "libm.so.6" (hypot f64 f64 -> f64))` declares C
+functions called by name, `(defstruct body (tag u8) (pos vec2) (hist i16 4))` lays a C struct out as
+System V does (in the frontend: HIR knows no structs), and `(cget body.pos p)`, `(cput! vec2.x q v)`,
+`(sizeof body)` and `"text"` use them (`lisp/ffi.lisp`).
+
+The backend has four stencils per C type: `<t>arg` puts an argument in a staging area (6 integers,
+then 8 doubles), `<t>cc` calls through the function's address in a global cell, `<t>ld` and `<t>st`
+read and write at a pointer plus an immediate offset. System V passes integers and doubles in
+separate registers whatever their order, so one prototype of 6 integers and 8 doubles calls any
+function of at most that many; the doubles go as variadic arguments, in the same registers with `al`
+set, so a variadic function is called the same way, declared with the types of its call. The stencil
+is the ABI adapter: Clang compiled the moves into the System V registers and the saving of the VM's
+registers around the call; nothing is marshalled at run time.
+
 ### Values
 
 A value is one 64-bit word (`native/abi.h`), told apart by its low bits:

@@ -13,7 +13,7 @@
 --
 -- The VM's code is LIR: a structured stack code (see lower.lua for how HIR becomes LIR):
 --   frame n  push x  pop x  perm n ...  bin p  tag  load  store  alloc  promote  kget
---   call f  calli n  tail f  ret  halt  if then else  loop body  block body  break d  cont d
+--   call f  calli n  tail f  ret  ffi name sig  cload type off  cstore type off  cstr text  halt  if then else  loop body  block body  break d  cont d
 --   (and, in fused units only: bump, exit)
 -- A local is named by its slot, L<k>: the depth of the stack at every instruction is known, so slot k
 -- is a cell at a known offset below M. An instruction may carry `to` (where its result goes), `last` (a
@@ -61,6 +61,10 @@ local function effect(i, arity)
   elseif op == "store" then return 3, 0
   elseif op == "call" then return arity[i[2]], 1
   elseif op == "calli" then return i[2] + 1, 1
+  elseif op == "ffi" then return #hir.signature(i[3]), result
+  elseif op == "cload" then return 1, result
+  elseif op == "cstore" then return 2, 0
+  elseif op == "cstr" then return 0, result
   elseif op == "if" then return 1, 0 end
   return 0, 0                                    -- perm, loop, block; and what ends a list
 end
@@ -177,6 +181,19 @@ function vm.INTERP(code, fn)
       l[#l + 1] = { "dispatch", "ip" }
       return l
     end,
+    -- a C function, its arguments on the stack
+    ffi = function(i)
+      local k = #hir.signature(i[3])
+      return produce(i, k, function(d)
+        local st = { "ffi", d, i[2], i[3] }
+        for j = k, 1, -1 do st[#st + 1] = at(j) end
+        return { st }
+      end)
+    end,
+    -- C memory at the pointer on the stack plus the offset; a C string
+    cload = function(i) return produce(i, 1, function(d) return { { "cload", d, i[2], at(1), i[3] } } end) end,
+    cstore = function(i) return cat({ { "cstore", i[2], at(2), i[3], at(1) } }, DROP(2)) end,
+    cstr = function(i) return produce(i, 0, function(d) return { { "cstr", d, i[2] } } end) end,
     halt = function() return { { "halt", at(1) } } end,
     bump = function(i) return { { "bin", "add", i[2], i[2], i[3] } } end,
     exit = function(i)

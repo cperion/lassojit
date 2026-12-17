@@ -77,7 +77,7 @@ end
 
 local OPS = { "pushl", "pushi", "pushf", "pushfn", "pop", "perm", "tag", "load", "store", "alloc", "promote",
   "kget slots", "kget count", "kget successor", "call", "calli", "tail", "ret", "halt",
-  "if", "else", "end", "loop", "block", "break", "cont", "frame" }
+  "if", "else", "end", "loop", "block", "break", "cont", "frame", "ffi", "cload", "cstore", "cstr" }
 for _, p in ipairs(util.sorted_keys(hir.PRIM)) do OPS[#OPS + 1] = "bin " .. p end
 local OPCODE = {}
 for k, name in ipairs(OPS) do OPCODE[name] = k - 1 end
@@ -113,6 +113,9 @@ function image.encode(compiled, order)
       elseif op == "perm" then for j = 2, 2 + i[2] do uint(i[j]) end
       elseif op == "promote" then int(i[2])
       elseif op == "frame" or op == "calli" then uint(i[2])
+      elseif op == "ffi" then str(i[2]); str(i[3])          -- C names, types and strings: as text
+      elseif op == "cload" or op == "cstore" then str(i[2]); int(i[3])
+      elseif op == "cstr" then str(i[2])
       elseif op == "break" or op == "cont" then uint(i[2]) end
       if i.to then loc(i.to) end
       if i.inputs then                           -- "@j" (a stack position) or a local, then a kind
@@ -178,6 +181,9 @@ function image.load(bytes)
       elseif name:match("^kget ") then i = { "kget", name:sub(6) }
       elseif name == "promote" then i = { name, int() }
       elseif name == "frame" or name == "calli" then i = { name, uint() }
+      elseif name == "ffi" then i = { name, str(), str() }
+      elseif name == "cload" or name == "cstore" then i = { name, str(), int() }
+      elseif name == "cstr" then i = { name, str() }
       elseif name == "call" or name == "tail" then i = { name, uint() }; i.symbol = true
       elseif name == "break" or name == "cont" then i = { name, uint() }
       else i = { name } end

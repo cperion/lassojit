@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <dlfcn.h>
 #include <errno.h>
 
 typedef struct {
@@ -170,6 +171,61 @@ long rt_slot(State *s, Val v) {
     s->globals[run->used] = v;
     return (char *)&s->globals[run->used++] - (char *)s;
 }
+// The FFI, for the reference interpreter: the same conversions as the stencils (generate.lua). A C
+// function is named "symbol", or "library:symbol" for one in a library, which is loaded the first time.
+void *rt_symbol(const char *name) {
+    const char *colon = strrchr(name, ':');
+    if (!colon) return dlsym(RTLD_DEFAULT, name);
+    char lib[512];
+    size_t n = (size_t)(colon - name);
+    if (n >= sizeof lib) return NULL;
+    memcpy(lib, name, n); lib[n] = 0;
+    void *h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
+    return h ? dlsym(h, colon + 1) : NULL;
+}
+// A C type by name, as a code: its scalar, or -1 for void. ptr and cstr are i64, bool u8.
+enum { CI8, CU8, CI16, CU16, CI32, CU32, CI64, CU64, CF32, CF64 };
+int rt_ctype(const char *t) {
+    static const char *names[] = { "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64" };
+    for (int k = 0; k < 10; k++) if (!strcmp(t, names[k])) return k;
+    if (!strcmp(t, "ptr") || !strcmp(t, "cstr")) return CI64;
+    if (!strcmp(t, "bool")) return CU8;
+    return -1;
+}
+// An integer as the C integer type `t` sees it, back in 64 bits.
+int64_t rt_cint(int t, int64_t v) {
+    switch (t) {
+    case CI8: return (int8_t)v;   case CU8: return (uint8_t)v;
+    case CI16: return (int16_t)v; case CU16: return (uint16_t)v;
+    case CI32: return (int32_t)v; case CU32: return (uint32_t)v;
+    default: return v;
+    }
+}
+// A double in the cell a double argument takes: a float is its bits in the low half.
+double rt_cfloat(int t, double v) {
+    if (t != CF32) return v;
+    float f = (float)v; double d = 0; memcpy(&d, &f, sizeof f); return d;
+}
+void rt_ccall(void *fn, int t, const int64_t *i, const double *d, int64_t *ri, double *rd) {
+    if (t == CF64) *rd = ((CFunD *)fn)(CARGS(i, d));
+    else if (t == CF32) *rd = ((CFunF *)fn)(CARGS(i, d));
+    else { int64_t r = ((CFunI *)fn)(CARGS(i, d)); *ri = t < 0 ? 0 : rt_cint(t, r); }
+}
+// The C value of type t at address p, as an int (*ri) or a double (*rd); returns whether a double.
+int rt_cload(int t, const void *p, int64_t *ri, double *rd) {
+    if (t == CF32) { float f; memcpy(&f, p, sizeof f); *rd = f; return 1; }
+    if (t == CF64) { memcpy(rd, p, sizeof *rd); return 1; }
+    int64_t v = 0;
+    memcpy(&v, p, (size_t)1 << (t / 2));          // little-endian: the low bytes
+    *ri = rt_cint(t, v);
+    return 0;
+}
+void rt_cstore(int t, void *p, int64_t i, double d) {
+    if (t == CF32) { float f = (float)d; memcpy(p, &f, sizeof f); }
+    else if (t == CF64) memcpy(p, &d, sizeof d);
+    else memcpy(p, &i, (size_t)1 << (t / 2));
+}
+
 // The code arena: one mapping, so that every jump between units fits a rel32. Code is appended to it
 // and patched in place (an exit linked to its target), so it stays writable and executable. Only
 // the trusted in-process stencil linker writes it.

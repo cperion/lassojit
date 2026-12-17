@@ -1,8 +1,9 @@
 -- lassolisp: a small Lisp, read and compiled to HIR (hir.lua, expand.lua) for lassojit.
 --
--- A program is a list of definitions `(define (name param ...) body ...)`; `main` runs first. The
--- compiler is naive on purpose: every subexpression gets a variable of its own, and the compile-time PE
--- (image.lua) folds and forwards what it can before anything is lowered.
+-- A program is a list of definitions `(define (name param ...) body ...)`, of C functions and of C
+-- structs (below); `main` runs first. The compiler is naive on purpose: every subexpression gets a
+-- variable of its own, and the compile-time PE (image.lua) folds and forwards what it can before
+-- anything is lowered.
 --
 --   numbers         42, -7, 0.5, 1e3        integers are 63-bit, floats doubles (alu.lua)
 --   variables       x                       a parameter, or bound by `let`
@@ -16,8 +17,22 @@
 --   (table)  (get t 'f)  (put! t 'f v)  (meta t)  (setmeta! t m)
 --   (fn name)  (funcall f e ...)  (name e ...)                    a call in tail position is a tail call
 --   (error code)                            halts the program with `code`
+--
+-- C (hir.CTYPES: i8 u8 i16 u16 i32 u32 i64 u64 f32 f64 bool ptr cstr). A pointer is an int.
+--   (extern ["library"] (name type ... -> type) ...)   C functions, called as (name e ...); without a
+--                                           library, from the program's own process (libc). A variadic
+--                                           function is declared with the types of the calls made.
+--   (defstruct name (field type [count]) ...)   a C struct: its System V layout; a field's type is a
+--                                           C type or a struct, `count` makes it an array
+--   "text"                                  a C string: its address
+--   (cget type p [off])  (cput! type p off v)   the C value at p plus off bytes (cput! gives v)
+--   (cget s.f p [i])  (cput! s.f p [i] v)   field f of struct s at p, element i of an array field;
+--                                           a field that is a struct gives its address
+--   (sizeof type-or-struct)  (offsetof s f)
+--   (ccall name sig e ...)                  a C function by its name and signature, "f64,i32>f64"
 -- `+` on a table calls the `@add` hook of its metatable: (put! mt '@add (fn vadd)).
 local alu = require "alu"
+local hir = require "hir"
 
 local lisp = {}
 
@@ -27,6 +42,8 @@ local lisp = {}
 local LIST = {}                                  -- the metatable of a list
 local function list(t) return setmetatable(t, LIST) end
 local function is_list(x) return getmetatable(x) == LIST end
+local TEXT = {}                                  -- the metatable of a string literal: { text }
+local function text_of(x) return getmetatable(x) == TEXT and x[1] or nil end
 
 local function atom(tok)
   if tok:match("^[+-]?%d+$") then return alu.int(math.tointeger(tonumber(tok)) or error("integer too large: " .. tok)) end
@@ -36,8 +53,8 @@ local function atom(tok)
   return tok
 end
 
--- The forms of `src`, as a Lua array: an atom is a number (alu) or a symbol (a string); a list is a
--- table with the LIST metatable. 'x is (quote x).
+-- The forms of `src`, as a Lua array: an atom is a number (alu), a symbol (a string) or a string literal
+-- (text_of); a list is a table with the LIST metatable. 'x is (quote x).
 function lisp.read(src)
   local pos, line = 1, 1
   local function skip()
@@ -58,6 +75,24 @@ function lisp.read(src)
     if c == "" then error(("lisp:%d: unexpected end"):format(line)) end
     if c == ")" then error(("lisp:%d: unexpected )"):format(line)) end
     if c == "'" then pos = pos + 1; return list { "quote", form() } end
+    if c == '"' then
+      local out, i = {}, pos + 1
+      while true do
+        local ch = src:sub(i, i)
+        if ch == "" then error(("lisp:%d: unfinished string"):format(line)) end
+        if ch == '"' then break end
+        if ch == "\\" then
+          local e = src:sub(i + 1, i + 1)
+          out[#out + 1] = ({ n = "\n", t = "\t", ["0"] = "\0" })[e] or e
+          i = i + 2
+        else
+          if ch == "\n" then line = line + 1 end
+          out[#out + 1] = ch; i = i + 1
+        end
+      end
+      pos = i + 1
+      return setmetatable({ table.concat(out) }, TEXT)
+    end
     if c == "(" then
       pos = pos + 1
       local l = list {}
@@ -99,8 +134,24 @@ local function quoted(e)
   return e[2]
 end
 
--- The HIR body of one definition. `defs` maps each function name to its parameter count.
-local function compile_function(params, body, defs)
+-- The C side of a program: its structs' layouts, and its C functions (lisp.program).
+local function size_of(world, t)
+  local st = world.structs[t]
+  if st then return st.size, st.align end
+  local c = hir.ctype(t)
+  return c.size, c.align
+end
+-- A struct's field, by its name "s.f": { offset, type, count, size (of an element) }.
+local function field(world, name)
+  local s, f = name:match("^([^.]+)%.(.+)$")
+  local st = s and world.structs[s]
+  return st and st.fields[f]
+end
+
+-- The HIR body of one definition. `world` is { defs (each function name -> its parameter count),
+-- externs (C function names -> { cname, sig, arity }), structs (name -> layout) }.
+local function compile_function(params, body, world)
+  local defs = world.defs
   local out, ntemps, nlets, loops = {}, 0, 0, 0
   local function temp() ntemps = ntemps + 1; return "'" .. ntemps end
   local function emit(st) out[#out + 1] = st end
@@ -117,6 +168,7 @@ local function compile_function(params, body, defs)
   -- A value as an operand: a number, a variable, or a fresh variable holding it.
   local function operand(e, env)
     if alu.is(e) then return e end
+    if text_of(e) then local t = temp(); emit { "cstr", t, text_of(e) }; return t end
     if type(e) == "string" then return (assert(env[e], "unbound variable: " .. e)) end
     local t = temp()
     compile(e, env, t, false)
@@ -297,6 +349,58 @@ local function compile_function(params, body, defs)
     emit { "calli", d, f, a }
     done(d, tail)
   end
+  forms.ccall = function(e, env, dst, tail)
+    assert(type(e[2]) == "string" and type(e[3]) == "string", "ccall: (ccall name sig e ...)")
+    local a = operands(args_of(e, 4), env)
+    local d = into(dst, tail)
+    emit { "ccall", d, e[2], e[3], table.unpack(a) }
+    done(d, tail)
+  end
+  -- C memory: the offset of element i of field f, as an operand
+  local function field_offset(f, i, env)
+    if i == nil then return alu.int(f.offset) end
+    assert(f.count, "not an array field")
+    local x, t = operand(i, env), temp()
+    emit { "bin", "mul", t, x, alu.int(f.size) }
+    emit { "bin", "add", t, t, alu.int(f.offset) }
+    return t
+  end
+  forms.cget = function(e, env, dst, tail)
+    local f = field(world, e[2])
+    local d = into(dst, tail)
+    if f then
+      local p = operand(e[3], env)
+      local off = field_offset(f, e[4], env)
+      if world.structs[f.type] then emit { "bin", "add", d, p, off }          -- a struct: its address
+      else emit { "cget", d, f.type, p, off } end
+    else
+      hir.ctype(e[2])
+      local a = operands(args_of(e, 3), env)
+      emit { "cget", d, e[2], a[1], a[2] or alu.int(0) }
+    end
+    done(d, tail)
+  end
+  forms["cput!"] = function(e, env, dst, tail)
+    local f = field(world, e[2])
+    local t, p, off, v
+    if f then
+      assert(not world.structs[f.type], "cput!: a struct field is not a value")
+      t, p = f.type, operand(e[3], env)
+      if #e == 5 then off = field_offset(f, e[4], env); v = operand(e[5], env)
+      else off = field_offset(f, nil, env); v = operand(e[4], env) end
+    else
+      hir.ctype(e[2])
+      local a = operands(args_of(e, 3), env)
+      t, p, off, v = e[2], a[1], a[2], a[3]
+    end
+    emit { "cput", t, p, off, v }
+    result(v, dst, tail)
+  end
+  forms.sizeof = function(e, _, dst, tail) result(alu.int((size_of(world, e[2]))), dst, tail) end
+  forms.offsetof = function(e, _, dst, tail)
+    local f = assert(field(world, e[2] .. "." .. e[3]), "offsetof: no field " .. tostring(e[3]))
+    result(alu.int(f.offset), dst, tail)
+  end
   forms.error = function(e, env)
     emit { "halt", operand(e[2], env) }
   end
@@ -326,6 +430,14 @@ local function compile_function(params, body, defs)
       end
       return done(d, tail)
     end
+    local c = world.externs[head]
+    if c then                                    -- a C function
+      assert(#e - 1 == c.arity, head .. ": expects " .. c.arity .. " arguments")
+      local a = operands(args_of(e, 2), env)
+      local d = into(dst, tail)
+      emit { "ccall", d, c.cname, c.sig, table.unpack(a) }
+      return done(d, tail)
+    end
     assert(type(head) == "string" and defs[head], "unknown function or form: " .. tostring(head))
     assert(#e - 1 == defs[head], head .. ": expects " .. defs[head] .. " arguments")
     local a = operands(args_of(e, 2), env)
@@ -349,17 +461,52 @@ local function compile_function(params, body, defs)
   return { params = names, body = out }
 end
 
+-- A struct's System V layout: each field at the next offset its alignment allows, the size a multiple
+-- of the largest alignment.
+local function layout(world, f)
+  local st = { fields = {}, size = 0, align = 1 }
+  for i = 3, #f do
+    local d = f[i]
+    assert(is_list(d) and type(d[1]) == "string" and type(d[2]) == "string", "a field is (name type [count])")
+    local size, align = size_of(world, d[2])
+    local count = d[3] and math.tointeger(d[3])
+    local off = (st.size + align - 1) // align * align
+    st.fields[d[1]] = { offset = off, type = d[2], count = count, size = size }
+    st.size, st.align = off + size * (count or 1), math.max(st.align, align)
+  end
+  st.size = (st.size + st.align - 1) // st.align * st.align
+  return st
+end
+
 -- The program `src` defines: name -> { params, body } in HIR, and the order of its functions, `main`
 -- first.
 function lisp.program(src)
-  local defs, order, found = {}, {}, {}
+  local world = { defs = {}, externs = {}, structs = {} }
+  local defs, order, found = world.defs, {}, {}
   for _, f in ipairs(lisp.read(src)) do
-    assert(is_list(f) and f[1] == "define" and is_list(f[2]) and type(f[2][1]) == "string",
-           "a program is a list of (define (name param ...) body ...)")
-    local name = f[2][1]
-    assert(not defs[name], "defined twice: " .. name)
-    defs[name] = #f[2] - 1
-    found[#found + 1] = f
+    assert(is_list(f), "a program is a list of definitions")
+    if f[1] == "extern" then
+      local lib, from = text_of(f[2]), text_of(f[2]) and 3 or 2
+      for i = from, #f do
+        local d = f[i]
+        assert(is_list(d) and type(d[1]) == "string" and d[#d - 1] == "->", "a C function is (name type ... -> type)")
+        local args = {}
+        for j = 2, #d - 2 do hir.ctype(d[j]); args[#args + 1] = d[j] end
+        local sig = table.concat(args, ",") .. ">" .. d[#d]
+        hir.signature(sig)
+        world.externs[d[1]] = { cname = lib and lib .. ":" .. d[1] or d[1], sig = sig, arity = #args }
+      end
+    elseif f[1] == "defstruct" then
+      assert(type(f[2]) == "string", "(defstruct name (field type [count]) ...)")
+      world.structs[f[2]] = layout(world, f)
+    else
+      assert(f[1] == "define" and is_list(f[2]) and type(f[2][1]) == "string",
+             "a definition is (define (name param ...) body ...), (extern ...) or (defstruct ...)")
+      local name = f[2][1]
+      assert(not defs[name], "defined twice: " .. name)
+      defs[name] = #f[2] - 1
+      found[#found + 1] = f
+    end
   end
   assert(defs.main, "no main")
   local prog = {}
@@ -367,7 +514,7 @@ function lisp.program(src)
     local params, body = {}, {}
     for i = 2, #f[2] do params[#params + 1] = f[2][i] end
     for i = 3, #f do body[#body + 1] = f[i] end
-    prog[f[2][1]] = compile_function(params, body, defs)
+    prog[f[2][1]] = compile_function(params, body, world)
     if f[2][1] ~= "main" then order[#order + 1] = f[2][1] end
   end
   table.insert(order, 1, "main")

@@ -38,6 +38,14 @@ local function form(st)
   if op == "promote" then return { ops = { st[3] }, dst = st[2] } end
   if op == "kget" then return { ops = { st[4], st[5] }, dst = st[2] } end
   if op == "fref" then return { ops = {}, dst = st[2] } end
+  if op == "ffi" then                            -- its name and signature are not operands
+    local ops = {}
+    for j = 5, #st do ops[#ops + 1] = st[j] end
+    return { ops = ops, dst = st[2] }
+  end
+  if op == "cload" then return { ops = { st[4] }, dst = st[2] } end              -- nor C types and offsets
+  if op == "cstore" then return { ops = { st[3], st[5] } } end
+  if op == "cstr" then return { ops = {}, dst = st[2] } end
   if hir.MEANING[op] then
     local dst, ops = hir.defs(st)[1], {}
     for j = dst and 3 or 2, #st do ops[#ops + 1] = st[j] end
@@ -287,6 +295,10 @@ local function lower(body, slot, exit_live)
       elseif op == "bin" then ins = put(op, st[2])
       elseif op == "promote" then ins = put(op, st[4])
       elseif op == "kget" then ins = put(op, st[3])
+      elseif op == "ffi" then ins = put(op, st[3], st[4])
+      elseif op == "cload" then ins = put(op, st[3], st[5])
+      elseif op == "cstore" then put(op, st[2], st[4])
+      elseif op == "cstr" then ins = put(op, st[3])
       elseif op == "fref" then put("push", st[3]).symbol = true
       elseif op == "call" then put(op, st[3]).symbol = true
       elseif op == "calli" then put(op, #st[4])          -- its argument count

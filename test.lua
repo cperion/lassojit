@@ -157,6 +157,17 @@ end
 local lisp_tests = {
   { "sieve", "sieve.lisp", 100 }, { "sort", "sort.lisp", 30 }, { "mandel", "mandel.lisp", 10 },
   { "queens", "queens.lisp", 5 }, { "bodies", "bodies.lisp", 10 }, { "interp", "interp.lisp", 20 },
+  { "ffi", "ffi.lisp", 7 },
+  -- C calls: doubles and int64s in mixed order, and an argument of the wrong kind (lisp.lua, expand.lua)
+  { "ccall", [[
+      (define (main n)
+        (let ((s 0.0) (k 0))
+          (for (i 0 n)
+            (set! s (+ s (ccall cos f64>f64 (* i 0.001))))
+            (set! s (+ s (ccall ldexp f64,i32>f64 1.5 (mod i 4))))
+            (set! k (+ k (ccall labs i64>i64 (- 0 i)))))
+          (+ s k)))]], 50 },
+  { "ccall with a float for an int", "(define (main n) (ccall labs i64>i64 1.5))", 1 },
   -- main has no caller: its tail call is a call (image.lua)
   { "a tail call out of main", "(define (twice x) (* 2 x)) (define (main n) (twice n))", 10 },
   -- a generalized context follows a fresh table only a fresh array holds (context.leave)

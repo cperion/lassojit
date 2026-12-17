@@ -23,89 +23,24 @@ static void fail(State *s, const char *what) {
 }
 
 static Box *allocate(State *s, size_t count) {
-    if (count > (SIZE_MAX - sizeof(Box)) / sizeof(Val)) fail(s, "object too large");
-    Box *p = calloc(1, sizeof(Box) + count * sizeof(Val));
+    if (count > (SIZE_MAX - sizeof(Box)) / sizeof(Val) - HEADER_WORDS) fail(s, "object too large");
+    size_t words = HEADER_WORDS + count;
+    Box *p = malloc(sizeof(Box) + words * sizeof(Val));
     if (!p) fail(s, "out of memory");
+    // PE omits stores of integer zero. All-zero bits would be FLOAT +0.0.
+    for (size_t i = 0; i < words; ++i) p->words[i] = mkint(0);
     p->size = count; p->next = s->heap; s->heap = p;
     return p;
 }
 
-// ---- values: an INT is a 63-bit integer, a FLOAT a double (see abi.h)
-static Val from_float(State *s, double d) {
-    Val x;
-    if (flonum_of(d, &x)) return x;
-    Box *p = allocate(s, 0); p->header[3] = 2 * FLOAT; p->number = d;
-    return (uintptr_t)p | 1;
-}
-static inline Val from_int(int64_t n) { return (Val)n << 1; }
-static inline int64_t int_of(Val x) { return (int64_t)x >> 1; }
-
-static int64_t integer(State *s, Val x) {
-    if (x & 1) fail(s, "expected integer");
-    return int_of(x);
-}
-
-static inline Val floor_mod(int64_t a, int64_t b) {
-    if (b == -1) return 0;
-    int64_t m = a % b;
-    if (m != 0 && (m ^ b) < 0) m += b;
-    return from_int(m);
-}
-
-// What the stencils do not: results that are not flonums, objects compared by identity, and errors.
-static Val arithmetic(State *s, int op, Val a, Val b) {
-    int object = 0;
-    for (int i = 0; i < 2; i++) {
-        Val x = i ? b : a;
-        if ((x & 1) && !is_flonum(x) && tag(x) != 2 * FLOAT) object = 1;
-    }
-    if (object) {
-        if (op == EQ || op == NE) return from_int((a == b) != (op == NE));
-        fail(s, "arithmetic on an object");
-    }
-    if (!((a | b) & 1)) {                         // two ints
-        int64_t x = int_of(a), y = int_of(b);
-        switch (op) {
-        case ADD: return a + b;
-        case SUB: return a - b;
-        case MUL: return a * (Val)y;
-        case MOD: if (y == 0) fail(s, "modulo by zero"); return floor_mod(x, y);
-        case DIV: return from_float(s, (double)x / (double)y);
-        case LT: return from_int(x < y);
-        case LE: return from_int(x <= y);
-        case EQ: return from_int(x == y);
-        default: return from_int(x != y);
-        }
-    }
-    double p, q;
-    number_of(a, &p); number_of(b, &q);
-    switch (op) {
-    case ADD: return from_float(s, p + q);
-    case SUB: return from_float(s, p - q);
-    case MUL: return from_float(s, p * q);
-    case DIV: return from_float(s, p / q);
-    case MOD: fail(s, "modulo needs two integers");
-    case LT: return from_int(p < q);
-    case LE: return from_int(p <= q);
-    case EQ: return from_int(p == q);
-    default: return from_int(p != q);
-    }
-}
-
+// ---- values: an INT is a 32-bit integer, a FLOAT a double (see abi.h)
 static Val object(State *s, Val length) {
-    int64_t n = integer(s, length);
+    if (!is_int(length)) fail(s, "expected integer");
+    int64_t n = int_value(length);
     if (n < 0) fail(s, "negative allocation");
     // Tables begin empty; their largest possible shape is the symbol pool.
-    return (uintptr_t)allocate(s, n ? (size_t)n : s->fields) | 1;
+    return pointer(allocate(s, n ? (size_t)n : s->fields));
 }
-static Val *word(State *s, Val obj, Val index) {
-    if (!(obj & 1) || is_flonum(obj)) fail(s, "not a heap object");
-    Box *p = box(obj); int64_t i = integer(s, index);
-    if (i < -4 || (i >= 0 && (size_t)i >= p->size)) fail(s, "invalid word index");
-    return i < 0 ? &p->header[4 + i] : &p->data[i];
-}
-static Val load(State *s, Val obj, Val i) { return *word(s, obj, i); }
-static void store(State *s, Val obj, Val i, Val v) { *word(s, obj, i) = v; }
 
 // Both stacks double until the bytes asked for fit. Only offsets survive a
 // move: F and M are returned to the stencil that asked.
@@ -126,8 +61,7 @@ State *rt_new(size_t frame, size_t fields) {
     if (!run || frame == 0 || frame >= INT32_MAX / 8) { free(run); return NULL; }
     State *s = &run->state;
     s->frame = frame; s->fields = fields; s->nglobals = GLOBALS;
-    s->alloc = object; s->load = load; s->store = store; s->arith = arithmetic; s->frames = frames; s->grow = grow;
-    s->box = from_float;
+    s->alloc = object; s->frames = frames; s->grow = grow;
     s->jump = &run->jump;
     size_t n = 64 * frame;
     s->rbase = calloc(n, sizeof(Val)); s->mbase = calloc(n, sizeof(Val));
@@ -145,16 +79,13 @@ void rt_free(State *s) {
 }
 const char *rt_error(State *s) { return RUN(s)->error; }
 
-// Values for Lua: these may allocate, and so may fail.
-Val rt_int(int64_t n) { return from_int(n); }
-Val rt_float(State *s, double d) {
-    if (setjmp(RUN(s)->jump)) return 0;
-    return from_float(s, d);
-}
+// Values for Lua.
+Val rt_int(int64_t n) { return mknumber(n); }
+Val rt_float(double d) { return mkdouble(d); }
 // 1: an INT in *i, 2: a FLOAT in *d, 0: not a number
 int rt_unpack(Val x, int64_t *i, double *d) {
-    if (!(x & 1)) { *i = int_of(x); return 1; }
-    if (number_of(x, d)) return 2;
+    if (is_int(x)) { *i = int_value(x); return 1; }
+    if (is_double(x)) { *d = double_value(x); return 2; }
     return 0;
 }
 // The arguments are the cached top of the data stack: their cells are below M.

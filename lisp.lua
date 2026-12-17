@@ -5,7 +5,7 @@
 -- variable of its own, and the compile-time PE (image.lua) folds and forwards what it can before
 -- anything is lowered.
 --
---   numbers         42, -7, 0.5, 1e3        integers are 63-bit, floats doubles (alu.lua)
+--   numbers         42, -7, 0.5, 1e3        integers are 32-bit (beyond, a float), floats doubles (alu.lua)
 --   variables       x                       a parameter, or bound by `let`
 --   (if c a [b])  (when c e ...)  (unless c e ...)  (cond (c e ...) ... [(else e ...)])
 --   (begin e ...)  (let ((x e) ...) body ...)  (set! x e)

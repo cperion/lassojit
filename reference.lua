@@ -13,7 +13,13 @@ local reference = {}
 
 -- C (hir.CTYPES), through the native runtime: a value as the runtime takes it for C type t, and back.
 local function native() return require "native.runtime" end
-local function c_in(t, x) return hir.ctype(t).class == "f" and alu.double(x) or x end
+-- a number as C's integer types take it, a double truncated (abi.h integer_of)
+local function integer(x)
+  if alu.kind(x) == "int" then return x end
+  local d = x.float
+  return math.tointeger(d < 0 and math.ceil(d) or math.floor(d)) or 0
+end
+local function c_in(t, x) return hir.ctype(t).class == "f" and alu.double(x) or integer(x) end
 local function c_out(t, r)
   if t == "void" then return 0 end
   return hir.ctype(t).class == "f" and alu.float(r) or alu.int(r)
@@ -43,9 +49,9 @@ function reference.call(prog, name, args)
         for j, x in ipairs(args) do values[j] = c_in(types[j], x) end
         return c_out(result, native().ccall(assert(native().symbol(name), "no C function " .. name), types, result, values))
       end,
-      cload = function(t, p, off) return c_out(t, native().cload(t, p + off)) end,
-      cstore = function(t, p, off, v) native().cstore(t, p + off, c_in(t, v)) end,
-      cstr = function(text) return native().cstr(text) end,
+      cload = function(t, p, off) return c_out(t, native().cload(t, integer(p) + off)) end,
+      cstore = function(t, p, off, v) native().cstore(t, integer(p) + off, c_in(t, v)) end,
+      cstr = function(text) return alu.int(native().cstr(text)) end,
     }
     h.prim = function(p, a, b) return hir.PRIM[p](a, b) end
 

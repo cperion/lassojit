@@ -49,7 +49,7 @@ The modules follow the pipeline. Each starts with what it does and the section o
 | `hir.lua` | The HIR: a minimal set of statements, one meaning per operation, run-time values, shapes. |
 | `expand.lua` | The library: arrays, tables, `+` with its metatable hook and `%` with its guards, written once in HIR over the primitives. |
 | `memory.lua` | The names of the memory cells PE tracks (data and return stack, fresh object words, places). |
-| `alu.lua` | The guest's numbers: 63-bit ints, doubles, and what each primitive does with them. |
+| `alu.lua` | The guest's numbers: 32-bit ints, doubles, and what each primitive does with them. |
 | `reference.lua` | The concrete binding: a plain interpreter. Every result is checked against it. |
 | `vm.lua` | The stack VM: two stacks (values, return addresses), the cache ring, and `INTERP`, the VM written in HIR. |
 | `pe.lua` | The partial evaluator: values and locations, knowledge, memory, materialization. |
@@ -57,7 +57,7 @@ The modules follow the pipeline. Each starts with what it does and the section o
 | `image.lua` | Compiling a program into its bytecode image, and loading it back. |
 | `context.lua` | Contexts: entering a block, leaving it at an exit, keys, generalization. |
 | `lbbv.lua` | Versions: PE of `INTERP`'s blocks under contexts, lazy linking, the run loop. |
-| `fusion.lua` | Cycles of versions: the component stack, Patricia dispatch, fused regions. |
+| `fusion.lua` | Cycles of versions: the component stack, dispatch on dynamic exits, fused regions. |
 | `native/` | The copy-and-patch backend (below). |
 | `util.lua` | Small table helpers. |
 | `test.lua` | Regression tests: small programs checked against `reference.lua`, types included. |
@@ -105,7 +105,7 @@ code falls through. Only stubs, dynamic exits and `halt` return to Lua. Every me
 component has a native entry and internal edges jump directly to those labels; the jumps linked to
 a member are patched to its new entry, and code that falls into its old entry finds a `jmp` there.
 An arm going to a stub waits in the cold half; if it is taken first, its `if` is laid out again the
-other way round, so that its target can be placed. Dynamic edges use Patricia splits with exact leaves.
+other way round, so that its target can be placed. A dynamic edge becomes a chain of equality tests on its observed values.
 `native/rt.c` maps the arena writable and executable, since linking patches it. Only use
 trusted stencil files and HIR; this is not a sandbox.
 
@@ -137,31 +137,35 @@ registers around the call; nothing is marshalled at run time.
 
 ### Values
 
-A value is one 64-bit word (`native/abi.h`), told apart by its low bits:
+A value is one 64-bit word (`native/abi.h`), NaN-boxed:
 
-| low bits | what |
+| word | what |
 |---|---|
-| `0` | an integer, 63 bits, shifted left by one |
-| `01` | a pointer into the run's heap |
-| `11` | a *flonum*: a double stored in the word |
+| below `0xfff9…` | a double, its own bits (every NaN made the one `0x7ff8…`) |
+| `0xfff9` + 32 bits | an INT |
+| `0xfffa` + 48 bits | a pointer into the run's heap |
 
-A flonum is the double's bits rotated left by three, with the two low bits set (Ruby's trick). It covers
-`+0.0` and the doubles whose exponent is within about 2^-255 .. 2^257, which is nearly every number a
-program computes; they cost no allocation anywhere: in registers, in cells, in tables and arrays. NaN,
-the infinities, `-0.0`, the very small and the very large doubles, and integers beyond 63 bits are boxes
-in the heap. Arithmetic and comparison stencils handle integers, flonums and an integer with a flonum
-inline, and send everything else (a box, an overflow, a result outside the range) to the helper, which
-runs Lua's own arithmetic. `test.lua` checks every operation on every pair of such edge values against
-the reference.
+A double costs nothing anywhere: a word and a float register hold the same bits, in cells, tables and
+arrays alike. Nothing numeric is ever allocated.
 
-The runtime keeps boxed values and objects for the lifetime of a run. Slow
-numeric operations use the Lua C API. A scalar result or dynamic exit value
+The stencils are monomorphic: the facts PE has choose them. The library tests the kinds of every
+arithmetic primitive's operands (`expand.lua`): an int, a float, or neither, which is a type error (but
+`+`'s hook, and `==`/`~=`, which compare anything else by identity). A test PE can decide folds away;
+the arms of one it cannot each know the kinds. So two ints take an int stencil (`iadd`, `ilt`, ...:
+32-bit arithmetic, and on overflow the exact result as a double), numbers with a float take the float
+registers, and `ieq`/`ine` compare a non-number by identity.
+There is no generic arithmetic stencil and no arithmetic helper; the backend refuses an operation whose
+operands' kinds it is not told. `test.lua` checks every operation on every pair of 63 edge values
+against the reference.
+
+The runtime keeps boxed values and objects for the lifetime of a run. A scalar result or dynamic exit value
 returns to Lua; guest registers and heap references stay in the native state.
 
 ## Numbers
 
-Guest numbers are defined by lassojit, not by the host language (`alu.lua`): an INT is a signed 63-bit
-integer and `+ - *` wrap at 63 bits; a FLOAT is an IEEE double; an INT meeting a FLOAT converts to a double;
+Guest numbers are defined by lassojit, not by the host language (`alu.lua`): an INT is a signed 32-bit
+integer, and `+ - *` on two INTs give the exact result, as a FLOAT when it is not an INT (an integer
+literal or C value beyond 32 bits is a FLOAT too, exact up to 2^53); a FLOAT is an IEEE double; an INT meeting a FLOAT converts to a double;
 `/` always gives a FLOAT; `%` is floored and needs two INTs and a divisor that is not zero (otherwise the
 guest gets an error code). `tools/golden.lua` (run with Lua 5.4) computes the expected result of every
-operation on 61 edge values independently, and `test.lua` checks both the ALU and the JIT against it.
+operation on 63 edge values independently, and `test.lua` checks both the ALU and the JIT against it.

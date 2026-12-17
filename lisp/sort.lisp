@@ -1,9 +1,10 @@
 ; n pseudo-random numbers, sorted by insertion, then a checksum of the sorted array.
-(define (random seed) (mod (+ (* seed 1103515245) 12345) 2147483648))
+; The numbers stay within an INT (32 bits): the generator is the ZX81's, the checksum Adler's modulus.
+(define (random seed) (mod (+ (* seed 75) 74) 65537))
 
 (define (checksum a n)
   (let ((s 0))
-    (for (i 0 n) (set! s (+ (* s 31) (aref a i))))
+    (for (i 0 n) (set! s (mod (+ (* s 31) (aref a i)) 65521)))
     s))
 
 (define (main n)

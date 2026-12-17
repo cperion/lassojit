@@ -26,7 +26,7 @@ State *rt_new(size_t frame, size_t fields);
 void rt_free(State *s);
 const char *rt_error(State *s);
 uint64_t rt_int(int64_t n);
-uint64_t rt_float(State *s, double d);
+uint64_t rt_float(double d);
 int rt_args(State *s, int n, const uint64_t *v);
 long rt_slot(State *s, uint64_t v);
 int rt_code(State *s, size_t size);
@@ -50,9 +50,8 @@ static Val encode(lua_State *L, State *s, int index) {
     lua_getfield(L, index, "float");
     luaL_argcheck(L, lua_isnumber(L, -1), index, "a number");
     double d = lua_tonumber(L, -1); lua_pop(L, 1);
-    Val w = rt_float(s, d);
-    if (w == 0) luaL_error(L, "lassojit: %s", rt_error(s));
-    return w;
+    (void)s;
+    return rt_float(d);
 }
 
 static int release_run(lua_State *L) {

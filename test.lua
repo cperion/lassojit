@@ -36,7 +36,7 @@ end
 local function show(v) return v == nil and "nothing" or alu.show(v) end
 
 local inf = math.huge
-local big = alu.parse("4611686018427387903")      -- 2^62 - 1, the largest INT
+local big = 2147483647                            -- 2^31 - 1, the largest INT
 local tests = {                                  -- name, inputs (n, f, k), body of main
   -- n*f - (f*k - (k*n - (n-f))): left first it needs 5 stack cells, in Sethi–Ullman order 3 (lower.lua).
   -- (`+` would not do: the check for its hook reads each operand twice, so no tree goes through it.)
@@ -69,10 +69,11 @@ local tests = {                                  -- name, inputs (n, f, k), body
   { "NaN == NaN", { 0, F(inf), 0 }, { { "bin", "sub", "x", "f", "f" }, { "bin", "eq", "c", "x", "x" }, { "ret", "c" } } },
   { "NaN ~= NaN", { 0, F(inf), 0 }, { { "bin", "sub", "x", "f", "f" }, { "bin", "ne", "c", "x", "x" }, { "ret", "c" } } },
   { "x < inf", { 0, F(1.5), 0 }, { { "bin", "lt", "c", "f", F(inf) }, { "ret", "c" } } },
-  -- INTs are 63 bits and wrap there
-  { "63-bit wraparound", { 1099511627776, 0, 5 },
+  -- INTs are 32 bits, and a result beyond is a FLOAT
+  -- an INT is 32 bits: a result beyond is the exact result as a FLOAT (alu.lua)
+  { "int32 overflow into a float", { 65536, 0, 5 },
     { { "bin", "mul", "x", "n", "n" }, { "bin", "add", "x", "x", "k" }, { "ret", "x" } } },
-  { "2^62 boundary", { big, 0, 0 },
+  { "2^31 boundary", { big, 0, 0 },
     { { "bin", "add", "x", "n", 1 }, { "bin", "sub", "x", "x", 1 }, { "ret", "x" } } },
   { "2^62 - 1 + 1 < 0", { big, 0, 0 }, { { "bin", "add", "x", "n", 1 }, { "bin", "lt", "c", "x", 0 }, { "ret", "c" } } },
   { "-7 % 3", { -7, 0, 3 }, { { "bin", "mod", "x", "n", "k" }, { "ret", "x" } } },
@@ -99,12 +100,17 @@ table.insert(tests, scale("mul", F(1.0), F(0.5)))
 table.insert(tests, scale("add", F(1.0), F(1e290)))   -- up to infinity
 table.insert(tests, scale("sub", F(-1.0), F(1e290)))
 table.insert(tests, scale("mul", 3, F(1.5)))          -- an integer that becomes a float
-table.insert(tests, scale("mul", 3, 3))               -- an integer that wraps
+table.insert(tests, scale("mul", 3, 3))               -- an integer that becomes a float
 table.insert(tests, { "float sums", { 100000, F(0.1), 0 },
   { { "const", "s", F(0.0) }, { "const", "i", 0 },
     { "loop", { { "bin", "lt", "c", "i", "n" },
       { "if", "c", { { "bin", "add", "s", "s", "f" }, { "bin", "add", "i", "i", 1 } }, { { "break" } } } } },
     { "ret", "s" } } })
+-- A dynamic index forces the fresh array into native memory.
+for i = 0, 1 do
+  table.insert(tests, { "integer and float zero in array slot " .. i, { i, 0, 0 },
+    { { "anew", "a", 2 }, { "aset", "a", 1, F(0.0) }, { "aget", "x", "a", "n" }, { "ret", "x" } } })
+end
 table.insert(tests, { "floats in an array and a table", { 0, F(0.1), 0 },
   { { "anew", "a", 3 }, { "aset", "a", 0, "f" }, { "bin", "mul", "g", "f", F(3.0) }, { "aset", "a", 1, "g" },
     { "aset", "a", 2, F(-0.0) }, { "tnew", "t" }, { "tset", "t", "x", "g" }, { "tset", "t", "y", F(1e300) },

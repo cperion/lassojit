@@ -141,9 +141,7 @@ function vm.INTERP(code, fn)
       for j = 1, n do l[#l + 1] = { "const", "p" .. j, 0 } end
       return l
     end,
-    bin = function(i)
-      return binary(i[2], i)
-    end,
+    bin = function(i) return binary(i[2], i) end,
     tag = function(i) return produce(i, 1, function(d) return { { "tag", d, at(1) } } end) end,
     load = read_word,
     store = write_word,

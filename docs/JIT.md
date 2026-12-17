@@ -75,7 +75,7 @@ produce versions and SCC cycles in the same version graph.
 is written with the state variables of the next layer as its parameters:
 
 ```text
-handler(ip, F, M, r0, r1, r2)
+handler(ip, F, M, r0, ..., r8)
 ```
 
 That parameter list *is* the placement: its registers are machine registers, and everything else
@@ -94,8 +94,8 @@ operations when residualized; no IR switch is needed. HIR carries meaning; LIR i
 and calling convention written as data for an interpreter.
 
 LBBV and SCC fusion are the same rewrite operation at different granularities: specialize a block
-under a context, or rewrite a cycle of residual blocks into one region with internal continuations
-and preserved side exits. The fused region is again HIR and goes through the same tower. There is
+under a context, or compose a cycle of residual blocks into one body and specialize it again, with
+continuations only where control joins and preserved side exits. The fused region is again HIR and goes through the same tower. There is
 one IR, one partial evaluator, and one semantic rewrite relation from source domains to native code.
 ## Data
 
@@ -186,11 +186,11 @@ The library on top:
   hook's slot, `load` the function, `calli` it with both operands. Other operands go to the primitive.
 - **`%`** checks that both operands are ints (`ERR_TYPE`) and that the divisor is not zero (`ERR_ZERO`).
 
-Numbers are defined by `alu.lua`, not by the host language: an int is a 63-bit signed integer that
-wraps; a float is an IEEE double; mixed arithmetic converts the int; `/` always gives a float; `%` is
-floored and for ints only. The native word encoding follows: an int is shifted left one bit, a pointer
-has low bits `01`, and a float is a flonum (rotated double bits, low bits `11`) when its exponent is in
-range, and otherwise a boxed object. There are no boxed ints.
+Numbers are defined by `alu.lua`, not by the host language: an int is a 32-bit signed integer, and
+`+ - *` on two ints give the exact result, as a float when it is not an int; a float is an IEEE double;
+mixed arithmetic converts the int; `/` always gives a float; `%` is floored and for ints only. The
+native words are NaN-boxed: a double is its own bits (NaNs made one), an int and a pointer sit in the
+payload of NaNs no double is. Nothing numeric is boxed.
 
 ### QuartzVM's HIR (QIR)
 
@@ -525,7 +525,8 @@ changes.
 Every handler, in every backend, is a C function with the same signature and the same convention:
 
 ```c
-uintptr_t handler(State *S, Val *F, Val *M, Val r0, Val r1, Val r2)   /* the VM's registers   */
+VM_CC uintptr_t handler(State *S, Val *F, Val *M, Val r0, ..., Val r8,  /* the VM's registers  */
+                        double f0, ..., double f7)
 {
     $D = $A + $B;                                       /* the body: operates on the parameters */
     if (overflow) TARGET();                             /* side exit                            */
@@ -538,10 +539,10 @@ uintptr_t handler(State *S, Val *F, Val *M, Val r0, Val r1, Val r2)   /* the VM'
   with a register, a return stack cell (`F`-relative), a data stack cell (`M`-relative) or a global
   cell (`S`-relative), so one template expands into one function per operand combination.
 - **The parameter list is what the calling convention keeps in registers.** On x86-64 System V that
-  is six integer arguments: `S, F, M, r0 .. r2`, the signature above. A convention with more argument
-  registers and no callee-saved registers (Clang's `preserve_none`) allows a larger bank and float
-  registers; only the register count of the VM and the signature change. Since the stack schedule
-  decides which values are in registers (§ Why a stack), a small bank costs little.
+  is six integer arguments: `S, F, M, r0 .. r2`. Clang's `preserve_none` passes twelve and saves none,
+  so lassojit's handlers take `S, F, M, r0 .. r8`, and the float registers `f0 .. f7` (unboxed doubles
+  in `xmm0-7`). Only the register count of the VM and the signature depend on it; since the stack
+  schedule decides which values are in registers (§ Why a stack), a small bank costs little.
 - **`musttail`**: every transfer (`NEXT`, `TARGET`, `BAIL`) is a guaranteed tail call with the same
   parameter list. Control passes from handler to handler without growing the stack, and the register
   state is simply the argument list carried along.
@@ -570,9 +571,9 @@ uintptr_t handler(State *S, Val *F, Val *M, Val r0, Val r1, Val r2)   /* the VM'
   holes still come only from relocations. It points branches to a trampoline straight at its
   continuation, **inverts** `jcc L; jmp K; L:` into `j!cc K`, drops unreachable bytes and re-encodes
   branches, so the stencil ends with `jmp NEXT`, which it **strips**.
-- **Facts choose stencils**: when PE has proven a branch condition an integer, the branch has no
-  slow path (only zero is false). An int is never boxed (it wraps at 63 bits), so a proven int has no
-  tag test at all; a float that leaves the flonum range is boxed, so float arithmetic keeps a slow path.
+- **Facts choose stencils**: the library tests the kinds of every primitive's operands, and PE knows
+  them in each arm, so every stencil is monomorphic: int arithmetic (32-bit, a double on overflow),
+  float arithmetic on float registers, a branch on a proven int. There is no generic stencil.
 
 So the interpreter and the JIT are the same machine: the JIT is the interpreter with dispatch removed
 and operands baked in. Code that runs threaded can be copied and patched, and vice versa.
@@ -787,45 +788,62 @@ compilation. The PE does not discover cycles, count visits or inspect the graph.
 
 ## Fusing a region
 
+A region is composed into as few units as control allows, and each unit is partially evaluated once,
+as a whole: a cycle of versions becomes one body, the way a trace is one body.
+
 ```text
 compile_region(C):
-    for each member v in C:
-        body = v.low with its exits rewritten against C
-        low[v] = PE(body, v.ctx) -> lower -> PE(INTERP, ·)
-    image = backend(low, internal edges as local continuations)
-    install image[v] at each stable entry v in C
+    labels = the members where control joins: those with more than one edge into them from C,
+             and C's first member (every cycle in C goes through a label)
+    for each label l:
+        body = l.low, its exits rewritten against C:
+                 an exit to a label           -> a transfer to its label
+                 an exit to any other member  -> that member's low, inlined, its exits rewritten
+                                                 the same way
+                 a dynamic exit               -> a chain of equality tests (below), each leaf one
+                                                 of the above
+                 any other exit               -> kept
+        low[l] = PE(body, l.ctx) -> lower -> PE(INTERP, ·)
+    image = backend(low, transfers as local continuations)
+    install image[l] at each label's stable entry
 ```
 
-Each member contributes its original residual HIR **once**, never an earlier fused image.
-Each block has its own entry facts. There is no single head context for a multi-entry SCC.
-Internal edges transfer the target's live VM state and jump directly to its label. A label
-is a backend continuation, not a new unstructured HIR operation. External edges and unseen
-outcomes retain their original exits; execution resumes there without replaying effects.
-Compiling a region neither copies unrelated versions nor needs a global version dispatcher.
+- **One PE over the composed body.** Every version boundary inside it is gone: a value stays in PE's
+  environment from one member to the next, a test on a kind or a shape is a branch inside one unit,
+  constants stay constants, and nothing is materialized except where control joins or leaves.
+- **Each member contributes its original residual HIR once**, never an earlier fused image: a member
+  with one edge into it is inlined at that edge, a member where control joins keeps its label. A label
+  is a backend continuation, not a new unstructured HIR operation; it is entered with its own context
+  (there is no single head context for a multi-entry SCC).
+- **Inlined residuals are renamed.** A residual names its cells from its own entry (`S-3` is `M - 3`
+  there); inlined after the `bump`s that move `M` and `F` on the way to it, its cells are named from
+  the label's entry, and PE follows `M` and `F` through the bumps as everywhere.
+- **Entered from outside.** A label's stable entry gets the region's code. An inlined member keeps its
+  own code for entries from outside the region (a cycle is entered at its head, a label); its exits
+  lead back into the region through their links.
+- External edges and unseen outcomes retain their original exits; execution resumes there without
+  replaying effects. Compiling a region neither copies unrelated versions nor needs a global version
+  dispatcher.
 
 **Placement is decided once**, by the PE that produces register code. A version's exits leave the
-target's cache in registers, as its context says. The first PE makes that explicit: each exit's
-target state is taken as it arrives and left in memory. The residual is lowered as a program and
-projected through `INTERP`. Its operand stack lies on the same data stack, above the stack cells the
-residual names itself. That last PE places. Inside the region a member's cache map may cache more
-than its context does. The locals the region writes (the values carried around its cycles) go into
-the registers left free by the ring, the next push and the object words, keeping one for a result.
-Read-only locals stay in memory, where reading them costs no more than reading a register. Internal
-edges move values to the target's map; entered from outside, a member first fills the cells its map
-adds.
+target's cache in registers, as its context says; the first PE makes that explicit for the exits that
+remain: each one's target state is taken as it arrives and left in memory. The composed residual is
+lowered as a program and projected through `INTERP`. Its operand stack lies on the same data stack,
+above the stack cells the residual names itself. That last PE places: locals are stack cells, and the
+ring keeps the ones nearest the top in registers. Transfers to labels move values to the label's
+cache.
 
-### Dynamic edges and Patricia tries
+### Dynamic edges
 
 For a given exit the known context is fixed. The remaining key is a return IP or promoted
-value. A binary Patricia trie over the observed internal keys skips common bit prefixes and
-branches only where keys differ. For nonnegative integer keys sorted in ascending order, split
-at the highest differing bit of the endpoints. Within that prefix the split is an ordinary
-HIR comparison against the first key in the upper partition. At each leaf test **exact
-equality**: an unobserved key can follow the same distinguishing bits as an observed one.
-A miss goes to the original dynamic exit. Leaves reference shared version labels, not copies
-of target bodies. A set of k distinct internal keys needs k leaves and k−1 splits.
+value. Inside a fused region the exit becomes a chain of **exact equality** tests, one per
+observed internal key: `if value == k then <transfer to k's member> else <next test>`. On each
+test's arm PE knows the value is that key, so the member is entered with it as a fact. A miss
+goes to the original dynamic exit. Leaves reference shared version labels, not copies of
+target bodies. A dynamic exit sees few values (a few return sites, a few shapes), where a
+chain of k tests is as fast as any tree and simpler.
 
-SCCs share bodies across overlapping cycles; the trie shares decisions within an exit. For
+SCCs share bodies across overlapping cycles; an exit's chain shares its targets' bodies. For
 a fixed finite observed graph the installed representation grows with vertices and edges,
 not visits or recursion depth. This is not a bound on how many contexts a program can create,
 nor on cumulative compilation work as the graph grows.
@@ -835,6 +853,6 @@ nor on cumulative compilation work as the graph grows.
 ```text
 program : PE(program, static) -> lower                              -> LIR code
 version : PE(INTERP block, ctx)                                     -> LIR ops as HIR -> backend
-region  : PE(each member, its context) -> lower -> PE(INTERP, ·)
+region  : PE(each label's composed body, its context) -> lower -> PE(INTERP, ·)
                                                                     -> LIR ops as HIR -> backend
 ```

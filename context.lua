@@ -10,6 +10,7 @@
 --            { const = k } or { op = head, args = { trees } }.
 --   places   the words known through the pointers cells hold: "S-2>-2" (word -2 of the object in S-2),
 --            "S-2>@S-1" (the word at the index in S-1) -> a constant, or "=<cell>" (that cell's value)
+--   consts   cells holding a constant: cell -> the constant (a promoted word, a value an arm learned)
 --   equal    cells holding the same value: cell -> the first cell holding it
 --   refs     cell -> the fresh object it holds (a number into `objects`)
 --   objects  the fresh objects the block follows: { size, words = offset -> word }; a word is
@@ -67,16 +68,21 @@ function context.key(c)
   local f = {}
   for _, e in ipairs(c.known) do f[#f + 1] = e.key .. "=" .. hir.lit(e.value) end
   for s, x in pairs(c.places) do f[#f + 1] = s .. "=" .. (alu.is(x) and hir.lit(x) or x) end
+  for s, x in pairs(c.consts) do f[#f + 1] = s .. ":=" .. hir.lit(x) end
   for s, x in pairs(c.equal) do f[#f + 1] = s .. "==" .. x end
   table.sort(f)
   return c.ip .. ":" .. (c.frame or "") .. ":" .. c.cached .. ":" .. table.concat(f, ",") .. "|"
       .. objects_key(c.refs, c.objects, word_key)
 end
 
--- A context without the values of its constants: what versions of a block are compared by.
+-- A context without its constants (those of cells, of places, of object words): what versions of a
+-- block are compared by.
 function context.skeleton(node, c)
-  local f = {}
-  for _, e in ipairs(c.known) do f[#f + 1] = e.key .. "=" .. hir.lit(e.value) end
+  local f, seen = {}, {}
+  for _, e in ipairs(c.known) do                 -- (lt k1 cS-6) and (lt k2 cS-6) are one shape of fact
+    local k = e.key:gsub("k[^%s%)]+", "k") .. "=" .. hir.lit(e.value)
+    if not seen[k] then seen[k] = true; f[#f + 1] = k end
+  end
   for x, rep in pairs(c.equal) do f[#f + 1] = x .. "==" .. rep end
   f[#f + 1] = objects_key(c.refs, c.objects, function(w)
     return (w.const ~= nil or w.reg) and "v" or w.cell and "c" .. w.cell or "#" .. w.object
@@ -145,6 +151,7 @@ function context.enter(c, map)
     for _, x in ipairs(e.tree.args) do a[#a + 1] = pe.value_key(value(x)) end
     S.ops[e.tree.op .. " " .. table.concat(a, " ")] = { const = e.value }
   end
+  for name, k in pairs(c.consts) do S.env[name] = { const = k } end
   for at, x in pairs(c.places) do
     local name, o = at:match("^(.-)>(.+)$")
     local off = tonumber(o) or "@" .. val(o:sub(2)).id
@@ -442,15 +449,18 @@ function context.leave(S, target, value)
         end
       end
     end
+    local consts = {}
     for _, c in ipairs(sorted) do
       local v = pe.refine(S, S.env[c])
-      if v.const ~= nil then
+      if v.const ~= nil then                     -- the constant, and its kind once it is generalized
+        consts[there(c)] = v.const
         local t = { op = "tag", args = { { cell = there(c) } } }
         known[#known + 1] = { key = tree_key(t), tree = t, value = hir.tag(v.const) }
       end
     end
     table.sort(known, function(a, b) return a.key < b.key end)
-    return { ip = ip, frame = at.frame, cached = cached, known = known, places = places, equal = equal, refs = refs,
+    return { ip = ip, frame = at.frame, cached = cached, known = known, places = places, consts = consts,
+             equal = equal, refs = refs,
              objects = objs }
   end
   return moves, operand, facts
@@ -466,12 +476,13 @@ end
 ---------------------------------------------------------------------------------------------------------
 -- Constants that change from one visit of a block to the next are generalized: c's object words that
 -- `old` does not share become registers (or their object escapes when the registers run out), its
--- places that `old` does not know are forgotten. Known operations stay known. Nil when nothing differs.
+-- places and cell constants that `old` does not share are forgotten. Known operations stay known. Nil when nothing differs.
 function context.generalize(c, old)
   local changed = false
-  local g = { ip = c.ip, frame = c.frame, cached = c.cached, known = {}, places = {}, equal = c.equal, refs = {},
-              objects = {} }
+  local g = { ip = c.ip, frame = c.frame, cached = c.cached, known = {}, places = {}, consts = {}, equal = c.equal,
+              refs = {}, objects = {} }
   for at, x in pairs(c.places) do if old.places[at] == x then g.places[at] = x else changed = true end end
+  for cl, x in pairs(c.consts) do if old.consts[cl] == x then g.consts[cl] = x else changed = true end end
   local used = {}
   for _, r in pairs(vm.ring(c.cached)) do used[r] = true end
   for _, o in ipairs(c.objects) do for _, w in pairs(o.words) do if w.reg then used[w.reg] = true end end end

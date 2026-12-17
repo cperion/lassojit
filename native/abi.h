@@ -10,61 +10,54 @@ typedef uint64_t Val;
 typedef struct State State;
 typedef struct Box Box;
 enum { INT = 1, ARRAY, TABLE, FLOAT };
-enum { ADD, SUB, MUL, DIV, MOD, LT, LE, EQ, NE };
 
-// A word is one of three things, by its low bits:
-//   ...0  an INT: a signed 63-bit integer, shifted left by one. + - * wrap around at 63 bits
-//         (the shifted words add, subtract and, with one operand unshifted, multiply as they are).
-//   ...01 a pointer into the run's heap, plus one
-//   ...11 a flonum: a double whose exponent is within about 2^-255 .. 2^256, and +0.0
-// A FLOAT outside that range (NaN, infinities, -0.0, tiny and huge ones) is a Box. So is an object.
-// The last four header words of a Box are exactly the offsets used in HIR.
+// A word is one of three things (NaN-boxing):
+//   a double      its own bits, any but a NaN other than CANON_NAN: every word below INT_TAG
+//   an INT        INT_TAG | the 32 bits of a signed integer
+//   an object     PTR_TAG | its 48-bit address
+// Doubles cost nothing: a float register and a word hold the same bits. The NaNs a double can be are
+// made one (canon), so the words above it are free for the tags.
+enum { HEADER_WORDS = 4 };
 struct Box {
     Box *next;
     size_t size;
-    double number;
-    Val header[4];
-    Val data[];
+    Val words[];  // Header and payload share one array so HIR offsets -4..-1 are valid.
 };
-static inline __attribute__((always_inline)) Box *box(Val x) { return (Box *)(uintptr_t)(x - 1); }
-
-// A flonum is the double's bits rotated left by three, with the two low bits set. The exponent's top
-// bits b62 b61 b60 must be 011 or 100: then b61 = b60 = ~b62, so they are recovered from b60, which
-// lands in the top bit of the word. (This is Ruby's flonum, with the tag 11 instead of 10.) +0.0 has a
-// code of its own, which the double 0x3000000000000000 would also give: that one stays boxed.
-#define FLONUM_ZERO 0x8000000000000003ull
-static inline __attribute__((always_inline)) int is_flonum(Val x) { return (x & 3) == 3; }
-static inline __attribute__((always_inline)) double flonum_value(Val x) {
-    uint64_t t = 0;
-    if (x != FLONUM_ZERO) {
-        t = (2 - (x >> 63)) | (x & ~(Val)3);
-        t = (t >> 3) | (t << 61);
-    }
-    double d; memcpy(&d, &t, sizeof d); return d;
+#define CANON_NAN 0x7ff8000000000000ull
+#define INT_TAG   0xfff9000000000000ull
+#define PTR_TAG   0xfffa000000000000ull
+#define PAYLOAD   0x0000ffffffffffffull
+#define AI __attribute__((always_inline))
+static inline AI Val *payload(Box *p) { return p->words + HEADER_WORDS; }
+static inline AI Box *box(Val x) { return (Box *)(uintptr_t)(x & PAYLOAD); }
+static inline AI Val pointer(const Box *p) { return PTR_TAG | (Val)(uintptr_t)p; }
+static inline AI int is_int(Val x) { return (x >> 48) == (INT_TAG >> 48); }
+static inline AI int is_double(Val x) { return x < INT_TAG; }
+static inline AI Val mkint(int32_t n) { return INT_TAG | (uint32_t)n; }
+static inline AI int32_t int_value(Val x) { return (int32_t)(uint32_t)x; }
+static inline AI double double_value(Val x) { double d; memcpy(&d, &x, sizeof d); return d; }
+static inline AI Val mkdouble(double d) {
+    if (d != d) return CANON_NAN;
+    Val x; memcpy(&x, &d, sizeof x); return x;
 }
-// Does the double have a flonum? If so, it is `*x`.
-static inline __attribute__((always_inline)) int flonum_of(double d, Val *x) {
-    uint64_t t; memcpy(&t, &d, sizeof t);
-    if (t == 0) { *x = FLONUM_ZERO; return 1; }
-    if (t == 0x3000000000000000ull || ((unsigned)((t >> 60) & 7) - 3) & ~1u) return 0;
-    *x = ((t << 3) | (t >> 61)) | 3;
-    return 1;
-}
-// A number as a double: an INT converts to its nearest double.
-static inline __attribute__((always_inline)) int number_of(Val x, double *d) {
-    if (!(x & 1)) { *d = (double)((int64_t)x >> 1); return 1; }
-    if (is_flonum(x)) { *d = flonum_value(x); return 1; }
-    if (box(x)->header[3] == 2 * FLOAT) { *d = box(x)->number; return 1; }
+// An integer as a number: an INT if it is one, else the nearest double.
+static inline AI Val mknumber(int64_t n) { return n == (int32_t)n ? mkint((int32_t)n) : mkdouble((double)n); }
+// A number as a double: an INT converts exactly.
+static inline AI int number_of(Val x, double *d) {
+    if (is_double(x)) { *d = double_value(x); return 1; }
+    if (is_int(x)) { *d = int_value(x); return 1; }
     return 0;
 }
+// A number as an integer, as C takes it: a double is truncated.
+static inline AI int64_t integer_of(Val x) { return is_int(x) ? int_value(x) : (int64_t)double_value(x); }
 
-static inline __attribute__((always_inline)) Val tag(Val x) {
-    return is_flonum(x) ? 2 * FLOAT : (x & 1) ? box(x)->header[3] : 2 * INT;
+static inline AI Val tag(Val x) {
+    return is_double(x) ? mkint(FLOAT) : is_int(x) ? mkint(INT) : payload(box(x))[-1];
 }
-static inline __attribute__((always_inline)) int truth(Val x) {
-    if (!(x & 1)) return x != 0;
-    if (is_flonum(x)) return x != FLONUM_ZERO;
-    return tag(x) == 2 * FLOAT ? box(x)->number != 0 : 1;
+static inline AI int truth(Val x) {
+    if (is_int(x)) return int_value(x) != 0;
+    if (is_double(x)) return double_value(x) != 0;
+    return 1;
 }
 
 // The VM's registers: a handler's parameters. preserve_none passes S, F, M and r0 .. r8 in machine
@@ -84,13 +77,9 @@ static inline __attribute__((always_inline)) int truth(Val x) {
 // Helper addresses travel with S; moving a stencil never invalidates a call.
 // Scratch and literal cells (`globals`) are addressed from S: F moves on calls.
 struct State {
-    Val (*arith)(State *, int, Val, Val);
     Val (*alloc)(State *, Val);
-    Val (*load)(State *, Val, Val);
-    void (*store)(State *, Val, Val, Val);
     Val *(*frames)(State *, Val *, size_t);   // room for n bytes past F; returns the moved F
     Val *(*grow)(State *, Val *, size_t);     // room for n bytes past M; returns the moved M
-    Val (*box)(State *, double);              // a double outside the flonum range, boxed
     Val *F, *M;
     Val *rbase, *rend, *mbase, *mend;
     size_t frame, fields, nglobals;          // words per frame, table capacity, global cells

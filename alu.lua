@@ -5,15 +5,18 @@
 -- There are two kinds of number, and the language is HIR alone, so the rules are chosen to be cheap
 -- and exact on both sides:
 --
---   INT    a signed 63-bit integer. + - * wrap around at 63 bits.
+--   INT    a signed 32-bit integer.
 --   FLOAT  an IEEE double.
 --
---   a + b, a - b, a * b   INT and INT give an INT; otherwise a FLOAT (an INT converts to its nearest double)
+--   a + b, a - b, a * b   INT and INT give an INT when the result is one, else the result as a FLOAT (the
+--                         nearest double: exact for + and -); otherwise a FLOAT (an INT converts exactly)
 --   a / b                 always a FLOAT
 --   a % b                 INT and INT only, b not zero: the result has the sign of b (floored)
 --   a < b, <=, ==, ~=     1 or 0; INT against INT is exact; otherwise both are doubles (NaN is never equal)
 --
--- A number is a Lua value: an INT is a Lua integer (always within 63 bits); a FLOAT is an interned
+-- An integer that is not an INT (a literal, a C value) is the FLOAT nearest it: exact up to 2^53.
+--
+-- A number is a Lua value: an INT is a Lua integer (always within 32 bits); a FLOAT is an interned
 -- `{ float = x }`. Equal numbers are the same Lua value, so `==` on them is identity, and 0.0, -0.0
 -- and each NaN are different constants.
 local alu = {}
@@ -28,11 +31,14 @@ function alu.float(x)
   return f
 end
 
--- The 63-bit INT that an integer wraps to.
-local function wrapped(i) return (i << 1) // 2 end
+-- The number an integer is: an INT if it is one, else the nearest FLOAT.
+local function number(i)
+  if i >= -0x80000000 and i <= 0x7fffffff then return i end
+  return alu.float(i + 0.0)
+end
 
--- The INT of a Lua integer.
-function alu.int(n) return wrapped(math.tointeger(n) or error("not an integer: " .. tostring(n))) end
+-- The number of a Lua integer.
+function alu.int(n) return number(math.tointeger(n) or error("not an integer: " .. tostring(n))) end
 
 -- What a Lua value is as a number: "int", "float", or nil.
 function alu.kind(v)
@@ -64,7 +70,7 @@ end
 function alu.parse(s)
   if s == "nan" then return alu.float(0 / 0) elseif s == "inf" then return alu.float(math.huge)
   elseif s == "-inf" then return alu.float(-math.huge) end
-  if s:match("^%-?%d+$") then return alu.int(assert(math.tointeger(tonumber(s)), s)) end
+  if s:match("^%-?%d+$") then return alu.int(assert(math.tointeger(tonumber(s)), s)) end   -- an INT if it is one
   return alu.float(tonumber(s))
 end
 
@@ -84,7 +90,7 @@ local double = alu.double
 
 local function arith(int, float)
   return function(a, b)
-    if math.type(a) == "integer" and math.type(b) == "integer" then return wrapped(int(a, b)) end
+    if math.type(a) == "integer" and math.type(b) == "integer" then return number(int(a, b)) end
     return alu.float(float(double(a), double(b)))
   end
 end
@@ -107,7 +113,7 @@ alu.prim = {
   mod = function(a, b)
     assert(math.type(a) == "integer" and math.type(b) == "integer", "mod: integers only")
     assert(b ~= 0, "mod: division by zero")
-    return wrapped(a % b)
+    return a % b
   end,
   lt = compare(function(a, b) return a < b end),
   le = compare(function(a, b) return a <= b end),

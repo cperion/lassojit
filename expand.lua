@@ -1,8 +1,9 @@
 -- The library: the high-level operations of HIR, written once in HIR over the primitives.
 --
--- A program may use arrays and tables (`anew alen aget aset`, `tnew tmeta tsetmeta tget tset`), C functions
--- (`ccall`: its arguments checked, then the primitive `ffi`), and
--- `+` and `%` carry the checks and the hook of the language. None of them is an operation of the IR: each is replaced, before anything else sees the program, by the HIR that
+-- A program may use arrays and tables (`anew alen aget aset`, `tnew tmeta tsetmeta tget tset`) and C
+-- (`ccall cget cput`: their arguments checked, then the primitives), and the arithmetic primitives carry
+-- the checks of the language: on the kinds of their operands, `+`'s hook, `%`'s divisor. None of the
+-- library's operations is an operation of the IR: each is replaced, before anything else sees the program, by the HIR that
 -- gives it its meaning (checks that halt with an error code, loads and stores of header words, a
 -- shape promoted so that a field's slot is a constant). The reference interpreter, the partial
 -- evaluator, lowering and the VM all run these same statements.
@@ -36,33 +37,46 @@ local function cat(...)
   return l
 end
 
--- a + b: a table on the left calls its metatable's @add hook with both operands; its result is the sum
-local function add(st)
+-- The kinds of a primitive's operands. `kinds(x, rest, other)`: `rest()` when x is an int, `rest()` again
+-- when it is a float, so that each copy knows which, and `other` when it is neither. A test on a kind
+-- PE knows folds away; on one it does not, the arms continue knowing it.
+local function kinds(x, rest, other)
+  return { { "tag", "_k", x }, { "bin", "eq", "_c", "_k", hir.INT },
+           { "if", "_c", rest(), { { "bin", "eq", "_c", "_k", hir.FLOAT }, { "if", "_c", rest(), other } } } }
+end
+local function copy(st) return { table.unpack(st) } end
+
+-- a op b on two numbers (+ - * / < <=): anything else is a type error, but a table on the left of `+`,
+-- which calls its metatable's @add hook with both operands: its result is the sum
+local function arith(st)
   local dst, a, b = st[3], st[4], st[5]
   local bad = { { "halt", hir.ERR_TYPE } }
-  local hook = cat({ { "load", "_m", a, META } },
-    is("_m", hir.TABLE, cat(slot("_m", hir.SYM_ADD), { { "bin", "le", "_c", 0, "_x" },
-      { "if", "_c", { { "load", "_f", "_m", "_x" }, { "calli", dst, "_f", { a, b } } }, bad } })))
-  return { { "tag", "_c", a }, { "bin", "eq", "_c", "_c", hir.TABLE }, { "if", "_c", hook, { st } } }
+  local other = bad
+  if st[2] == "add" then
+    local hook = cat({ { "load", "_m", a, META } },
+      is("_m", hir.TABLE, cat(slot("_m", hir.SYM_ADD), { { "bin", "le", "_c", 0, "_x" },
+        { "if", "_c", { { "load", "_f", "_m", "_x" }, { "calli", dst, "_f", { a, b } } }, bad } })))
+    other = { { "tag", "_c", a }, { "bin", "eq", "_c", "_c", hir.TABLE }, { "if", "_c", hook, bad } }
+  end
+  return kinds(a, function() return kinds(b, function() return { copy(st) } end, bad) end, other)
+end
+-- a == b, a ~= b: numbers compare as numbers, anything else by identity
+local function equality(st)
+  local a, b = st[4], st[5]
+  return kinds(a, function() return kinds(b, function() return { copy(st) } end, { copy(st) }) end, { copy(st) })
 end
 -- a % b: two integers, and a divisor that is not zero
 local function mod(st)
-  local dst, a, b = st[3], st[4], st[5]
+  local a, b = st[4], st[5]
   return is(a, hir.INT, is(b, hir.INT, { { "bin", "ne", "_c", b, 0 },
     { "if", "_c", { st }, { { "halt", hir.ERR_ZERO } } } }))
 end
-local prims = { add = add, mod = mod }
+local prims = { add = arith, sub = arith, mul = arith, div = arith, lt = arith, le = arith,
+                eq = equality, ne = equality, mod = mod }
 
--- if x is a number (an int or a float) then `rest` else halt with a type error
-local function numeric(x, rest)
-  return { { "tag", "_c", x }, { "bin", "eq", "_n", "_c", hir.INT }, { "bin", "eq", "_c", "_c", hir.FLOAT },
-           { "bin", "add", "_c", "_c", "_n" }, { "if", "_c", rest, { { "halt", hir.ERR_TYPE } } } }
-end
-
--- if x has the kind C type t's values have (an int, or a number) then `rest` else halt with a type error
-local function check(t, x, rest)
-  return hir.ctype(t).class == "i" and is(x, hir.INT, rest) or numeric(x, rest)
-end
+-- `build()` if x is a number, knowing which kind; else halt with a type error. (A C value is a number:
+-- an integer type's beyond an INT, a pointer, is a FLOAT.)
+local function numeric(x, build) return kinds(x, build, { { "halt", hir.ERR_TYPE } }) end
 -- the statements `f(q, k)` for C memory at p + off: k a constant offset, q the pointer it is from
 local function at(p, off, f)
   if alu.is(off) then return f(p, off) end
@@ -98,20 +112,24 @@ local library = {
   -- ccall dst name signature args...: each argument checked for its kind, then the C call
   ccall = function(st)
     local args = hir.signature(st[4])
-    local body = { { "ffi", table.unpack(st, 2) } }
-    for j = #args, 1, -1 do body = check(args[j], st[4 + j], body) end
-    return body
+    local function from(j)                        -- the arguments from j on checked, then the call
+      if j > #args then return { { "ffi", table.unpack(st, 2) } } end
+      return numeric(st[4 + j], function() return from(j + 1) end)
+    end
+    return from(1)
   end,
-  -- cget dst type p off, cput type p off v: C memory at pointer p, an int, plus the offset off
+  -- cget dst type p off, cput type p off v: C memory at pointer p, a number, plus the offset off
   cget = function(st)
     local dst, t, p, off = st[2], st[3], st[4], st[5]
     hir.ctype(t)
-    return is(p, hir.INT, at(p, off, function(q, k) return { { "cload", dst, t, q, k } } end))
+    return numeric(p, function() return at(p, off, function(q, k) return { { "cload", dst, t, q, k } } end) end)
   end,
   cput = function(st)
     local t, p, off, v = st[2], st[3], st[4], st[5]
     hir.ctype(t)
-    return is(p, hir.INT, check(t, v, at(p, off, function(q, k) return { { "cstore", t, q, k, v } } end)))
+    return numeric(p, function()
+      return numeric(v, function() return at(p, off, function(q, k) return { { "cstore", t, q, k, v } } end) end)
+    end)
   end,
 
   tset = function(st)                            -- tset t name v: a new field moves the table to the next shape

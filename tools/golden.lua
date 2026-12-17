@@ -5,16 +5,16 @@ assert(math.type and 1 // 1 == 1, "run me with Lua 5.4")
 
 local inf = math.huge
 local values = {
-  0, 1, -1, 2, 3, 7, -7, 1 << 31, 3037000499, 1 << 53, (1 << 53) + 1, -(1 << 53), -(1 << 53) - 1, 1 << 61,
-  (1 << 62) - 1, -(1 << 62), 6700417, 2147483647, -2147483648,
+  0, 1, -1, 2, 3, 7, -7, 46340, 46341, -46341, 65536, 1 << 30, -(1 << 30), 6700417, 2147483647, -2147483648,
+  2147483646, -2147483647,
   0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1.5, 2.0, 0.1, 0.3, 0.1 + 0.2, 3.0, 1e15, 2.0 ^ 53, 2.0 ^ 53 + 2, -(2.0 ^ 53),
-  2.0 ^ 63, 2.0 ^ 62, -(2.0 ^ 62), 1e300, -1e300, 1e308, 2.0 ^ 256, 2.0 ^ 257, 2.0 ^ 256 * 1.5, 2.0 ^ 255, -(2.0 ^ 256),
+  2.0 ^ 31, -(2.0 ^ 31), 2.0 ^ 31 - 1, 2.0 ^ 63, 2.0 ^ 62, -(2.0 ^ 62), 1e300, -1e300, 1e308, 2.0 ^ 256, 2.0 ^ 257, 2.0 ^ 256 * 1.5, 2.0 ^ 255, -(2.0 ^ 256),
   2.0 ^ -255, 2.0 ^ -255 * (1 + 2.0 ^ -52), 2.0 ^ -254, 2.0 ^ -256, 1.72723e-77, 1e-300, 1e-320, 5e-324,
   2.2250738585072014e-308, inf, -inf, inf - inf, math.pi, 123456789.123, 1 / 3,
 }
 
--- An INT is 63 bits: what is beyond wraps.
-local function wrap(x) return (x << 1) // 2 end
+-- An INT is 32 bits: a result beyond is a FLOAT, the nearest double.
+local function wrap(x) if x >= -(1 << 31) and x < (1 << 31) then return x end return x + 0.0 end
 local function is_int(x) return math.type(x) == "integer" end
 local function number(x)                         -- the text of a number: "i12", "f0x1p+0"
   if is_int(x) then return "i" .. ("%d"):format(x) end

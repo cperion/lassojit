@@ -138,6 +138,71 @@ local function tag_of(S, v)
   if op == "tag" or (op == "bin" and hir.CMP[p]) then return INT end
 end
 local function number(S, v) local t = tag_of(S, v); return t == INT or t == FLOAT end
+
+-- What PE knows of an INT's range, as an interval: read off what it already knows, never kept apart.
+-- An INT is within 32 bits; a comparison PE knows the outcome of bounds it (against a constant, or
+-- against another value and that one's range); the operation that made it bounds it by its operands'.
+-- `depth` bounds how far it looks through other values.
+local INT_MIN, INT_MAX = -0x80000000, 0x7fffffff
+local ARITH = { add = function(a, b, c, d) return a + c, b + d end,
+                sub = function(a, b, c, d) return a - d, b - c end,
+                mul = function(a, b, c, d)
+                  local p = { a * c, a * d, b * c, b * d }
+                  return math.min(p[1], p[2], p[3], p[4]), math.max(p[1], p[2], p[3], p[4])
+                end }
+local interval
+local function bound(S, x, depth)            -- the interval of an operand key: "k5" or "v12"
+  local k = x:match("^k(%-?%d+)$")
+  if k then k = math.tointeger(tonumber(k)); return k, k end
+  local id = tonumber(x:match("^v(%d+)$"))
+  if id and depth > 0 then return interval(S, { id = id }, depth - 1) end
+  return INT_MIN, INT_MAX
+end
+interval = function(S, v, depth)
+  v = refine(S, v)
+  if v.const ~= nil then
+    if math.type(v.const) == "integer" then return v.const, v.const end
+    return nil
+  end
+  if not v.id or tag_of(S, v) ~= INT then return nil end
+  local lo, hi = INT_MIN, INT_MAX
+  local me = "v" .. v.id
+  local op, p, a, b = (OP_OF[v.id] or ""):match("^(%S+) (%S+) (%S+) (%S+)$")
+  if op == "bin" and ARITH[p] and depth > 0 then        -- what made it
+    local al, ah = bound(S, a, depth - 1)
+    local bl, bh = bound(S, b, depth - 1)
+    if al and bl then
+      local l, h = ARITH[p](al, ah, bl, bh)
+      lo, hi = math.max(lo, l), math.min(hi, h)
+    end
+  end
+  for key, x in pairs(S.ops) do                         -- what it was compared with
+    local c = refine(S, x).const
+    if c ~= nil then
+      local cp, l, r = key:match("^bin (l[te]) (%S+) (%S+)$")
+      if cp and (l == me or r == me) then
+        local strict = cp == "lt"
+        local ol, oh = bound(S, l == me and r or l, depth)
+        if ol then
+          if l == me then                               -- me < other, or me >= other
+            if c == 1 then hi = math.min(hi, strict and oh - 1 or oh) else lo = math.max(lo, strict and ol or ol + 1) end
+          else                                          -- other < me, or other >= me
+            if c == 1 then lo = math.max(lo, strict and ol + 1 or ol) else hi = math.min(hi, strict and oh or oh - 1) end
+          end
+        end
+      end
+    end
+  end
+  return lo, hi
+end
+-- Can + - * on two INTs a and b overflow? Not when the ranges PE knows say the result is an INT.
+local function fits(S, p, a, b)
+  local al, ah = interval(S, a, 2)
+  local bl, bh = interval(S, b, 2)
+  if not (al and bl) then return false end
+  local l, h = ARITH[p](al, ah, bl, bh)
+  return l >= INT_MIN and h <= INT_MAX
+end
 -- An operation PE knows of without having computed it: a value of its own, until it is computed.
 local function op_value(S, key)
   local x = S.ops[key]
@@ -320,17 +385,17 @@ function partial.prim(S, p, a, b)
   local key = "bin " .. p .. " " .. value_key(a) .. " " .. value_key(b)
   local done = computed(S, key)
   if done then return done end
-  -- The partial semantics: what the result's tag is, given its operands'. A primitive that does not
-  -- fail has a result of known kind: `/` gives a float, `%` an int, and a number meeting a float a
-  -- float. (Anything else fails: a table never reaches a primitive, its hook is tried first.) What
-  -- follows the operation only runs when it did not fail.
+  -- The partial semantics: what the result's tag is, given its operands'. A comparison gives an int,
+  -- `/` a float, `%` an int, and a number meeting a float a float. + - * on two ints give an int when
+  -- the ranges PE knows of them say the result is one; otherwise an int or a float, known only when it
+  -- is tested. (A primitive's operands are numbers: the library tests them first.)
   local kind
   local tb = tag_of(S, b)
   if hir.CMP[p] then kind = INT
   elseif p == "div" then kind = FLOAT
   elseif p == "mod" then kind = INT
-  elseif ta == INT and tb == INT then kind = INT
-  elseif ta == FLOAT or tb == FLOAT then kind = FLOAT end
+  elseif ta == FLOAT or tb == FLOAT then kind = FLOAT
+  elseif ta == INT and tb == INT and fits(S, p, a, b) then kind = INT end
   local x, y = operand(S, a), operand(S, b)
   return result(function(h) return { "bin", p, h, x, y } end, { key = key, kind = kind })
 end
@@ -349,10 +414,21 @@ function partial.alloc(S, n)
   return result(function(h) return { "alloc", h, x } end)
 end
 -- A word at a known offset, or at an index PE has a value for, is a place, whatever the base.
+-- What a place holds, when PE can still give it: a constant, an object PE follows, or a value with a
+-- location. A value whose every location was reused is gone: the place is forgotten, to be loaded again.
+local function known_place(S, id, off)
+  local name = place(id, off)
+  local v = S.env[name]
+  if not v then return nil end
+  v = refine(S, v)
+  if v.const ~= nil or v.base or where(S, v.id) then return v end
+  S.env[name] = nil
+end
 function partial.load(S, o, i, op)
   if o.base and i.const ~= nil then return partial.read(S, cell(o.base, o.offset + i.const)) end
   local off = i.const ~= nil and i.const or i.id and "@" .. i.id
-  if o.id and off and S.env[place(o.id, off)] then return refine(S, S.env[place(o.id, off)]) end
+  local known = o.id and off and known_place(S, o.id, off)
+  if known then return known end
   local x, y = operand(S, o), operand(S, i)
   return result(function(h) return { op or "load", h, x, y } end, {
     kind = (i.const == SHAPE or i.const == LEN) and INT or nil, at = o.id and off and { o.id, off } or nil })
@@ -363,7 +439,7 @@ function partial.promote(S, o, i) return partial.load(S, o, i, "promote") end
 -- must end there (lbbv.lua). Nil when it is known, or in an object PE follows.
 function pe.promotion(S, st)
   local x = partial.read(S, st[3])
-  if x.base or (x.id and S.env[place(x.id, st[4])]) then return nil end
+  if x.base or (x.id and known_place(S, x.id, st[4])) then return nil end
   return x
 end
 -- A store through a pointer PE did not allocate is written through. Another such pointer may be the
@@ -397,7 +473,13 @@ function partial.fref(_, name) return result(function(h) return { "fref", h, nam
 -- C is residual: it acts on the world, and keeps its place among the rest. What a C call or a load
 -- gives is of the kind its C type says. C memory is not the VM's: PE knows nothing of it, and C never
 -- reaches the VM's memory (nothing gives it an address there).
-local function c_kind(t) return t ~= "void" and hir.ctype(t).class == "f" and FLOAT or INT end
+-- A C integer type whose values all fit an INT gives one; a wider one (u32, i64, u64, ptr, cstr) gives
+-- an INT or a FLOAT, known when it is tested.
+local NARROW = { i8 = true, u8 = true, i16 = true, u16 = true, i32 = true, bool = true }
+local function c_kind(t)
+  if t == "void" or NARROW[t] then return INT end
+  if hir.ctype(t).class == "f" then return FLOAT end
+end
 function partial.ffi(S, name, sig, args)
   local _, r = hir.signature(sig)
   local ops = {}

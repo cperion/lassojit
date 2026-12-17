@@ -233,7 +233,7 @@ end
 function lbbv.run(J, entry_ip, args)
   local stack = {}
   -- the arguments are in r0 .. r(n-1): the top n cells of the ring
-  local target = lbbv.entry(J, vm.HEADER, { ip = entry_ip, cached = #args, known = {}, places = {}, equal = {},
+  local target = lbbv.entry(J, vm.HEADER, { ip = entry_ip, cached = #args, known = {}, places = {}, consts = {}, equal = {},
                                             refs = {}, objects = {} })
   if J.fuse then fusion.observe(J, stack, target) end
   while true do

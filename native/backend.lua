@@ -35,7 +35,7 @@ assert(stencils["fadd" .. (NFREGS - 1) .. "00"] and not stencils["fadd" .. NFREG
        "the native float registers (abi.h, generate.lua) are not NFREGS")
 
 -- The code arena: one mapping, so that every jump fits a rel32. Main code grows from its start, cold
--- code (slow paths and the stubs of exits not linked yet) from its middle, out of the way of main code.
+-- code (the arms laid aside and the stubs of exits not linked yet) from its middle, out of the way of main code.
 local CODE = 1 << 28
 local COLD = CODE // 2
 
@@ -103,7 +103,7 @@ return function(frame, fields, args)
       return "g", slots[x]
     end
 
-    local fixups, slow, stubs, sites, last_site = {}, {}, {}, {}, nil
+    local fixups, stubs, sites, last_site = {}, {}, {}, nil
     local unit = names and names.unit            -- the label of the unit being laid out
     local function bind(label) label.pc = out.pc; bound[#bound+1] = label end
     -- Copy a stencil at the end of the current stream; returns its offset in the arena.
@@ -127,12 +127,7 @@ return function(frame, fields, args)
         local pos, key, add = table.unpack(template[i])
         chunks[#chunks+1] = bytes:sub(start+1, pos)
         if key == "TARGET" then
-          if not target then
-            target = {}
-            local next = { pc = at+#bytes }
-            bound[#bound+1] = next
-            slow[#slow+1] = { label=target, next=next, op="slow"..op, d=d, a=a, b=b }
-          end
+          assert(target, name .. ": a continuation with nowhere to go")
           fixups[#fixups+1] = { chunks, #chunks+1, target, at+pos-add }
           chunks[#chunks+1] = ""
         else
@@ -157,7 +152,7 @@ return function(frame, fields, args)
     -- Unboxed floats. Arithmetic and comparisons on proven numbers, one of them a float, run on float
     -- registers xmm0 .. xmm7. A word location may have a shadow there: its value as a double, read by
     -- the next float operation without converting it again. A dirty shadow is newer than its word: the
-    -- word is written (boxed) only when something reads it as a word, and at every point control joins or
+    -- word is written only when something reads it as a word, and at every point control joins or
     -- leaves straight-line code, where all shadows are forgotten. So no unit ever starts or ends with one.
     local shadow, dirty, owner, turn = {}, {}, {}, 0   -- location -> register; register -> location
     local function box(loc)
@@ -206,6 +201,25 @@ return function(frame, fields, args)
       if alu.is(x) then return alu.kind(x) == "float" end
       local f = st.inputs and st.inputs[x]
       return f ~= nil and f.tag == hir.FLOAT
+    end
+    -- Not a number: an operand PE knows is neither an int nor a float.
+    local function other(st, x)
+      if alu.is(x) then return false end
+      local f = st.inputs and st.inputs[x]
+      if not f then return false end
+      if f.tag then return f.tag ~= hir.INT and f.tag ~= hir.FLOAT end
+      local no = {}
+      for _, t in ipairs(f.not_tags) do no[t] = true end
+      return no[hir.INT] and no[hir.FLOAT] or false
+    end
+    -- The stencil for arithmetic on words: on two ints; or eq and ne by identity, an operand not being a
+    -- number. The library has tested every primitive's operands (expand.lua), so nothing else reaches it.
+    local INT_OP = { add = true, sub = true, mul = true, mod = true, lt = true, le = true, eq = true, ne = true }
+    local function word_bin(st)
+      local p, a, b = st[2], st[4], st[5]
+      if INT_OP[p] and int(st, a) and int(st, b) then return "i" .. p end
+      if (p == "eq" or p == "ne") and (other(st, a) or other(st, b)) then return "i" .. p end
+      error(("no stencil for %s: the kinds of %s and %s are not known"):format(p, tostring(a), tostring(b)))
     end
     local FLOAT_OP = { add = true, sub = true, mul = true, div = true, lt = true, le = true, eq = true, ne = true }
     local CMP = { lt = true, le = true, eq = true, ne = true }
@@ -313,7 +327,7 @@ return function(frame, fields, args)
         elseif op == "bin" or op == "mov" or op == "const" or op == "tag" or op == "alloc" or op == "load"
                or op == "store" then
           local w = word_op(st)
-          if op == "bin" then emit(st[2], st[3], st[4], st[5])
+          if op == "bin" then emit(word_bin(st), st[3], st[4], st[5])
           elseif op == "mov" or op == "const" then emit("mov", st[2], st[3])
           else emit(op, st[2], st[3], st[4]) end
           if w then forget(w) end
@@ -366,11 +380,6 @@ return function(frame, fields, args)
       assert(gen(a.arm))
       a.tail.ids[a.arm[#a.arm][2]] = last_site
       sites[last_site].flip = a.tail
-    end
-    for _, edge in ipairs(slow) do
-      bind(edge.label)
-      emit(edge.op, edge.d, edge.a, edge.b)
-      jump(edge.next)
     end
     for _, stub in ipairs(stubs) do
       bind(stub.label)

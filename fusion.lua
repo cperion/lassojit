@@ -6,6 +6,7 @@
 -- component, and its members' residual code is composed and fused into one native region. Inside it,
 -- edges between members are inlined code or direct jumps; every other exit stays an exit.
 local hir = require "hir"
+local alu = require "alu"
 local vm = require "vm"
 local pe = require "pe"
 local context = require "context"
@@ -24,7 +25,7 @@ local function dispatch(keys, value, hit, miss)
   table.sort(keys)
   local function from(i)
     if i > #keys then return miss end
-    assert(math.type(keys[i]) == "integer", "a dispatch on a value that is not an int")
+    assert(alu.kind(keys[i]) == "int", "a dispatch on a value that is not an int")
     local test = hir.temp()
     local eq = { "bin", "eq", test, value, keys[i], inputs = { [value] = { tag = hir.INT } } }
     return { eq, { "if", test, hit(keys[i]), from(i + 1), after = {} } }
@@ -146,6 +147,11 @@ local function fuse(J, component)
           else c[k] = x end
         end
         c.inputs = renamed_set(st.inputs, dm, df)
+        if st.ends then
+          c.ends = {}
+          for i, x in ipairs(st.ends) do c.ends[i] = renamed(x, dm, df) end
+        end
+        c.live, c.after = renamed_set(st.live, dm, df), renamed_set(st.after, dm, df)
         if op == "bump" then                      -- M or F moves: what follows counts from there
           if st[2] == "M" then dm = dm + st[3] else df = df + st[3] end
         end
@@ -176,7 +182,7 @@ local function fuse(J, component)
     -- variables must not meet INTERP's own. Its operand stack starts above the stack cells it names.
     local names, cells = {}, {}
     local function slot(s)
-      if memory.is(s) or s:match("^r%d+$") then return s end
+      if cell_of(s) or s:match("^r%d+$") then return s end
       names[s] = names[s] or hir.temp()
       return names[s]
     end

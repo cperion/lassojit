@@ -1,6 +1,6 @@
 # LassoJIT partial evaluator refactor
 
-**Status: proposed target and implementation plan.** This is a replacement of PE internals, not a second evaluator. See [JIT.md](JIT.md) for the architecture. Source references below name the pre-refactor code, not permanent line numbers.
+**Status: implemented.** This records the design and cutover plan. See [JIT.md](JIT.md) for the architecture. Source references below name the pre-refactor code, not permanent line numbers.
 
 ## Decision: change the representation and its consumers together
 
@@ -26,7 +26,7 @@ The refactor succeeds when a reader can follow a primitive from `hir.MEANING` to
 
 ## Two failures that determine the design
 
-These were observed with small in-memory HIR programs during the audit. They are not yet checked-in tests. Put them in the existing program table in `test.lua`; its harness already compares the reference with fusion off and on.
+Both cases are in `test.lua`, alongside a third regression found during implementation: when both arms overwrite `n`, an earlier alias `x = n` must retain the original value even if `n` was its only physical location. The existing harness compares each result with the reference with fusion off and on.
 
 ### A. A fact on the last path is not a fact at the loop exit
 

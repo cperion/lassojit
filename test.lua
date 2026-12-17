@@ -8,6 +8,10 @@
 local root = arg[0]:match("^(.*[/])") or "./"
 package.path = root .. "?.lua;" .. package.path
 
+-- LuaJIT runs lassojit's compiler (PE, contexts, fusion) as interpreted Lua: its JIT traces that code
+-- badly and makes it about twice as slow. The code lassojit generates is native, and not affected.
+jit.off()
+
 local alu = require "alu"
 local hir = require "hir"
 local vm = require "vm"
@@ -38,6 +42,16 @@ local function show(v) return v == nil and "nothing" or alu.show(v) end
 local inf = math.huge
 local big = 2147483647                            -- 2^31 - 1, the largest INT
 local tests = {                                  -- name, inputs (n, f, k), body of main
+  { "both breaks reach the loop exit", { 1, 0, 0 },
+    { { "bin", "eq", "c", "n", 1 }, { "loop", { { "if", "c", { { "break" } }, {} }, { "break" } } },
+      { "ret", "c" } } },
+  { "dynamic indices into shared children", { 0, 0, 1 },
+    { { "anew", "a", 2 }, { "anew", "b", 1 }, { "aset", "a", 0, "b" }, { "aset", "a", 1, "b" },
+      { "aget", "x", "a", "n" }, { "aset", "x", 0, 42 }, { "aget", "y", "a", "k" },
+      { "aget", "z", "y", 0 }, { "ret", "z" } } },
+  { "both arms overwrite the last copy of an alias", { 7, 1, 0 },
+    { { "mov", "x", "n" }, { "if", "f", { { "const", "n", 1 } }, { { "const", "n", 2 } } },
+      { "ret", "x" } } },
   -- n*f - (f*k - (k*n - (n-f))): left first it needs 5 stack cells, in Sethi–Ullman order 3 (lower.lua).
   -- (`+` would not do: the check for its hook reads each operand twice, so no tree goes through it.)
   { "a right-deep expression", { 3, 5, 7 },
@@ -144,9 +158,21 @@ for _, op in ipairs(OPS) do
 end
 local alu_runs = runs
 
+-- An incoming constant is already in its home. Only changes of representation need writes.
+do
+  local context, pe = require "context", require "pe"
+  local c = { cached = 1, equal = {}, refs = {}, objects = {}, places = {}, known = {},
+              consts = { ["S-1"] = 0, ["S-2"] = 0 } }
+  local S = context.enter(c, vm.ring(1))
+  for _, k in ipairs { 0, F(0.0), F(0.0), F(-0.0) } do
+    pe.materialize(S, { { "r0", { const = k } }, { "S-2", { const = 0 } } })
+  end
+  assert(#S.out == 2 and S.out[1][3] == F(0.0) and S.out[2][3] == F(-0.0))
+end
+
 -- 2. programs
 for _, t in ipairs(tests) do
-  local name, input, body = table.unpack(t)
+  local name, input, body = unpack(t)
   local prog = { main = { params = { "n", "f", "k" }, body = body } }
   local ok0, expect = pcall(reference.call, prog, "main", input)
   for _, fuse in ipairs { false, true } do
@@ -198,10 +224,10 @@ local lisp_tests = {
           t))]], 4 },
 }
 for _, t in ipairs(lisp_tests) do
-  local name, src, n = table.unpack(t)
+  local name, src, n = unpack(t)
   if src:match("%.lisp$") then
     local f = assert(io.open(root .. "lisp/" .. src, "rb"))
-    src = f:read("a")
+    src = f:read("*a")
     f:close()
   end
   local prog, order = lisp.program(src)

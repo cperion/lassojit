@@ -19,7 +19,7 @@
 --   fuse       whether to fuse cycles; hot: after how many runs; dump: print the native code
 -- An entry is { version, at (where its native code starts), component, incoming (the sites linked to
 -- it), fell (whether code falls into it) }. A version is { uid, node, ctx, residual, exits }. An exit is { node, ctx } and, for a dynamic exit, `dynamic`: "ip" (the value is the
--- next ip) or { at = place } (the value is a promoted word).
+-- next ip), { at = place } (the value is a promoted word) or { cell = name } (a promoted value).
 local hir = require "hir"
 local vm = require "vm"
 local pe = require "pe"
@@ -27,7 +27,6 @@ local context = require "context"
 local fusion = require "fusion"
 local util = require "util"
 local alu = require "alu"
-local memory = require "memory"
 
 local cat, copy = util.cat, util.copy
 
@@ -91,8 +90,9 @@ local function compile_version(J, node, c)
       local moves, ip, facts = context.leave(S, { map = vm.ring(t) }, S.env.ip)
       -- where it returns to is known when it is taken: the facts are then of that instruction's frame
       local P = J.program
-      exits[#exits + 1] = { node = id, ctx = facts(nil, t), dynamic = "ip", at = function(to)
-        return facts(to, t, { frame = P.depth[to], locals = P.locals[to], live = P.live[to] })
+      local ctx, project = facts(S, nil, t)
+      exits[#exits + 1] = { node = id, ctx = ctx, dynamic = "ip", at = function(to)
+        return project(to, { frame = P.depth[to], locals = P.locals[to], live = P.live[to] })
       end }
       for _, m in ipairs(moves) do S.out[#S.out + 1] = m end
       pe.emit(S, { "exit", #exits, ip })
@@ -105,14 +105,18 @@ local function compile_version(J, node, c)
     if promoted then
       -- promote a run-time word into the context: the version ends with a dynamic exit carrying it,
       -- and the next version, which starts at this statement, knows it (like `ip` after a return)
+      -- (a promoted value goes the same way, and is the constant of its cell there)
       local ip, k = S.env.ip.const, -n.st[3][2]
       local t = context.cached_top(S)
       local moves, x, facts = context.leave(S, target(ip, vm.ring(t)), promoted)
-      local word = hir.temp()
-      pe.emit(S, { "load", word, x, n.st[4] })
-      exits[#exits + 1] = { node = id, ctx = facts(ip, t), dynamic = { at = "S" .. -k .. ">" .. n.st[4] } }
+      local carried, dynamic = x, { cell = "S" .. -k }
+      if n.st[4] ~= nil then
+        carried, dynamic = hir.temp(), { at = "S" .. -k .. ">" .. n.st[4] }
+        pe.emit(S, { "load", carried, x, n.st[4] })
+      end
+      exits[#exits + 1] = { node = id, ctx = facts(S, ip, t), dynamic = dynamic }
       for _, m in ipairs(moves) do S.out[#S.out + 1] = m end
-      pe.emit(S, { "exit", #exits, word })
+      pe.emit(S, { "exit", #exits, carried })
       break
     elseif hir.MEANING[n.op] then pe.data(S, n.st); id = n.next
     elseif n.op == "if" then
@@ -122,12 +126,9 @@ local function compile_version(J, node, c)
         local ip, t = S.env.ip.const, context.cached_top(S)
         local moves, cond, facts = context.leave(S, target(ip, vm.ring(t)), cv)
         local function arm(truth)                -- what each arm learns is in its context
-          local ops, learned, env = S.ops, S.learned, S.env
-          S.ops, S.learned, S.env = copy(ops), copy(learned), copy(env)
-          pe.learn(S, cv, truth)
-          local ctx = facts(ip, t)
-          S.ops, S.learned, S.env = ops, learned, env
-          return ctx
+          local path = pe.fork(S)
+          pe.learn(path, cv, truth)
+          return facts(path, ip, t)
         end
         local ct, ce = arm(true), arm(false)
         exits[#exits + 1] = { node = n.t, ctx = ct }
@@ -217,6 +218,9 @@ local function resolve(J, r, value)
   if x.links[value] then return x.links[value], false end
   local c = copy(x.ctx)
   if x.dynamic == "ip" then c = x.at(value)
+  elseif x.dynamic.cell then                     -- the promoted value is its cell's in the next block
+    c.consts = copy(x.ctx.consts)
+    c.consts[x.dynamic.cell] = value
   else                                           -- the promoted word is known in the next block
     c.places = copy(x.ctx.places)
     c.places[x.dynamic.at] = value

@@ -26,6 +26,7 @@
 (define (run code)
   (let ((reg (array 4)) (pc 0) (acc 0) (result -1))
     (while (< result 0)
+      (promote! pc)                               ; the guest's pc: specialize the interpreter on it
       (let ((op (aref code (* 2 pc))) (arg (aref code (+ (* 2 pc) 1))))
         (set! pc (+ pc 1))
         (cond ((= op 0) (set! acc (aref reg arg)))

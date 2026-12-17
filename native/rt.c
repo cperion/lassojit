@@ -1,4 +1,4 @@
-// The runtime: plain C, no Lua API (luart.c is the Lua module over it). The stencils call the
+// The runtime: plain C, no Lua API (native/api.lua binds it through LuaJIT's FFI). The stencils call the
 // helpers in State. A helper that fails longjmps back to rt_run, which returns -1 and the message.
 // The Lua side owns the lifetime of a run (rt_free), and with it its code arena.
 #include "abi.h"
@@ -78,6 +78,9 @@ void rt_free(State *s) {
     free(RUN(s));
 }
 const char *rt_error(State *s) { return RUN(s)->error; }
+
+// The size of the register bank (abi.h), for the backend to check its stencils against.
+int rt_nregs(void) { return NREGS; }
 
 // Values for Lua.
 Val rt_int(int64_t n) { return mknumber(n); }

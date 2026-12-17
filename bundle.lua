@@ -1,14 +1,13 @@
 -- Write lassojit as one self-contained Lua file, or as an executable.
 --
---   lua bundle.lua [output]          default output: build/lassojit.lua
---   lua bundle.lua --exe [output]    default output: build/lassojit
+--   luajit bundle.lua [output]          default output: build/lassojit.lua
+--   luajit bundle.lua --exe [output]    default output: build/lassojit
 --
 -- Starting from lassojit.lua, it follows every `require "name"` to the module's source and embeds it as
--- package.preload[name]; lassojit.lua itself runs last. A required name with no Lua source is a C
--- module (`native`, linked into the executable).
+-- package.preload[name]; lassojit.lua itself runs last. LuaJIT supplies ffi and bit.
 --
 -- Both carry the native backend's sources (C included) in place of native/files.lua. The Lua file builds
--- them on its first run with the user's GCC into ~/.cache/lassojit/<hash>/ (see native/build.lua). The
+-- them on its first run with the user's Clang into ~/.cache/lassojit/<hash>/ (see native/build.lua). The
 -- executable has them built: native/runtime.lua is replaced by the stencils, and the C runtime is linked
 -- in (native/main.c).
 local root = arg[0]:match("^(.*[/])") or "./"
@@ -21,7 +20,7 @@ local files = require "native.files"
 
 local function read(file)
   local f = assert(io.open(file, "rb"))
-  local s = f:read("a")
+  local s = f:read("*a")
   f:close()
   return s
 end
@@ -39,8 +38,8 @@ do -- the native sources, and a build directory in the user's cache keyed by the
 end
 if exe then -- the runtime is linked in, the stencils are built now
   local dir = build.ensure(files)
-  replaced["native.runtime"] = "return require(\"native.api\")(require \"native\", (function()\n"
-    .. read(dir .. "stencils.lua") .. "\nend)())"
+  replaced["native.runtime"] = "local stencils = (function()\n" .. read(dir .. "stencils.lua")
+    .. '\nend)()\nreturn require("native.api")(require("ffi").C, stencils)'
 end
 
 -- Modules after the modules they require.
@@ -58,7 +57,7 @@ end
 visit("lassojit", read(root .. "lassojit.lua"))
 
 local out = { "-- lassojit, bundled by bundle.lua. Commands: see lassojit.lua at the end.\n"
-           .. (exe and "" or "-- The first run builds the native backend (GCC, objdump, pkg-config, the Lua headers).\n") }
+           .. (exe and "" or "-- The first run builds the native backend (Clang, objdump).\n") }
 for _, name in ipairs(order) do
   if name ~= "lassojit" then
     out[#out + 1] = ("package.preload[%q] = function(...)\n%s\nend\n"):format(name, sources[name])

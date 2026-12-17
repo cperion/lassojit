@@ -26,7 +26,7 @@ local function generate(op, signature, body, kinds)
   local operand = {}
   local function variants(i, suffix)
     if i > #signature then
-      local code = body(table.unpack(operand))
+      local code = body(unpack(operand))
       emit(("VM_CC uintptr_t st_%s%s(PARAMS) { %s }"):format(op, suffix, code))
       return
     end

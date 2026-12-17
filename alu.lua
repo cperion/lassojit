@@ -16,16 +16,31 @@
 --
 -- An integer that is not an INT (a literal, a C value) is the FLOAT nearest it: exact up to 2^53.
 --
--- A number is a Lua value: an INT is a Lua integer (always within 32 bits); a FLOAT is an interned
+-- An INT is a plain Lua number (integral, within signed 32 bits); a FLOAT is an interned
 -- `{ float = x }`. Equal numbers are the same Lua value, so `==` on them is identity, and 0.0, -0.0
 -- and each NaN are different constants.
+local ffi = require "ffi"
 local alu = {}
+
+-- The image and the intern pool both use little-endian IEEE double bytes.
+local buf = ffi.new("double[1]")
+local le = ffi.abi("le")
+function alu.pack(x)
+  buf[0] = x
+  local s = ffi.string(buf, 8)
+  return le and s or s:reverse()
+end
+function alu.unpack(s)
+  assert(#s == 8, "truncated double")
+  ffi.copy(buf, le and s or s:reverse(), 8)
+  return buf[0]
+end
 
 local floats = {}                                -- interned, by the double's bytes
 
 -- The FLOAT x.
 function alu.float(x)
-  local key = string.pack("<d", x)
+  local key = alu.pack(x)
   local f = floats[key]
   if not f then f = { float = x }; floats[key] = f end
   return f
@@ -33,16 +48,24 @@ end
 
 -- The number an integer is: an INT if it is one, else the nearest FLOAT.
 local function number(i)
+  if i == 0 then return 0 end                     -- integer multiplication can produce -0 on LuaJIT
   if i >= -0x80000000 and i <= 0x7fffffff then return i end
-  return alu.float(i + 0.0)
+  return alu.float(i)
 end
 
--- The number of a Lua integer.
-function alu.int(n) return number(math.tointeger(n) or error("not an integer: " .. tostring(n))) end
+-- Like math.tointeger for numbers: return an integral Lua number in signed 64-bit range,
+-- or nil. The upper bound is exclusive: 2^63 - 1 rounds to 2^63 as a double.
+function alu.integer(n)
+  if type(n) == "number" and n >= -2^63 and n < 2^63 and n == math.floor(n) then
+    return n == 0 and 0 or n
+  end
+end
+
+function alu.int(n) return number(alu.integer(n) or error("not an integer: " .. tostring(n))) end
 
 -- What a Lua value is as a number: "int", "float", or nil.
 function alu.kind(v)
-  if math.type(v) == "integer" then return "int" end
+  if type(v) == "number" and v >= -0x80000000 and v <= 0x7fffffff and v == math.floor(v) then return "int" end
   if type(v) == "table" and v.float ~= nil then return "float" end
 end
 function alu.is(v) return alu.kind(v) ~= nil end
@@ -70,8 +93,9 @@ end
 function alu.parse(s)
   if s == "nan" then return alu.float(0 / 0) elseif s == "inf" then return alu.float(math.huge)
   elseif s == "-inf" then return alu.float(-math.huge) end
-  if s:match("^%-?%d+$") then return alu.int(assert(math.tointeger(tonumber(s)), s)) end   -- an INT if it is one
-  return alu.float(tonumber(s))
+  local x = assert(tonumber(s), s)
+  if s:match("^%-?%d+$") then return alu.int(x) end
+  return alu.float(x)
 end
 
 -- For people: an INT as digits, a FLOAT with a point (or exponent), as Lua 5.4 prints them.
@@ -88,10 +112,10 @@ end
 ---------------------------------------------------------------------------------------------------------
 local double = alu.double
 
-local function arith(int, float)
+local function arith(op)
   return function(a, b)
-    if math.type(a) == "integer" and math.type(b) == "integer" then return number(int(a, b)) end
-    return alu.float(float(double(a), double(b)))
+    if type(a) == "number" and type(b) == "number" then return number(op(a, b)) end
+    return alu.float(op(double(a), double(b)))
   end
 end
 
@@ -99,19 +123,19 @@ end
 -- object) is equal only to itself.
 local function compare(cmp)
   return function(a, b)
-    if math.type(a) == "integer" and math.type(b) == "integer" then return cmp(a, b) and 1 or 0 end
+    if type(a) == "number" and type(b) == "number" then return cmp(a, b) and 1 or 0 end
     if alu.is(a) and alu.is(b) then return cmp(double(a), double(b)) and 1 or 0 end
     return cmp(a, b) and 1 or 0
   end
 end
 
 alu.prim = {
-  add = arith(function(a, b) return a + b end, function(a, b) return a + b end),
-  sub = arith(function(a, b) return a - b end, function(a, b) return a - b end),
-  mul = arith(function(a, b) return a * b end, function(a, b) return a * b end),
+  add = arith(function(a, b) return a + b end),
+  sub = arith(function(a, b) return a - b end),
+  mul = arith(function(a, b) return a * b end),
   div = function(a, b) return alu.float(double(a) / double(b)) end,
   mod = function(a, b)
-    assert(math.type(a) == "integer" and math.type(b) == "integer", "mod: integers only")
+    assert(alu.kind(a) == "int" and alu.kind(b) == "int", "mod: integers only")
     assert(b ~= 0, "mod: division by zero")
     return a % b
   end,

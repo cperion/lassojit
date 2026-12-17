@@ -44,7 +44,7 @@ local function kinds(x, rest, other)
   return { { "tag", "_k", x }, { "bin", "eq", "_c", "_k", hir.INT },
            { "if", "_c", rest(), { { "bin", "eq", "_c", "_k", hir.FLOAT }, { "if", "_c", rest(), other } } } }
 end
-local function copy(st) return { table.unpack(st) } end
+local function copy(st) return { unpack(st) } end
 
 -- a op b on two numbers (+ - * / < <=): anything else is a type error, but a table on the left of `+`,
 -- which calls its metatable's @add hook with both operands: its result is the sum
@@ -113,7 +113,7 @@ local library = {
   ccall = function(st)
     local args = hir.signature(st[4])
     local function from(j)                        -- the arguments from j on checked, then the call
-      if j > #args then return { { "ffi", table.unpack(st, 2) } } end
+      if j > #args then return { { "ffi", unpack(st, 2) } } end
       return numeric(st[4 + j], function() return from(j + 1) end)
     end
     return from(1)

@@ -103,7 +103,13 @@ hir.MEANING = {
   -- promote dst x off: dst = load x off, and the word is made known to what follows. Concretely it is
   -- the load; the partial evaluator, finding the word unknown, ends the version with an exit that
   -- carries it, and the next version starts here knowing it (lbbv.lua).
-  promote = function(h, n) h.write(n[2], h.promote(h.read(n[3]), h.read(n[4]))) end,
+  -- promote dst x: dst = x, and dst is **green**: its value is part of what versions are specialized
+  -- on, never generalized, however often it changes (an interpreter's program counter). PE makes x
+  -- known the same way, and keeps the variable green from then on (docs/JIT.md § Generalization).
+  promote = function(h, n)
+    if n[4] == nil then h.write(n[2], h.promote(h.read(n[3]))); h.green(n[2])
+    else h.write(n[2], h.promote(h.read(n[3]), h.read(n[4]))) end
+  end,
   -- a constant table: kget dst name i [j]  is  SHAPES[name][i][j]
   kget  = function(h, n) h.write(n[2], h.kget(n[3], h.read(n[4]), n[5] and h.read(n[5]))) end,
   -- the VM's pointers move at a boundary; room on a stack is a matter of the unit that uses it

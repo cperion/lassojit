@@ -9,6 +9,8 @@
 --   variables       x                       a parameter, or bound by `let`
 --   (if c a [b])  (when c e ...)  (unless c e ...)  (cond (c e ...) ... [(else e ...)])
 --   (begin e ...)  (let ((x e) ...) body ...)  (set! x e)
+--   (promote! x)                            x is green: its value is part of what the code is specialized
+--                                           on (an interpreter's program counter); bounded, by the writer
 --   (while c body ...)  (for (i from to) body ...)  (break)      loops; their value is 0
 --   (and e ...)  (or e ...)  (not e)
 --   (+ e ...)  (- e e ...)  (- e)  (* e ...)  (/ a b)  (mod a b)  (< a b)  (<= a b)  (> a b)  (>= a b)
@@ -46,7 +48,7 @@ local TEXT = {}                                  -- the metatable of a string li
 local function text_of(x) return getmetatable(x) == TEXT and x[1] or nil end
 
 local function atom(tok)
-  if tok:match("^[+-]?%d+$") then return alu.int(math.tointeger(tonumber(tok)) or error("integer too large: " .. tok)) end
+  if tok:match("^[+-]?%d+$") then return alu.int(alu.integer(tonumber(tok)) or error("integer too large: " .. tok)) end
   if tok:match("^[+-]?%d*%.?%d+[eE][+-]?%d+$") or tok:match("^[+-]?%d*%.%d+$") or tok:match("^[+-]?%d+%.$") then
     return alu.float(tonumber(tok))
   end
@@ -236,6 +238,12 @@ local function compile_function(params, body, world)
     end
     sequence(e, 3, inner, dst, tail)
   end
+  -- (promote! x): x's value is part of what code is specialized on, now and whenever it changes
+  forms["promote!"] = function(e, env, dst, tail)
+    local x = assert(type(e[2]) == "string" and env[e[2]], "promote!: (promote! variable)")
+    emit { "promote", x, x }
+    result(x, dst, tail)
+  end
   forms["set!"] = function(e, env, dst, tail)
     local x = assert(env[e[2]], "set!: unbound variable")
     compile(e[3], env, x, false)
@@ -353,7 +361,7 @@ local function compile_function(params, body, world)
     assert(type(e[2]) == "string" and type(e[3]) == "string", "ccall: (ccall name sig e ...)")
     local a = operands(args_of(e, 4), env)
     local d = into(dst, tail)
-    emit { "ccall", d, e[2], e[3], table.unpack(a) }
+    emit { "ccall", d, e[2], e[3], unpack(a) }
     done(d, tail)
   end
   -- C memory: the offset of element i of field f, as an operand
@@ -435,7 +443,7 @@ local function compile_function(params, body, world)
       assert(#e - 1 == c.arity, head .. ": expects " .. c.arity .. " arguments")
       local a = operands(args_of(e, 2), env)
       local d = into(dst, tail)
-      emit { "ccall", d, c.cname, c.sig, table.unpack(a) }
+      emit { "ccall", d, c.cname, c.sig, unpack(a) }
       return done(d, tail)
     end
     assert(type(head) == "string" and defs[head], "unknown function or form: " .. tostring(head))
@@ -469,12 +477,12 @@ local function layout(world, f)
     local d = f[i]
     assert(is_list(d) and type(d[1]) == "string" and type(d[2]) == "string", "a field is (name type [count])")
     local size, align = size_of(world, d[2])
-    local count = d[3] and math.tointeger(d[3])
-    local off = (st.size + align - 1) // align * align
+    local count = d[3] and alu.integer(d[3])
+    local off = math.floor((st.size + align - 1) / align) * align
     st.fields[d[1]] = { offset = off, type = d[2], count = count, size = size }
     st.size, st.align = off + size * (count or 1), math.max(st.align, align)
   end
-  st.size = (st.size + st.align - 1) // st.align * st.align
+  st.size = math.floor((st.size + st.align - 1) / st.align) * st.align
   return st
 end
 

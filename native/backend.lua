@@ -20,8 +20,16 @@
 --   backend.redirect(from, to)    code reaching `from` goes to `to`: the code falling into an entry
 --                                 replaced by a fused one
 --   backend.enter(offset)         runs from `offset` to the next exit: its id and value
+local bit = require "bit"
 local hir = require "hir"
 local alu = require "alu"
+
+-- A signed 32-bit integer as its four bytes, little-endian.
+local function i4(n)
+  assert(n >= -2^31 and n < 2^31 and n % 1 == 0, "not a 32-bit integer")
+  return string.char(bit.band(n, 255), bit.band(bit.rshift(n, 8), 255), bit.band(bit.rshift(n, 16), 255),
+                     bit.band(bit.rshift(n, 24), 255))
+end
 local vm = require "vm"
 
 local NFREGS = 8                                 -- float registers: native/abi.h, native/generate.lua
@@ -36,8 +44,8 @@ assert(stencils["fadd" .. (NFREGS - 1) .. "00"] and not stencils["fadd" .. NFREG
 
 -- The code arena: one mapping, so that every jump fits a rel32. Main code grows from its start, cold
 -- code (the arms laid aside and the stubs of exits not linked yet) from its middle, out of the way of main code.
-local CODE = 1 << 28
-local COLD = CODE // 2
+local CODE = 2 ^ 28
+local COLD = CODE / 2
 
 -- A site is a `jmp rel32`: the jump stencil is exactly that.
 local JMP = stencils.jump
@@ -124,7 +132,7 @@ return function(frame, fields, args)
         print(("  %08x  %-14s %s %s %s %s"):format(at,name,d or "",a or "",b or "",id or ""))
       end
       for i = 2, #template do
-        local pos, key, add = table.unpack(template[i])
+        local pos, key, add = unpack(template[i])
         chunks[#chunks+1] = bytes:sub(start+1, pos)
         if key == "TARGET" then
           assert(target, name .. ": a continuation with nowhere to go")
@@ -132,7 +140,7 @@ return function(frame, fields, args)
           chunks[#chunks+1] = ""
         else
           local value = key == "NEXT" and (#bytes-pos) or assert(values[key], key)
-          chunks[#chunks+1] = string.pack("<i4", value+add)
+          chunks[#chunks+1] = i4(value+add)
         end
         start = pos+4
       end
@@ -252,7 +260,7 @@ return function(frame, fields, args)
       if op == "mov" or op == "const" or op == "tag" or op == "alloc" then return { st[3] }, st[2] end
       if op == "load" then return { st[3], st[4] }, st[2] end
       if op == "store" then return { st[2], st[3], st[4] }, nil end
-      if op == "ffi" then return { table.unpack(st, 5) }, st[2] end
+      if op == "ffi" then return { unpack(st, 5) }, st[2] end
       if op == "cload" then return { st[4] }, st[2] end
       if op == "cstore" then return { st[3], st[5] }, nil end
       if op == "cstr" then return {}, st[2] end
@@ -386,9 +394,9 @@ return function(frame, fields, args)
       emit("exit", nil, 0, nil, stub.id)
     end
     for _, fix in ipairs(fixups) do
-      local chunks, index, label, base = table.unpack(fix)
+      local chunks, index, label, base = unpack(fix)
       assert(label.pc, "unbound continuation")
-      chunks[index] = string.pack("<i4", label.pc-base)
+      chunks[index] = i4(label.pc-base)
     end
     -- An entry may be redirected (backend.redirect): nothing jumps into its first five bytes.
     local entries = {}
@@ -406,7 +414,7 @@ return function(frame, fields, args)
 
   function backend.compile(bodies, destinations, exit_id, site) return compile(bodies, destinations, exit_id, site) end
   function backend.patch(site, offset)
-    native.write(state, site.at, string.pack("<i4", offset-(site.at+4)))
+    native.write(state, site.at, i4(offset-(site.at+4)))
   end
   backend.last = last
   function backend.flip(tail)
@@ -419,7 +427,7 @@ return function(frame, fields, args)
     return sites
   end
   function backend.redirect(from, to)
-    native.write(state, from, "\xe9" .. string.pack("<i4", to-(from+5)))
+    native.write(state, from, "\233" .. i4(to-(from+5)))
   end
   function backend.enter(offset) return native.enter(state, offset) end
   return backend

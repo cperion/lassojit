@@ -1,4 +1,4 @@
-// lassojit as an executable: Lua, the native runtime (native.c) and lassojit's Lua code with its
+// lassojit as an executable: LuaJIT, the native runtime (rt.c) and lassojit's Lua code with its
 // stencils (bundle.lua --exe) in one program. It runs lassojit.lua with its own command line:
 //
 //   lassojit run program.img 100000 22 1000
@@ -7,7 +7,6 @@
 #include <lauxlib.h>
 #include <lualib.h>
 
-int luaopen_native(lua_State *L);
 extern const unsigned char lassojit_bundle[];
 extern const size_t lassojit_bundle_size;
 
@@ -20,11 +19,6 @@ int main(int argc, char **argv) {
     lua_State *L = luaL_newstate();
     if (!L) { fputs("lassojit: cannot create a Lua state\n", stderr); return 1; }
     luaL_openlibs(L);
-    // The native runtime is linked in: `require "native"` finds it.
-    luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
-    lua_pushcfunction(L, luaopen_native);
-    lua_setfield(L, -2, "native");
-    lua_pop(L, 1);
     // `arg`, as the lua interpreter sets it for a script.
     lua_createtable(L, argc, 0);
     for (int i = 0; i < argc; i++) { lua_pushstring(L, argv[i]); lua_rawseti(L, -2, i); }

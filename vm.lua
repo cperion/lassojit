@@ -12,7 +12,7 @@
 -- return address. A tail call moves its arguments to the base of the frame.
 --
 -- The VM's code is LIR: a structured stack code (see lower.lua for how HIR becomes LIR):
---   frame n  push x  pop x  perm n ...  bin p  tag  load  store  alloc  promote  kget
+--   frame n  push x  pop x  perm n ...  bin p  tag  load  store  alloc  promote  promotev  kget
 --   call f  calli n  tail f  ret  ffi name sig  cload type off  cstore type off  cstr text  halt  if then else  loop body  block body  break d  cont d
 --   (and, in fused units only: bump, exit)
 -- A local is named by its slot, L<k>: the depth of the stack at every instruction is known, so slot k
@@ -57,7 +57,7 @@ local function effect(i, arity)
   elseif op == "frame" then return 0, i[2]
   elseif op == "bin" or op == "load" then return 2, result
   elseif op == "kget" then return i[2] == "count" and 1 or 2, result
-  elseif op == "tag" or op == "alloc" or op == "promote" then return 1, result
+  elseif op == "tag" or op == "alloc" or op == "promote" or op == "promotev" then return 1, result
   elseif op == "store" then return 3, 0
   elseif op == "call" then return arity[i[2]], 1
   elseif op == "calli" then return i[2] + 1, 1
@@ -148,6 +148,8 @@ function vm.INTERP(code, fn)
     alloc = function(i) return produce(i, 1, function(d) return { { "alloc", d, at(1) } } end) end,
     -- the word at offset i[2] of an object, promoted into the context (docs/JIT.md § Writing handlers)
     promote = function(i) return produce(i, 1, function(d) return { { "promote", d, at(1), i[2] } } end) end,
+    -- the value on top of the stack, promoted: its destination is green (hir.lua)
+    promotev = function(i) return produce(i, 1, function(d) return { { "promote", d, at(1) } } end) end,
     -- a constant table of shapes, read at one or two keys on the stack
     kget = function(i)
       local k = i[2] == "count" and 1 or 2

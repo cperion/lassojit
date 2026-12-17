@@ -23,6 +23,10 @@
 local root = arg and arg[0] and arg[0]:match("^(.*[/])") or "./"
 package.path = root .. "?.lua;" .. package.path
 
+-- LuaJIT runs lassojit's compiler (PE, contexts, fusion) as interpreted Lua: its JIT traces that code
+-- badly and makes it about twice as slow. The code lassojit generates is native, and not affected.
+jit.off()
+
 local alu = require "alu"
 local hir = require "hir"
 local vm = require "vm"
@@ -36,7 +40,7 @@ local i = 1
 while arg[i] do
   local a = arg[i]
   if a == "--dump" then dump = true
-  elseif a == "--hot" then i = i + 1; hot = assert(math.tointeger(tonumber(arg[i])), "--hot N: a count")
+  elseif a == "--hot" then i = i + 1; hot = assert(alu.integer(tonumber(arg[i])), "--hot N: a count")
   else words[#words + 1] = a end
   i = i + 1
 end
@@ -107,7 +111,7 @@ else
   if command == "lisp" then
     local file = assert(words[2], "lisp <file> [input ...]")
     local f = assert(io.open(file, "rb"))
-    local prog, order = require("lisp").program(f:read("a"))
+    local prog, order = require("lisp").program(f:read("*a"))
     f:close()
     local input = {}
     for i = 3, #words do input[#input + 1] = alu.parse(assert(tonumber(words[i]) and words[i], "not a number: " .. words[i])) end

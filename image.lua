@@ -15,6 +15,8 @@
 --   0x80        what is known of its operands' kinds follows
 -- Operands are varints, zigzag for signed immediates, 8 bytes for a float. An instruction's address
 -- (`ip`) is its position in the image.
+local bit = require "bit"
+local band, bor, bnot, lshift = bit.band, bit.bor, bit.bnot, bit.lshift
 local hir = require "hir"
 local vm = require "vm"
 local pe = require "pe"
@@ -77,7 +79,7 @@ end
 
 local OPS = { "pushl", "pushi", "pushf", "pushfn", "pop", "perm", "tag", "load", "store", "alloc", "promote",
   "kget slots", "kget count", "kget successor", "call", "calli", "tail", "ret", "halt",
-  "if", "else", "end", "loop", "block", "break", "cont", "frame", "ffi", "cload", "cstore", "cstr" }
+  "if", "else", "end", "loop", "block", "break", "cont", "frame", "ffi", "cload", "cstore", "cstr", "promotev" }
 for _, p in ipairs(util.sorted_keys(hir.PRIM)) do OPS[#OPS + 1] = "bin " .. p end
 local OPCODE = {}
 for k, name in ipairs(OPS) do OPCODE[name] = k - 1 end
@@ -87,8 +89,12 @@ assert(#OPS <= 0x40)
 function image.encode(compiled, order)
   local out = {}
   local function byte(b) out[#out + 1] = string.char(b) end
-  local function uint(n) while math.ult(0x7f, n) do byte(n & 0x7f | 0x80); n = n >> 7 end byte(n) end
-  local function int(n) uint((n << 1) ~ (n < 0 and -1 or 0)) end
+  -- Zigzag spans the full unsigned 32-bit range; keep it in Lua numbers, not signed bit results.
+  local function uint(n)
+    while n >= 128 do byte(n % 128 + 128); n = math.floor(n / 128) end
+    byte(n)
+  end
+  local function int(n) uint(n < 0 and -2 * n - 1 or 2 * n) end
   local function str(s) uint(#s); out[#out + 1] = s end
   local function loc(x) uint(assert(memory.slot(x), "not a local: " .. tostring(x))) end
   local fnum = {}
@@ -105,10 +111,10 @@ function image.encode(compiled, order)
         if i.symbol then name = "pushfn" elseif type(i[2]) == "string" then name = "pushl"
         elseif alu.kind(i[2]) == "float" then name = "pushf" else name = "pushi" end
       elseif op == "bin" or op == "kget" then name = op .. " " .. i[2] end
-      byte(assert(OPCODE[name], name) | ((i.last or i.returned or i.to) and 0x40 or 0) | (i.inputs and 0x80 or 0))
+      byte(bor(assert(OPCODE[name], name), (i.last or i.returned or i.to) and 0x40 or 0, i.inputs and 0x80 or 0))
       if name == "pushl" or name == "pop" then loc(i[2])
       elseif name == "pushi" then int(i[2])
-      elseif name == "pushf" then out[#out + 1] = string.pack("<d", i[2].float)
+      elseif name == "pushf" then out[#out + 1] = alu.pack(i[2].float)
       elseif name == "pushfn" or op == "call" or op == "tail" then uint(fnum[i[2]])
       elseif op == "perm" then for j = 2, 2 + i[2] do uint(i[j]) end
       elseif op == "promote" then int(i[2])
@@ -123,10 +129,10 @@ function image.encode(compiled, order)
         uint(#keys)
         for _, s in ipairs(keys) do
           local j = s:match("^@(%d+)$")
-          if j then uint(tonumber(j) << 1 | 1) else uint(memory.slot(s) << 1) end
+          if j then uint(2 * tonumber(j) + 1) else uint(2 * memory.slot(s)) end
           local kind = i.inputs[s]
-          if kind.tag then uint(kind.tag << 1)
-          else uint(#kind.not_tags << 1 | 1); for _, k in ipairs(kind.not_tags) do uint(k) end end
+          if kind.tag then uint(2 * kind.tag)
+          else uint(2 * #kind.not_tags + 1); for _, k in ipairs(kind.not_tags) do uint(k) end end
         end
       end
       if op == "if" then list(i[2]); byte(OPCODE["else"]); list(i[3]); byte(OPCODE["end"])
@@ -145,11 +151,11 @@ function image.load(bytes)
   local pos = 1
   local function byte() local b = bytes:byte(pos); pos = pos + 1; return b end
   local function uint()
-    local n, s, b = 0, 0, nil
-    repeat b = byte(); n = n | (b & 0x7f) << s; s = s + 7 until b < 0x80
+    local n, scale, b = 0, 1, nil
+    repeat b = byte(); n = n + band(b, 127) * scale; scale = scale * 128 until b < 128
     return n
   end
-  local function int() local z = uint(); return (z >> 1) ~ -(z & 1) end
+  local function int() local z = uint(); return z % 2 == 0 and z / 2 or -(z + 1) / 2 end
   local function str() local n = uint(); local s = bytes:sub(pos, pos + n - 1); pos = pos + n; return s end
   local function loc() return "L" .. uint() end
   local syms, names, params, locals = {}, {}, {}, {}
@@ -166,12 +172,12 @@ function image.load(bytes)
     local l = {}
     while true do
       local ip, b = pos, byte()
-      local name = assert(OPS[(b & 0x3f) + 1], "bad opcode")
+      local name = assert(OPS[band(b, 0x3f) + 1], "bad opcode")
       if name == "else" or name == "end" then return l, name end
-      local flag, i = b & 0x40 ~= 0, nil
+      local flag, i = band(b, 0x40) ~= 0, nil
       if name == "pushl" then i = { "push", loc() }; i.last = flag or nil
       elseif name == "pushi" then i = { "push", int() }
-      elseif name == "pushf" then local x; x, pos = string.unpack("<d", bytes, pos); i = { "push", alu.float(x) }
+      elseif name == "pushf" then i = { "push", alu.float(alu.unpack(bytes:sub(pos, pos + 7))) }; pos = pos + 8
       elseif name == "pushfn" then i = { "push", uint() }; i.symbol = true
       elseif name == "pop" then i = { "pop", loc() }; i.returned = flag or nil
       elseif name == "perm" then
@@ -188,14 +194,14 @@ function image.load(bytes)
       elseif name == "break" or name == "cont" then i = { name, uint() }
       else i = { name } end
       if flag and name ~= "pushl" and name ~= "pop" then i.to = loc() end
-      if b & 0x80 ~= 0 then
+      if band(b, 0x80) ~= 0 then
         i.inputs = {}
         for _ = 1, uint() do
           local k = uint()
-          local s = k & 1 == 1 and "@" .. (k >> 1) or "L" .. (k >> 1)
+          local s = (k % 2 == 1 and "@" or "L") .. math.floor(k / 2)
           local f = uint()
-          if f & 1 == 0 then i.inputs[s] = { tag = f >> 1 }
-          else local no = {}; for q = 1, f >> 1 do no[q] = uint() end; i.inputs[s] = { not_tags = no } end
+          if f % 2 == 0 then i.inputs[s] = { tag = f / 2 }
+          else local no = {}; for q = 1, math.floor(f / 2) do no[q] = uint() end; i.inputs[s] = { not_tags = no } end
         end
       end
       if name == "if" then i[2] = body("else"); i[3] = body("end")
@@ -236,24 +242,26 @@ end
 -- The program's liveness: ip -> the set of locals (by slot) live there.
 function image.liveness(code)
   local live = {}
-  for ip in pairs(code) do live[ip] = 0 end
+  -- uint64_t operands keep bit operations wide enough for all 60 slots.
+  local function mask(loc) return lshift(1ULL, tonumber(loc:sub(2))) end
+  for ip in pairs(code) do live[ip] = 0ULL end
   local changed = true
   while changed do
     changed = false
     for ip, i in pairs(code) do
-      local op, v = i[1], live[i.next] or 0
-      if i.to then v = v & ~(1 << tonumber(i.to:sub(2))) end
-      if op == "push" and type(i[2]) == "string" then v = v | (1 << tonumber(i[2]:sub(2)))
-      elseif op == "pop" then v = v & ~(1 << tonumber(i[2]:sub(2)))
-      elseif op == "if" then v = v | (live[i.other] or 0)
-      elseif op == "tail" or op == "ret" or op == "halt" then v = 0 end
+      local op, v = i[1], live[i.next] or 0ULL
+      if i.to then v = band(v, bnot(mask(i.to))) end
+      if op == "push" and type(i[2]) == "string" then v = bor(v, mask(i[2]))
+      elseif op == "pop" then v = band(v, bnot(mask(i[2])))
+      elseif op == "if" then v = bor(v, live[i.other] or 0ULL)
+      elseif op == "tail" or op == "ret" or op == "halt" then v = 0ULL end
       if v ~= live[ip] then live[ip] = v; changed = true end
     end
   end
   local sets = {}
   for ip, m in pairs(live) do
     local s = {}
-    for k = 0, vm.NLOC - 1 do if m & (1 << k) ~= 0 then s[k] = true end end
+    for k = 0, vm.NLOC - 1 do if band(m, lshift(1ULL, k)) ~= 0ULL then s[k] = true end end
     sets[ip] = s
   end
   return sets

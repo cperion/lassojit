@@ -4,32 +4,35 @@ A small, complete implementation of [`docs/JIT.md`](docs/JIT.md): one
 partial evaluator, lazy basic block versioning over the interpreter's blocks, fusion of version cycles,
 and copy-and-patch native code.
 
-Linux x86-64, Clang (for `preserve_none`), objdump, pkg-config, Lua 5.4 and its development headers.
+Linux x86-64, Clang (for `preserve_none`), objdump, LuaJIT 2.1 (and its development files, with
+pkg-config, for the executable).
 
 ```sh
-lua lassojit.lua                         # every example, fusion off and on, checked against the reference
-lua lassojit.lua fib sum                 # only these examples
-lua lassojit.lua fib --dump              # also print each native unit: stencils, offsets and operands
-lua lassojit.lua compile fib fib.img     # write an example's image
-lua lassojit.lua run fib.img 0 30 0      # run an image: main(n, f, k)
-lua lassojit.lua lisp lisp/queens.lisp 8 # run a lassolisp program, checked against the reference
-lua test.lua                             # regression tests against the reference
-make -j                                  # build the native backend, the bundle and the executable
+luajit lassojit.lua                         # every example, fusion off and on, checked against the reference
+luajit lassojit.lua fib sum                 # only these examples
+luajit lassojit.lua fib --dump              # also print each native unit: stencils, offsets and operands
+luajit lassojit.lua compile fib fib.img     # write an example's image
+luajit lassojit.lua run fib.img 0 30 0      # run an image: main(n, f, k)
+luajit lassojit.lua lisp lisp/queens.lisp 8 # run a lassolisp program, checked against the reference
+luajit test.lua                             # regression tests against the reference
+luajit bench/run.lua [program ...]          # the benchmarks of § Results, against LuaJIT
+make -j                                     # build the native backend, the bundle and the executable
 ```
 
 The first run builds the native backend with your Clang (`native/build.lua`) into `build/`, and
-rebuilds it only when its sources change. `CC`, `OBJDUMP` and `LUA_PC` (the Lua pkg-config module, e.g. `lua5.4`) choose the tools. Use the same Lua version to build and run.
+rebuilds it only when its sources change. `CC` and `OBJDUMP` choose the tools. The C runtime (`native/rt.c`)
+is a shared library bound through LuaJIT's FFI (`native/api.lua`): there is no Lua C module.
 
 
 ### Two ways to ship
 
 `bundle.lua` (run by `make`) writes lassojit in one piece, two ways. Both take the same commands.
 
-- `build/lassojit.lua` (`lua bundle.lua [output]`): every module and the C sources in one
-  Lua file. Copy it anywhere with Lua 5.4; its first run builds the native backend with the user's Clang
+- `build/lassojit.lua` (`luajit bundle.lua [output]`): every module and the C sources in one
+  Lua file. Copy it anywhere with LuaJIT; its first run builds the native backend with the user's Clang
   into `~/.cache/lassojit/<hash>/`.
-- `build/lassojit` (`lua bundle.lua --exe [output]`): an executable. Lua, the native
-  runtime (`native/main.c`, `native/native.c`) and the stencils are built in; it only needs the Lua
+- `build/lassojit` (`luajit bundle.lua --exe [output]`): an executable. LuaJIT, the native
+  runtime (`native/main.c`, `native/rt.c`) and the stencils are built in; it only needs the LuaJIT
   shared library.
 
 ```sh
@@ -169,3 +172,105 @@ literal or C value beyond 32 bits is a FLOAT too, exact up to 2^53); a FLOAT is 
 `/` always gives a FLOAT; `%` is floored and needs two INTs and a divisor that is not zero (otherwise the
 guest gets an error code). `tools/golden.lua` (run with Lua 5.4) computes the expected result of every
 operation on 63 edge values independently, and `test.lua` checks both the ALU and the JIT against it.
+
+## Results
+
+Measured on 2026-12-17 on the tree described above, unless a line says otherwise: an AMD Ryzen 7 PRO
+8840HS (8 cores, 16 threads), Linux 7.2.8, LuaJIT 2.1.1785763465, clang 22.1.8.
+
+### Correctness
+
+`luajit test.lua`: 35,721 ALU results, 100 programs and 35,910 JIT results, 0 failures. Every program
+runs with fusion off and on and is compared with the reference interpreter, its result's kind included.
+`luajit lassojit.lua`: the 12 examples, 24 runs, all equal to the reference.
+
+### Size and build
+
+| | |
+|---|---|
+| source | 6,047 lines of Lua and C, tests and the Lisp frontend included |
+| stencils | 27,541, of which 27,483 end by falling through into the next |
+| building the backend | 6.6 s wall time (70.6 s of CPU over 16 parts in parallel) |
+| stencil table | 2.5 MB of Lua, loaded in 0.06 s |
+| executable | 2.7 MB, LuaJIT and the runtime linked in |
+
+### Speed of the generated code, against LuaJIT
+
+`luajit bench/run.lua` runs each program of `lisp/` with lassojit, and the same program in Lua
+(`bench/lua/`) with LuaJIT, at two input sizes, each configuration three times in a process of its own,
+and keeps the best time. The figure compared is the **slope**: the time the larger input adds over the
+smaller one. It leaves out what does not grow with the input (starting, compiling the image, loading the
+backend, and the versions and regions compiled once), so it measures the code that runs. lassojit's
+setup (compiling the image and loading the backend) is 0.06 to 0.13 s per program.
+
+| program | what it does | inputs | lassojit | LuaJIT | ratio |
+|---|---|---|---|---|---|
+| `sieve` | array loops | 1M → 10M | 0.182 s | 0.168 s | 1.1× |
+| `queens` | recursion over an array | 8 → 9 | 0.003 s | 0.002 s | 1.5× (both tiny) |
+| `fib` | calls and returns only | 30 → 33 | 0.050 s | 0.021 s | 2.4× |
+| `interp` | a bytecode interpreter written in lassolisp | 100k → 1M | 0.004 s | 0.058 s | 14× faster |
+| `sort` | insertion sort, integer arithmetic | 10k → 30k | 0.989 s | 0.344 s | 2.9× |
+| `mandel` | float arithmetic in nested loops | 300 → 950 | 0.139 s | 0.045 s | 3.1× |
+| `bodies` | floats in table fields, calls | 200k → 2M | 0.169 s | 0.033 s | 5.1× |
+
+lassojit with fusion on, its default (`lbbv.HOT` = 512).
+
+### What fusion does
+
+The same programs, fusion off and on. "Returns to Lua" counts the transfers to the run loop over the
+larger run: a stub taken, a dynamic exit, a pending cycle counted.
+
+| program | slope, off | slope, on | speedup | returns to Lua, off → on |
+|---|---|---|---|---|
+| `fib` | 4.065 s | 0.050 s | 81× | 11,405,786 → 558 |
+| `bodies` | 6.923 s | 0.169 s | 41× | 16,000,060 → 582 |
+| `queens` | 0.032 s | 0.003 s | 10× | 80,854 → 1,110 |
+| `sort` | 1.544 s | 0.989 s | 1.6× | 30,079 → 1,612 |
+| `interp` | 0.011 s | 0.004 s | 2.8× | 36 → 1,569 |
+| `sieve` | 0.208 s | 0.182 s | 1.1× | 62 → 3,639 |
+| `mandel` | 0.106 s | 0.139 s | 0.8× | 133 → 4,323 |
+
+Without fusion, linked versions run natively from one to the next, so a loop never comes back to Lua;
+what does come back is every return, a dynamic exit whose address is only known at run time. Fusion
+turns those into branches inside a region and runs PE over the composed region again, so the call and
+its return become straight code: that is where it wins, by 10 to 81 times on programs that call in
+their hot loops. On loops without calls it adds what the composed PE knows, 0 to 60 %. With fusion on,
+transfers to Lua go up on loops: a pending cycle comes back to be counted 512 times before it is fused.
+`mandel`'s fused slope is higher because more cycles become hot on the larger input (measured earlier:
+5 fusions at 300, 7 at 950, 0.045 s and 0.072 s of compiling), and the slope counts that compiling;
+its native code is as fast fused as not (profiled: 17,315 and 18,038 samples).
+
+### Experiments
+
+What each step of development changed, measured when it was made. The trees were different (Lua 5.4
+until the LuaJIT port, other value representations), so the numbers compare a step with the one before
+it, not with the tables above. Slopes as above unless said.
+
+| change | measured effect |
+|---|---|
+| Native linking: a taken stub patches its jump, or compiles the target over it so the code falls through | unfused `squares` (1M): 0.790 s → 0.023 s, transfers 5,000,003 → 17; unfused `fib(30)`: 1.191 s → 0.613 s |
+| Branch flipping: an arm taken first is laid out inline | the hot path of a loop is straight code (`sum`: entry, body, body with no jump between) |
+| Fusion when a cycle has run 512 times, not at once | `queens` (8) fused: 0.354 s → 0.070 s; `interp` (10k): 0.309 s → 0.103 s, from fewer re-fusions |
+| Unboxed floats on `xmm` registers, PE knowing a primitive's result kind | `mandel` (600), unfused: 0.310 s → 0.123 s |
+| Word loads and stores as one instruction (they called a C helper) | slopes: `sort` 0.051 → 0.021 s, `sieve` 0.326 → 0.212 s, `bodies` 0.651 → 0.325 s, `interp` 0.324 → 0.252 s |
+| Kind tests in the library, constants in contexts, monomorphic stencils | `interp` 0.252 → about 0 s (the guest program was specialized away), `queens` 0.043 → 0.003 s, `sort` 0.021 → 0.013 s; stencils 44,821 → 27,541, executable 14.3 MB → 2.2 MB |
+| NaN-boxing, 32-bit ints that overflow into floats (no allocation for any number) | `mandel` 0.235 → 0.143 s |
+| Composed regions: one PE over a whole region, not one per member | `bodies` 0.331 → 0.184 s, `sort` (10k → 30k) 2.22 → 1.53 s |
+| Ranges of ints, read off the comparisons PE knows | `sort` 1.53 → 0.99 s, `sieve` 0.225 → 0.204 s; `fib` unchanged (its facts do not survive a return) |
+| Green variables: `(promote! pc)` in `interp.lisp`, whose constants are never generalized | `interp` 0.134 → 0.004 s, 127 → 33 versions: the guest program is compiled through the interpreter again |
+| LuaJIT as the host, its JIT off for lassojit's compiler | the compiler twice as fast as with the JIT on: `mandel` (300) 0.33 → 0.16 s, `sort` (3000) 0.10 → 0.05 s, compiling included |
+
+Profiles (`perf`, each sample mapped to the stencil at its address) guided most steps: `bodies` spent
+72 % of its native time in the polymorphic arithmetic stencils, before they were made monomorphic;
+`mandel` 66 % in boxing and unboxing, before NaN-boxing; `fib` 49 % in kind tests, before ranges.
+
+### Open
+
+- `interp` was specialized away by luck. Generalization drops a cell constant that changes from one
+  visit of a block to the next, and the guest's `pc` is such a constant; it survived only because the
+  contexts happened to differ in their kind facts. Ranges made those facts equal, and `interp` went to
+  0.134 s and 127 versions. Green variables (`promote`, `docs/JIT.md` § Generalization) now say what an
+  interpreter is specialized on.
+- `mandel` and `bodies`: a float still goes through a stack cell or a table field at boundaries, and
+  `bodies` tests the kind of every field it reads; `docs/MEMORY.md` (typed sequences) and keeping floats
+  in registers across a region's edges address these.

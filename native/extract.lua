@@ -1,26 +1,35 @@
--- The stencils of an object file (the chunk's first argument) as Lua table entries `[name]={bytes,
--- holes...},`, with how many there are and how many lost their trailing jump to NEXT. The second
+-- Emit code to populate `stencils` from an object file (the chunk's first argument),
+-- with how many stencils there are and how many lost their trailing jump to NEXT. The second
 -- argument is the object's `objdump -d -w -z` listing, if it was made already. Reads the compiler's
 -- ELF64 function sections directly. No instruction scanning for magic constants: operand locations and
 -- control edges are ELF relocations.
 local path, listing_path = ...
 local file = assert(io.open(path, "rb"))
-local obj = file:read("a"); file:close()
-assert(obj:sub(1,6) == "\127ELF\2\1" and string.unpack("<I2",obj,19) == 62, "expected x86-64 ELF")
-local shoff = string.unpack("<I8", obj, 41)
-local stride, count, strings = string.unpack("<I2I2I2", obj, 59)
+local obj = file:read("*a"); file:close()
+local ffi = require "ffi"
+local bit = require "bit"
+-- Native x86-64 ELF, with zero-based byte offsets into obj.
+local data = ffi.cast("const uint8_t *", obj)
+local function u16(i) return ffi.cast("const uint16_t *", data+i)[0] end
+local function u32(i) return ffi.cast("const uint32_t *", data+i)[0] end
+local function i64(i) return tonumber(ffi.cast("const int64_t *", data+i)[0]) end
+local function rel32(n) return ffi.string(ffi.new("int32_t[1]", n), 4) end
+assert(obj:sub(1,6) == "\127ELF\2\1" and u16(18) == 62, "expected x86-64 ELF")
+local shoff = i64(40)
+local stride, count, strings = u16(58), u16(60), u16(62)
 local sections = {}
 for i = 0, count-1 do
-  local name, kind, off, size, link, info, entsize = string.unpack("<I4I4xxxxxxxxxxxxxxxxI8I8I4I4xxxxxxxxI8", obj, shoff+stride*i+1)
-  sections[i] = { name=name, kind=kind, off=off, size=size, link=link, info=info, stride=entsize, holes={} }
+  local p = shoff+stride*i
+  sections[i] = { name=u32(p), kind=u32(p+4), off=i64(p+24), size=i64(p+32),
+                  link=u32(p+40), info=u32(p+44), stride=i64(p+56), holes={} }
 end
-local function str(index, offset) return (string.unpack("z",obj,sections[index].off+offset+1)) end
+local function str(index, offset) return ffi.string(data+sections[index].off+offset) end
 for _, rel in pairs(sections) do
   if rel.kind == 4 then -- SHT_RELA
     local target, symbols = sections[rel.info], sections[rel.link]
     for i = rel.off, rel.off+rel.size-1, rel.stride do
-      local pos, kind, sym, add = string.unpack("<I8I4I4i8", obj, i+1)
-      local name = str(symbols.link, string.unpack("<I4",obj,symbols.off+symbols.stride*sym+1))
+      local pos, kind, sym, add = i64(i), u32(i+8), u32(i+12), i64(i+16)
+      local name = str(symbols.link, u32(symbols.off+symbols.stride*sym))
       table.insert(target.holes, { pos, name, add, kind })
     end
   end
@@ -105,7 +114,7 @@ local function relayout(name, bytes, holes)
     for q = 1, #seq-2 do
       local x, y, z = seq[q], seq[q+1], seq[q+2]
       if x.br and x.br.cc and x.br.to == z and y.br and not y.br.cc and y.br.ext then
-        x.br = { cc = x.br.cc ~ 1, ext = y.br.ext }
+        x.br = { cc = bit.bxor(x.br.cc, 1), ext = y.br.ext }
         y.dead = true; changed = true; break
       end
     end
@@ -132,11 +141,11 @@ local function relayout(name, bytes, holes)
       local size = x.br.cc and 6 or 5
       out[#out+1] = x.br.cc and string.char(0x0f, 0x80+x.br.cc) or "\xe9"
       if x.br.ext then
-        out[#out+1] = string.pack("<i4", 0)
+        out[#out+1] = "\0\0\0\0"
         newholes[#newholes+1] = { x.new+size-4, x.br.ext, -4, 4 }
       else
         assert(x.br.to.new, name..": jump to a removed instruction")
-        out[#out+1] = string.pack("<i4", x.br.to.new - (x.new+size))
+        out[#out+1] = rel32(x.br.to.new - (x.new+size))
       end
     else
       out[#out+1] = bytes:sub(x.off+1, x.off+x.len)
@@ -158,7 +167,7 @@ for i = 1, count-1 do
     local seen, keep = {}, {}
     table.sort(s.holes, function(a,b) return a[1]<b[1] end)
     for _, h in ipairs(s.holes) do
-      local pos, key, add, kind = table.unpack(h)
+      local pos, key, add, kind = unpack(h)
       local where = ("%s +%d: %s relocation %d"):format(name,pos,key,kind)
       assert(pos+4 <= #bytes, where)
       seen[key] = true
@@ -175,10 +184,14 @@ for i = 1, count-1 do
     end
     assert(seen.NEXT or name == "jump" or name:match("^exit"), "missing tail transfer: "..name)
     assert(not (name == "jump" or name:match("^branch")) or seen.TARGET, name)
-    put(("[%q]={%q"):format(name,bytes))
+    -- Bound each function's constants independently of JOBS for LuaJIT.
+    if total % 1000 == 0 then put("do local function fill(t)\n") end
+    put(("t[%q]={%q"):format(name,bytes))
     for _, h in ipairs(keep) do put((",{%d,%q,%d}"):format(h[1],h[2],h[3])) end
-    put("},\n")
+    put("}\n")
     total = total+1
+    if total % 1000 == 0 then put("end fill(stencils) end\n") end
   end
 end
+if total % 1000 ~= 0 then put("end fill(stencils) end\n") end
 return table.concat(out), total, stripped

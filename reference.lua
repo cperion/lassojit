@@ -17,7 +17,7 @@ local function native() return require "native.runtime" end
 local function integer(x)
   if alu.kind(x) == "int" then return x end
   local d = x.float
-  return math.tointeger(d < 0 and math.ceil(d) or math.floor(d)) or 0
+  return alu.integer(d < 0 and math.ceil(d) or math.floor(d)) or 0
 end
 local function c_in(t, x) return hir.ctype(t).class == "f" and alu.double(x) or integer(x) end
 local function c_out(t, r)
@@ -40,7 +40,8 @@ function reference.call(prog, name, args)
       load = function(t, i) return t[i] end,
       store = function(t, i, v) t[i] = v end,
       alloc = function(n) local a = {}; for j = 0, n - 1 do a[j] = 0 end; return a end,
-      promote = function(t, i) return t[i] end,
+      promote = function(t, i) if i == nil then return t end return t[i] end,
+      green = function() end,
       kget = function(name, i, j) local row = SHAPES[name][i]; if j then return row[j] end return row end,
       fref = function(fname) return fname end,
       ffi = function(name, sig, args)

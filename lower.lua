@@ -282,7 +282,7 @@ local function lower(body, slot, exit_live)
           if y == x and not taken[q] then taken[q] = true; perm[m + 2] = q; moved = moved or q ~= m; break end
         end
       end
-      if moved then put(table.unpack(perm)) end
+      if moved then put(unpack(perm)) end
 
       local ins
       if op == "if" then put(op, schedule(st[3], outside + #stack), schedule(st[4], outside + #stack)).after = st.after
@@ -293,7 +293,7 @@ local function lower(body, slot, exit_live)
       elseif op == "bump" then put(op, st[2], st[3])
       elseif op == "exit" then put(op, st[2], st[3] ~= nil)
       elseif op == "bin" then ins = put(op, st[2])
-      elseif op == "promote" then ins = put(op, st[4])
+      elseif op == "promote" then ins = st[4] ~= nil and put(op, st[4]) or put("promotev")
       elseif op == "kget" then ins = put(op, st[3])
       elseif op == "ffi" then ins = put(op, st[3], st[4])
       elseif op == "cload" then ins = put(op, st[3], st[5])

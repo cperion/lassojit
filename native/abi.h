@@ -67,8 +67,19 @@ static inline __attribute__((always_inline)) int truth(Val x) {
     return tag(x) == 2 * FLOAT ? box(x)->number != 0 : 1;
 }
 
+// The VM's registers: a handler's parameters. preserve_none passes S, F, M and r0 .. r8 in machine
+// registers (Clang: r12-r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax) and saves none of them, and the
+// float registers f0 .. f7 (unboxed doubles) in xmm0 .. xmm7, so control passes from handler to handler
+// with the whole bank in place.
+#define NREGS 9
+#define NFREGS 8
+#if !defined(__clang__)
+#error lassojit's handlers need Clang's preserve_none with 12 argument registers
+#endif
+#define VM_CC __attribute__((preserve_none))
+
 // The VM state: the frame F of the running function on the return stack, the
-// top M of the data stack, and the registers r0 .. r2, which cache cells.
+// top M of the data stack, and the registers r0 .. r8, which cache cells.
 // A frame is its locals followed by the return address of the call it makes.
 // Helper addresses travel with S; moving a stencil never invalidates a call.
 // Scratch and literal cells (`globals`) are addressed from S: F moves on calls.
@@ -79,15 +90,17 @@ struct State {
     void (*store)(State *, Val, Val, Val);
     Val *(*frames)(State *, Val *, size_t);   // room for n bytes past F; returns the moved F
     Val *(*grow)(State *, Val *, size_t);     // room for n bytes past M; returns the moved M
+    Val (*box)(State *, double);              // a double outside the flonum range, boxed
     Val *F, *M;
     Val *rbase, *rend, *mbase, *mend;
     size_t frame, fields, nglobals;          // words per frame, table capacity, global cells
     Box *heap;
     void *jump;                              // where a helper's error returns to (rt_run)
-    Val r[3], out;
+    Val r[NREGS], out;
     Val globals[];
 };
 
-#define PARAMS State *S, Val *F, Val *M, Val r0, Val r1, Val r2
-#define ARGS S, F, M, r0, r1, r2
-typedef uintptr_t Handler(PARAMS);
+#define PARAMS State *S, Val *F, Val *M, Val r0, Val r1, Val r2, Val r3, Val r4, Val r5, Val r6, Val r7, Val r8, \
+    double f0, double f1, double f2, double f3, double f4, double f5, double f6, double f7
+#define ARGS S, F, M, r0, r1, r2, r3, r4, r5, r6, r7, r8, f0, f1, f2, f3, f4, f5, f6, f7
+typedef VM_CC uintptr_t Handler(PARAMS);

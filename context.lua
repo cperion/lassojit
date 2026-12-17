@@ -2,18 +2,21 @@
 --
 -- A context is what is known at the entry of a block:
 --   ip       the LIR instruction the block starts at (nil when only known at run time)
+--   frame    how many cells below M belong to the running function's frame: its locals and operands
+--            (nil when only known at run time)
 --   cached   how many top stack cells are in registers, always in the ring vm.ring(cached)
 --   known    operations on the cells' values whose value is a constant, as trees over cells:
---            { key = "(lt cL0 k2)", tree = ..., value = 1 }. A tree is { cell = name },
+--            { key = "(lt cS-3 k2)", tree = ..., value = 1 }. A tree is { cell = name },
 --            { const = k } or { op = head, args = { trees } }.
---   places   the words known through the pointers cells hold: "L1>-2" (word -2 of the object in L1),
---            "L1>@S-1" (the word at the index in S-1) -> a constant, or "=<cell>" (that cell's value)
+--   places   the words known through the pointers cells hold: "S-2>-2" (word -2 of the object in S-2),
+--            "S-2>@S-1" (the word at the index in S-1) -> a constant, or "=<cell>" (that cell's value)
 --   equal    cells holding the same value: cell -> the first cell holding it
 --   refs     cell -> the fresh object it holds (a number into `objects`)
 --   objects  the fresh objects the block follows: { size, words = offset -> word }; a word is
 --            { const = k }, { reg = register }, { cell = name } (that cell's value), or { object = n }
--- Cell names count from F and M at the block's entry. Facts are kept for the frame's cells and the top
--- NREGS stack cells, so a context stays bounded.
+-- Cell names count from F and M at the block's entry. Facts are kept for the cells of the running
+-- frame only (or the top NREGS cells when the frame is not known): never for a caller's cells, so a
+-- function's versions do not depend on where it is called from, and a context stays bounded.
 --
 -- `enter` builds the PE state a block starts in; `leave` ends a unit at an exit: it puts the live
 -- state where the target expects it and says what the target knows.
@@ -24,7 +27,7 @@ local alu = require "alu"
 
 local memory = require "memory"
 local cell, cell_of, place, place_of, index_of = memory.name, memory.of, memory.place, memory.place_of, memory.index_of
-local NREGS, NLOC = vm.NREGS, vm.NLOC
+local NREGS = vm.NREGS
 
 local context = {}
 
@@ -66,7 +69,8 @@ function context.key(c)
   for s, x in pairs(c.places) do f[#f + 1] = s .. "=" .. (alu.is(x) and hir.lit(x) or x) end
   for s, x in pairs(c.equal) do f[#f + 1] = s .. "==" .. x end
   table.sort(f)
-  return c.ip .. ":" .. c.cached .. ":" .. table.concat(f, ",") .. "|" .. objects_key(c.refs, c.objects, word_key)
+  return c.ip .. ":" .. (c.frame or "") .. ":" .. c.cached .. ":" .. table.concat(f, ",") .. "|"
+      .. objects_key(c.refs, c.objects, word_key)
 end
 
 -- A context without the values of its constants: what versions of a block are compared by.
@@ -78,7 +82,7 @@ function context.skeleton(node, c)
     return (w.const ~= nil or w.reg) and "v" or w.cell and "c" .. w.cell or "#" .. w.object
   end)
   table.sort(f)
-  return node .. "@" .. c.ip .. ":" .. c.cached .. ":" .. table.concat(f, ",")
+  return node .. "@" .. c.ip .. ":" .. (c.frame or "") .. ":" .. c.cached .. ":" .. table.concat(f, ",")
 end
 
 ---------------------------------------------------------------------------------------------------------
@@ -104,6 +108,9 @@ function context.enter(c, map)
   local S = pe.new_state()
   S.env = { ip = { const = c.ip }, M = { base = "M", offset = 0 }, M0 = { base = "M", offset = 0 },
             F = { base = "F", offset = 0 } }
+  if c.frame then                                -- the frame's depth and base (vm.lua)
+    S.env.D, S.env.B = { const = c.frame }, { base = "M", offset = -c.frame }
+  end
   S.turn, S.cache = c.cached % NREGS, map
   local members = {}
   for x, rep in pairs(c.equal) do members[rep] = members[rep] or { rep }; table.insert(members[rep], x) end
@@ -148,14 +155,32 @@ end
 
 -- How many top stack cells hold a value that is not in their memory: the cache the next block starts with.
 function context.cached_top(S)
+  -- A cell holding a fresh object ends the cache too: a register would make the object escape, and
+  -- the object is worth more than the cells below it, which only go to memory.
   local dm, t = S.env.M.offset, 0
   while t < NREGS do
     local c = "S" .. (dm - t - 1)
     local v = S.env[c]
-    if not v or (v.id and S.locations[v.id][c]) then break end
+    if not v or (v.base and S.objects[v.base]) or (v.id and S.locations[v.id][c]) then break end
     t = t + 1
   end
-  return t
+  -- The words of the fresh objects cells hold take registers too (leave), and are worth more than the
+  -- deepest cached cells, which only go to memory: the cache leaves them room, and one for a result.
+  local objects, words = {}, 0
+  local function count(id)
+    if objects[id] then return end
+    objects[id] = true
+    for name, v in pairs(S.env) do
+      if name:match("^" .. id .. ":") then
+        if v.base and S.objects[v.base] then count(v.base)
+        elseif v.const == nil and not v.base then words = words + 1 end
+      end
+    end
+  end
+  for c, v in pairs(S.env) do
+    if cell_of(c) and v.base and S.objects[v.base] then count(v.base) end
+  end
+  return math.max(0, math.min(t, NREGS - 1 - words))
 end
 
 ---------------------------------------------------------------------------------------------------------
@@ -166,22 +191,25 @@ local VALUE = " value"                           -- the exit's value, held like 
 -- At an exit only the target's live state remains, where the target expects it: the cells `map`
 -- caches (by the target's names) in their registers, the other live cells in memory, the fresh objects
 -- it follows with their words in registers, and F and M moved to where the target counts its cells
--- from. `target` is { live, map, objects, from }:
---   live     the frame cells live at the target (nil: all of them)
+-- from. `target` is { live, frame, locals, map, objects, from }:
+--   frame    the target's frame depth (nil: not known, every cell below M is live), and
+--   locals   how many locals its function has, and
+--   live     which of them are live at the target (nil: all of them); the operands are
 --   map      target cell -> register
 --   objects  the target's { refs, objects } when it has them; otherwise a live fresh object stays fresh
 --            if its words fit in the registers the cache leaves, but one, and escapes if not
 --   from     where the target's state is on arrival, as a context says it, for residual code that left
 --            it there
 -- `value` is one more value the exit carries. Returns the statements moving F and M (the last before
--- the exit), the operand for `value`, and `facts(ip, cached)`: the target's context.
+-- the exit), the operand for `value`, and `facts(ip, cached [, at])`: the target's context.
 function context.leave(S, target, value)
   local live_at, map, from, objects = target.live, target.map, target.from, target.objects
+  local frame, locals = target.frame, target.locals
   local dm, df = S.env.M.offset - (S.stack_base or 0), S.env.F.offset
   local function here(tc) local b, o = cell_of(tc); return b .. (o + (b == "S" and dm or df)) end
   local function there(c)
     local b, o = cell_of(c)
-    if b == "S" then return "S" .. (o - dm) elseif b == "L" then return "L" .. (o - df) end
+    if b == "S" then return "S" .. (o - dm) elseif b == "R" then return "R" .. (o - df) end
   end
   if from then
     for tc, r in pairs(from.map) do S.env[here(tc)] = pe.read(S, r) end
@@ -189,14 +217,19 @@ function context.leave(S, target, value)
       return w.const ~= nil and { const = w.const } or w.reg and pe.read(S, w.reg) or pe.read(S, here(w.cell))
     end)
   end
-  local function frame_live(k)                   -- k counts from the target's frame
-    if k < 0 then return true end                -- the callers' frames
-    if k >= NLOC then return false end
-    return not live_at or live_at[k] == true
+  -- p counts from the target's M: its frame (`at`: { frame, locals, live }) is -frame .. -1, its locals
+  -- first, then its operands
+  local function frame_live(p, at)
+    if p >= 0 then return false end              -- above the stack
+    if not at.frame then return true end
+    local k = p + at.frame
+    if k < 0 or k >= at.locals then return true end -- a caller's cell, or an operand
+    return not at.live or at.live[k] == true
   end
+  local target_at = { frame = frame, locals = locals, live = live_at }
   local function live(c)
     local b, o = cell_of(c)
-    return (b == "S" and o < dm) or (b == "L" and frame_live(o - df))
+    return (b == "S" and frame_live(o - dm, target_at)) or (b == "R" and o < df)   -- callers' return addresses
   end
   local function clean(c) local v = S.env[c]; return not v or (v.id and S.locations[v.id][c]) end
   local to = {}
@@ -325,12 +358,14 @@ function context.leave(S, target, value)
   if df ~= 0 then moves[#moves + 1] = { "bump", "F", df } end
 
   -- The target's context, from what S knows now (an `if` arm may learn more first).
-  local function facts(ip, cached)
+  -- `at` is the target's frame when only now known (a return, once its address is): the facts are of
+  -- its cells.
+  local function facts(ip, cached, at)
+    at = at or target_at
     local cells = {}
-    for _, c in ipairs(slots) do if cell_of(c) then cells[c] = true end end
-    for k = 0, NLOC - 1 do if frame_live(k) then cells[here("L" .. k)] = true end end
-    -- and of the top of the stack as far as the cache reaches, cached or not: the context stays bounded
-    for j = 1, NREGS do cells[here("S" .. -j)] = true end
+    -- of the frame's cells, or, not knowing the frame, of the top of the stack as far as the cache
+    -- reaches: never of a caller's
+    for p = -(at.frame or NREGS), -1 do if frame_live(p, at) then cells[here("S" .. p)] = true end end
     local places, equal, refs, objs, n = {}, {}, {}, {}, {}
     local named, sorted = {}, {}                 -- a value, by the first live cell holding it
     for c in pairs(cells) do if S.env[c] and there(c) then sorted[#sorted + 1] = c end end
@@ -415,7 +450,8 @@ function context.leave(S, target, value)
       end
     end
     table.sort(known, function(a, b) return a.key < b.key end)
-    return { ip = ip, cached = cached, known = known, places = places, equal = equal, refs = refs, objects = objs }
+    return { ip = ip, frame = at.frame, cached = cached, known = known, places = places, equal = equal, refs = refs,
+             objects = objs }
   end
   return moves, operand, facts
 end
@@ -433,7 +469,8 @@ end
 -- places that `old` does not know are forgotten. Known operations stay known. Nil when nothing differs.
 function context.generalize(c, old)
   local changed = false
-  local g = { ip = c.ip, cached = c.cached, known = {}, places = {}, equal = c.equal, refs = {}, objects = {} }
+  local g = { ip = c.ip, frame = c.frame, cached = c.cached, known = {}, places = {}, equal = c.equal, refs = {},
+              objects = {} }
   for at, x in pairs(c.places) do if old.places[at] == x then g.places[at] = x else changed = true end end
   local used = {}
   for _, r in pairs(vm.ring(c.cached)) do used[r] = true end

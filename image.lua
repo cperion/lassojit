@@ -3,7 +3,7 @@
 -- The image is the only artifact: versions, contexts, traces and native code are all derived at run
 -- time from it and INTERP. It is the program's LIR as compact bytecode:
 --
---   a symbol pool, the functions' names and parameter counts, then their code in order, each ended by
+--   a symbol pool, the functions' names, parameter and local counts, then their code in order, each ended by
 --   `end`.
 --
 -- Code is the LIR as bytes, its structure as markers: `if` .. `else` .. `end`, `loop` .. `end`,
@@ -26,11 +26,11 @@ local memory = require "memory"
 
 local image = {}
 
--- The program as compiled: each function PE'd with static knowledge only, its parameters popped into
--- its frame, then its body lowered. `main` halts where the others return. Returns
--- { code = name -> LIR list, params = name -> parameter count }.
+-- The program as compiled: each function PE'd with static knowledge only, then its body lowered, after
+-- a `frame` that makes room for its locals past the arguments. `main` halts where the others return.
+-- Returns { code = name -> LIR list, params = name -> parameter count, locals = name -> local count }.
 function image.compile(prog, order)
-  local functions, params = {}, {}
+  local functions, params, locals = {}, {}, {}
   local function halts(list)
     for _, i in ipairs(list) do
       if i[1] == "ret" then i[1] = "halt" end
@@ -62,22 +62,22 @@ function image.compile(prog, order)
     local body = pe.unit(pe.new_state(true), expand.list(f.body))
     if name == "main" then body = calls(body) end
     local function slot(s)
-      if not loc[s] then assert(n < vm.NLOC, name .. ": frame too big"); loc[s] = "L" .. n; n = n + 1 end
+      if not loc[s] then assert(n < vm.NLOC, name .. ": too many locals"); loc[s] = "L" .. n; n = n + 1 end
       return loc[s]
     end
-    local list = {}
+    -- the arguments are the first locals; the others start as zeros
     for _, p in ipairs(f.params) do slot(p) end
-    for j = #f.params, 1, -1 do list[#list + 1] = { "pop", slot(f.params[j]) } end
-    list = util.cat(list, lower(body, slot))
+    local list = lower(body, slot)
+    table.insert(list, 1, { "frame", n - #f.params })
     if name == "main" then halts(list) end
-    functions[name], params[name] = list, #f.params
+    functions[name], params[name], locals[name] = list, #f.params, n
   end
-  return { code = functions, params = params }
+  return { code = functions, params = params, locals = locals }
 end
 
 local OPS = { "pushl", "pushi", "pushf", "pushfn", "pop", "perm", "tag", "load", "store", "alloc", "promote",
   "kget slots", "kget count", "kget successor", "call", "calli", "tail", "ret", "halt",
-  "if", "else", "end", "loop", "block", "break", "cont" }
+  "if", "else", "end", "loop", "block", "break", "cont", "frame" }
 for _, p in ipairs(util.sorted_keys(hir.PRIM)) do OPS[#OPS + 1] = "bin " .. p end
 local OPCODE = {}
 for k, name in ipairs(OPS) do OPCODE[name] = k - 1 end
@@ -90,12 +90,13 @@ function image.encode(compiled, order)
   local function uint(n) while math.ult(0x7f, n) do byte(n & 0x7f | 0x80); n = n >> 7 end byte(n) end
   local function int(n) uint((n << 1) ~ (n < 0 and -1 or 0)) end
   local function str(s) uint(#s); out[#out + 1] = s end
-  local function loc(x) local b, o = memory.of(x); assert(b == "L", "not a local: " .. tostring(x)); uint(o) end
+  local function loc(x) uint(assert(memory.slot(x), "not a local: " .. tostring(x))) end
   local fnum = {}
   for k, name in ipairs(order) do fnum[name] = k - 1 end
   local names = hir.symbol_names()
   uint(#names); for _, s in ipairs(names) do str(s) end
-  uint(#order); for _, name in ipairs(order) do str(name); uint(compiled.params[name]) end
+  uint(#order)
+  for _, name in ipairs(order) do str(name); uint(compiled.params[name]); uint(compiled.locals[name]) end
   local function list(l)
     for _, i in ipairs(l) do
       local op, name = i[1], i[1]
@@ -111,6 +112,7 @@ function image.encode(compiled, order)
       elseif name == "pushfn" or op == "call" or op == "tail" then uint(fnum[i[2]])
       elseif op == "perm" then for j = 2, 2 + i[2] do uint(i[j]) end
       elseif op == "promote" then int(i[2])
+      elseif op == "frame" or op == "calli" then uint(i[2])
       elseif op == "break" or op == "cont" then uint(i[2]) end
       if i.to then loc(i.to) end
       if i.inputs then                           -- "@j" (a stack position) or a local, then a kind
@@ -118,7 +120,7 @@ function image.encode(compiled, order)
         uint(#keys)
         for _, s in ipairs(keys) do
           local j = s:match("^@(%d+)$")
-          if j then uint(tonumber(j) << 1 | 1) else local _, o = memory.of(s); uint(o << 1) end
+          if j then uint(tonumber(j) << 1 | 1) else uint(memory.slot(s) << 1) end
           local kind = i.inputs[s]
           if kind.tag then uint(kind.tag << 1)
           else uint(#kind.not_tags << 1 | 1); for _, k in ipairs(kind.not_tags) do uint(k) end end
@@ -135,7 +137,7 @@ end
 -- Load an image: decode its code, give each instruction its address (`ip`) and successors (`next`, and
 -- `other` for an `if`'s else arm), and resolve function references to entry addresses. Returns
 -- { code = ip -> instruction, entry = name -> ip, functions = name -> instruction list,
---   params = name -> parameter count, order }.
+--   params = name -> parameter count, locals = name -> local count, order }.
 function image.load(bytes)
   local pos = 1
   local function byte() local b = bytes:byte(pos); pos = pos + 1; return b end
@@ -147,9 +149,9 @@ function image.load(bytes)
   local function int() local z = uint(); return (z >> 1) ~ -(z & 1) end
   local function str() local n = uint(); local s = bytes:sub(pos, pos + n - 1); pos = pos + n; return s end
   local function loc() return "L" .. uint() end
-  local syms, names, params = {}, {}, {}
+  local syms, names, params, locals = {}, {}, {}, {}
   for k = 1, uint() do syms[k] = hir.symbol(str()) end
-  for k = 1, uint() do names[k] = str(); params[names[k]] = uint() end
+  for k = 1, uint() do names[k] = str(); params[names[k]] = uint(); locals[names[k]] = uint() end
   local code, entry, functions, refs = {}, {}, {}, {}
   local list
   local function body(closing)
@@ -175,6 +177,7 @@ function image.load(bytes)
       elseif name:match("^bin ") then i = { "bin", name:sub(5) }
       elseif name:match("^kget ") then i = { "kget", name:sub(6) }
       elseif name == "promote" then i = { name, int() }
+      elseif name == "frame" or name == "calli" then i = { name, uint() }
       elseif name == "call" or name == "tail" then i = { name, uint() }; i.symbol = true
       elseif name == "break" or name == "cont" then i = { name, uint() }
       else i = { name } end
@@ -221,10 +224,10 @@ function image.load(bytes)
     return next_ip
   end
   for _, name in ipairs(names) do link(functions[name], nil, {}) end
-  return { code = code, entry = entry, functions = functions, params = params, order = names }
+  return { code = code, entry = entry, functions = functions, params = params, locals = locals, order = names }
 end
 
--- The program's liveness: ip -> the set of frame cells (by number) live there.
+-- The program's liveness: ip -> the set of locals (by slot) live there.
 function image.liveness(code)
   local live = {}
   for ip in pairs(code) do live[ip] = 0 end

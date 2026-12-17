@@ -320,12 +320,17 @@ function partial.prim(S, p, a, b)
   local key = "bin " .. p .. " " .. value_key(a) .. " " .. value_key(b)
   local done = computed(S, key)
   if done then return done end
-  -- the partial semantics: what the result's tag is, given its operands'
+  -- The partial semantics: what the result's tag is, given its operands'. A primitive that does not
+  -- fail has a result of known kind: `/` gives a float, `%` an int, and a number meeting a float a
+  -- float. (Anything else fails: a table never reaches a primitive, its hook is tried first.) What
+  -- follows the operation only runs when it did not fail.
   local kind
+  local tb = tag_of(S, b)
   if hir.CMP[p] then kind = INT
-  elseif p == "div" then kind = number(S, a) and number(S, b) and FLOAT or nil
-  elseif tag_of(S, a) == INT and tag_of(S, b) == INT then kind = INT
-  elseif number(S, a) and number(S, b) then kind = FLOAT end
+  elseif p == "div" then kind = FLOAT
+  elseif p == "mod" then kind = INT
+  elseif ta == INT and tb == INT then kind = INT
+  elseif ta == FLOAT or tb == FLOAT then kind = FLOAT end
   local x, y = operand(S, a), operand(S, b)
   return result(function(h) return { "bin", p, h, x, y } end, { key = key, kind = kind })
 end
@@ -407,10 +412,10 @@ function pe.data(S, st)
 end
 
 -- Know again the operand kinds a residual statement recorded. "@j" is the j-th value from the top of
--- the operand stack.
+-- the operand stack; a key may also be a place { pointer variable, offset } (a local, vm.lua).
 function pe.bind_inputs(S, inputs)
   for s, kind in pairs(inputs) do
-    local j = tonumber(s:match("^@(%d+)$"))
+    local j = type(s) == "string" and tonumber(s:match("^@(%d+)$"))
     if j then local sp = S.env.M; s = cell(sp.base, sp.offset - j) end
     teach(S, partial.read(S, s), kind)
   end

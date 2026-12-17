@@ -1,7 +1,9 @@
--- Returns the stencils of an object file (the chunk's argument) as Lua source: name -> { bytes,
--- holes... }. Read GCC's ELF64 function sections directly. No instruction scanning for
--- magic constants: operand locations and control edges are ELF relocations.
-local path = ...
+-- The stencils of an object file (the chunk's first argument) as Lua table entries `[name]={bytes,
+-- holes...},`, with how many there are and how many lost their trailing jump to NEXT. The second
+-- argument is the object's `objdump -d -w -z` listing, if it was made already. Reads the compiler's
+-- ELF64 function sections directly. No instruction scanning for magic constants: operand locations and
+-- control edges are ELF relocations.
+local path, listing_path = ...
 local file = assert(io.open(path, "rb"))
 local obj = file:read("a"); file:close()
 assert(obj:sub(1,6) == "\127ELF\2\1" and string.unpack("<I2",obj,19) == 62, "expected x86-64 ELF")
@@ -32,7 +34,8 @@ end
 -- The common path then falls through and `jmp NEXT` ends the stencil.
 local listing = {}
 do
-  local p = assert(io.popen((os.getenv("OBJDUMP") or "objdump") .. " -d -w -z '" .. path .. "'"))
+  local p = listing_path and assert(io.open(listing_path, "rb"))
+            or assert(io.popen((os.getenv("OBJDUMP") or "objdump") .. " -d -w -z '" .. path .. "'"))
   local cur
   for line in p:lines() do
     local sec = line:match("^Disassembly of section %.text%.st_(%w+):")
@@ -144,7 +147,7 @@ local function relayout(name, bytes, holes)
 end
 
 local total, stripped = 0, 0
-local out = { "return {\n" }
+local out = {}
 local function put(x) out[#out + 1] = x end
 for i = 1, count-1 do
   local s = sections[i]
@@ -178,7 +181,4 @@ for i = 1, count-1 do
     total = total+1
   end
 end
-assert(total > 0)
-put("}\n")
-io.stderr:write(("%d SysV stencils; %d fallthroughs\n"):format(total,stripped))
-return table.concat(out)
+return table.concat(out), total, stripped

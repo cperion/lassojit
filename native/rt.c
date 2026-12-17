@@ -126,6 +126,7 @@ State *rt_new(size_t frame, size_t fields) {
     State *s = &run->state;
     s->frame = frame; s->fields = fields; s->nglobals = GLOBALS;
     s->alloc = object; s->load = load; s->store = store; s->arith = arithmetic; s->frames = frames; s->grow = grow;
+    s->box = from_float;
     s->jump = &run->jump;
     size_t n = 64 * frame;
     s->rbase = calloc(n, sizeof(Val)); s->mbase = calloc(n, sizeof(Val));
@@ -189,7 +190,10 @@ long rt_run(State *s, size_t at, int64_t *i, double *d, int *kind) {
     Run *run = RUN(s);
     if (!run->code || at >= run->size) { snprintf(run->error, sizeof run->error, "invalid entry point"); return -1; }
     if (setjmp(run->jump)) return -1;
-    uintptr_t id = ((Handler *)(run->code + at))(s, s->F, s->M, s->r[0], s->r[1], s->r[2]);
+    Val *r = s->r;
+    // float registers never hold anything across an exit (backend.lua): they start empty
+    uintptr_t id = ((Handler *)(run->code + at))(s, s->F, s->M, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8],
+                                                 0, 0, 0, 0, 0, 0, 0, 0);
     *kind = rt_unpack(s->out, i, d);
     return (long)id;
 }

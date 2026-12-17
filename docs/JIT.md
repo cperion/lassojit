@@ -79,7 +79,7 @@ handler(ip, F, M, r0, r1, r2)
 ```
 
 That parameter list *is* the placement: its registers are machine registers, and everything else
-is memory the VM addresses through its pointers (`F`, the frame; `M`, the data stack). Locals in a
+is memory the VM addresses through its pointers (`M`, the data stack; `F`, the return stack). Locals in a
 handler become ordinary HIR variables. Lowering rewrites HIR into the placement domain;
 `PE(INTERP, placement code)` specializes the placement interpreter away and rewrites its
 stack-machine data back into direct operations (`r0 = r1 + r2`); the backend maps those parameter
@@ -106,16 +106,17 @@ INTERP    : the VM's interpreter, a HIR program whose handlers take the VM's reg
 
 Cell      = a word of memory at a place: a base plus an offset. The base is the block's F or M, a
             fresh object, or any value PE has (a pointer); the offset is a constant or a value (an
-            index). Frame and stack cells are named by offset (`L3` = F+3, `S-1` = M-1).
+            index). Stack cells are named by offset (`S-1` = M-1, `R-1` = F-1 on the return stack).
 Value     = what PE has for a variable or a cell: a constant, an address (base + offset), or an
             unknown value with an identity. Locations hold values; several may hold the same one.
 Context   = what is known at the entry of a block:
-            `ip`; the cache: the number `t` of top stack cells in registers, always in the same ring
-            (S-1 .. S-t in r(t-1) .. r0); what is known of the cells' values: operations on them whose
-            value is a constant (`tag(L0) = int`, `L0 < 2` is true), which cells hold the same value,
-            the words known through the pointers they hold; and the fresh objects they hold, with their
-            words. Kept for the frame's cells and the top cells of the stack as far as the cache
-            reaches, so that the context stays bounded.
+            `ip`; the depth of the running function's frame on the data stack; the cache: the number
+            `t` of top stack cells in registers, always in the same ring (S-1 .. S-t in r(t-1) .. r0);
+            what is known of the cells' values: operations on them whose value is a constant
+            (`tag(S-3) = int`, `S-3 < 2` is true), which cells hold the same value, the words known
+            through the pointers they hold; and the fresh objects they hold, with their words. Kept for
+            the running frame's cells only, never a caller's, so that a function's versions do not
+            depend on where it is called from and the context stays bounded.
 Version   = { node: a HIR block of INTERP, ctx: Context, low: HIR, exits: [Exit] }
 Entry     = { version: Version, component: SCC, code: executable }
 Exit      = static:  { target: node, ctx: Context, link: Entry | none }
@@ -363,10 +364,11 @@ call_op call_term branch loop_op block_op scope_op scope_end_op brk_op cont_op r
 
 ## The registerized VM
 
-The JIT relies on **a registerized VM: a VM with some of its state held in registers**. Its operands
-live on **a stack whose top is cached in registers**, its locals in **frames on a return stack**, and
-its objects on the heap. All three are memory, and PE knows memory (§ Memory). The stack is not an
-arbitrary choice: it is what makes the technique work.
+The JIT relies on **a registerized VM: a VM with some of its state held in registers**. It has two
+stacks, as in Forth: **a data stack whose top is cached in registers** holds every value (a
+function's frame is its segment of it: its locals, the arguments first, then its operands), and **a
+return stack** holds only return addresses; objects are on the heap. All of it is memory, and PE knows
+memory (§ Memory). The stack is not an arbitrary choice: it is what makes the technique work.
 
 ### Why a stack
 
@@ -389,9 +391,10 @@ The stack turns **register allocation** (hard) into **stack scheduling** (easy).
   the stack.
 - Operand order is free. A `swap` is a renaming of registers inside `INTERP`; PE follows it in its
   environment and emits nothing for it.
-- A value used more than once, or live across statements, goes into a variable (a frame cell); what
-  remains between those variables is a tree again. A tree deeper than the register bank continues
-  in memory: cells the registers do not cache.
+- A value used more than once, or live across statements, goes into a variable: a local, a cell of
+  the frame below the operands; what remains between those variables is a tree again. The ring caches
+  the top cells whatever they hold, so the locals nearest the top are in registers and the deepest
+  in memory: allocation is the stack's order, and pushing too deep spills.
 
 So a small register bank is enough: the stack schedule decides which values are in registers, and
 memory takes the rest.
@@ -435,7 +438,7 @@ variables again, and only the placement that still matters survives.
 
 ### Memory: registers cache cells
 
-The frame, the data stack and fresh heap objects are memory, and PE knows memory:
+The data stack, the return stack and fresh heap objects are memory, and PE knows memory:
 
 - **A cell at a known address is a variable.** Its address is a base PE knows plus a known offset:
   `F` and `M` at the block's entry, or an object allocated in the block. A store records the value
@@ -453,9 +456,11 @@ The frame, the data stack and fresh heap objects are memory, and PE knows memory
 - **Registers cache cells.** At a boundary, each live cell goes where the target expects it: the
   cells the target's cache names into their registers, the other live cells to memory, then `F` and
   `M` move to where the target counts its cells from. Dead cells (popped stack cells, locals dead at
-  the target's `ip`, frames of returned calls) are never written.
-- **A call is a new base.** It stores its return address in the caller's last cell and moves `F` to
-  the next frame; a return moves `F` back and reads the address. Within a version or a trace, a known
+  the target's `ip`, frames of returned calls) are never written. A cell holding a fresh object ends
+  the cache: the object stays fresh, and the cells below it go to memory.
+- **A call is a new frame.** The arguments on top of the stack are the callee's first locals; it
+  pushes its return address on the return stack. A return leaves the result at the base of the frame
+  and pops the address. Within a version or a trace, a known
   call and its return resolve through those cells: the callee is followed and the return address is
   forwarded. Only a return whose call is in another unit reads the address at run time (a dynamic
   exit). Caller and callee share the data stack: arguments and results stay on it.
@@ -467,14 +472,14 @@ The frame, the data stack and fresh heap objects are memory, and PE knows memory
   hold it, its size, and each word as a constant, the value of a cell, another fresh object, or a
   register. Its words take the registers the cache leaves free, keeping one for a result. An object
   whose words do not fit escapes, together with the objects it refers to and that refer to it.
-- **Aliasing.** Frame and stack addresses never escape: nothing can take the address of a local, so a
+- **Aliasing.** Stack addresses never escape: nothing can take the address of a local, so a
   store through a pointer PE does not know never touches them. Places through pointers PE did not
   allocate may be the same word. A store through one forgets every place that might be its word: the
   same constant offset through another base, or offsets that are not both constants. The one
   exception is an index known not to be negative: it never reaches a header word, which has a
   negative offset. A shape, a length and a metatable are header words, so a store into an array
   element keeps them.
-- **Room.** A unit that reaches memory past its frame or above `M` first makes sure it exists; the
+- **Room.** A unit that reaches or moves past the top of a stack first makes sure the room exists; the
   stacks grow by moving, and every address is relative to `F` or `M`.
 
 ### Writing handlers: every feature is a handler
@@ -483,8 +488,8 @@ Any language feature — polymorphic operators, tables and their shapes, metatab
 and kind checks — is provided by writing its handler in HIR. Nothing else is needed: versioning,
 traces, guards and fusion apply to it unchanged, so everything the handler does is JIT-compiled.
 
-- **Checks are `if`s on VM state.** A handler checks a value where it lives (a stack register, a frame
-  variable), before consuming it. An `if` on an unknown value ends a version, and **only VM state
+- **Checks are `if`s on VM state.** A handler checks a value where it lives (a stack register, a local),
+  before consuming it. An `if` on an unknown value ends a version, and **only VM state
   crosses a version boundary**: a value a handler needs to test must be VM state when it is tested (e.g.
   a metatable is pushed on the stack, then checked).
 - **Promotion.** A handler can promote a run-time value into the context: the version ends with a
@@ -528,10 +533,10 @@ uintptr_t handler(State *S, Val *F, Val *M, Val r0, Val r1, Val r2)   /* the VM'
 }
 ```
 
-- **The VM's registers are the C parameters**: the runtime state `S`, the frame `F`, the top of the
-  data stack `M`, and the registers `r0 .. r(n-1)`. `$D`, `$A`, `$B` are substituted per variant with
-  a register, a frame cell (`F`-relative), a stack cell (`M`-relative) or a global cell
-  (`S`-relative), so one template expands into one function per operand combination.
+- **The VM's registers are the C parameters**: the runtime state `S`, the return stack `F`, the top
+  of the data stack `M`, and the registers `r0 .. r(n-1)`. `$D`, `$A`, `$B` are substituted per variant
+  with a register, a return stack cell (`F`-relative), a data stack cell (`M`-relative) or a global
+  cell (`S`-relative), so one template expands into one function per operand combination.
 - **The parameter list is what the calling convention keeps in registers.** On x86-64 System V that
   is six integer arguments: `S, F, M, r0 .. r2`, the signature above. A convention with more argument
   registers and no callee-saved registers (Clang's `preserve_none`) allows a larger bank and float
@@ -649,8 +654,8 @@ What must be materialized at those points is what is **live** there, and livenes
 dataflow pass: it is known from the context.
 
 - The live state at a version's entry is fixed by its context: the cells its cache puts in
-  registers, the frame's cells live at its `ip` (from the program's liveness), the memory below `M`
-  and the callers' frames, and the facts. Temporaries never cross a version boundary.
+  registers, its frame's operands and the locals live at its `ip` (from the program's liveness), the
+  callers' cells and return addresses, and the facts. Temporaries never cross a version boundary.
 - Every residual `loop` carries `live` (live at its head) and `after` (live after it); every residual
   `if` carries `after` (live after its join). In a version, the `if` that ends it has an exit in both
   arms, so its `after` is empty. Each region edge carries the destination's live state, including

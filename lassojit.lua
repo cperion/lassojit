@@ -53,7 +53,7 @@ end
 local function run(bytes, input, fuse)
   local loaded = image.load(bytes)
   assert(#input == loaded.params.main, ("main takes %d inputs, got %d"):format(loaded.params.main, #input))
-  local program = vm.instantiate(loaded.functions, loaded.order)
+  local program = vm.instantiate(loaded)
   program.live = image.liveness(loaded.code)
   local new_backend = require "native.backend" (dump)
   local J = lbbv.new(program, new_backend(vm.W, #hir.symbol_names(), input), { fuse = fuse, dump = dump, hot = hot })

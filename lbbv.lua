@@ -79,13 +79,21 @@ end
 local function compile_version(J, node, c)
   local nodes, address, live = J.program.nodes, J.program.address, J.program.live
   local S = context.enter(c, vm.ring(c.cached))
+  -- an exit's target at instruction ip: its frame's depth (D, which each instruction sets) and locals
+  local function target(ip, map)
+    return { live = live[ip], frame = S.env.D and S.env.D.const, locals = J.program.locals[ip], map = map }
+  end
   local exits = {}
   local id = node
   while true do
     if S.env.ip.id and id == vm.HEADER then
       local t = context.cached_top(S)
       local moves, ip, facts = context.leave(S, { map = vm.ring(t) }, S.env.ip)
-      exits[#exits + 1] = { node = id, ctx = facts(nil, t), dynamic = "ip" }
+      -- where it returns to is known when it is taken: the facts are then of that instruction's frame
+      local P = J.program
+      exits[#exits + 1] = { node = id, ctx = facts(nil, t), dynamic = "ip", at = function(to)
+        return facts(to, t, { frame = P.depth[to], locals = P.locals[to], live = P.live[to] })
+      end }
       for _, m in ipairs(moves) do S.out[#S.out + 1] = m end
       pe.emit(S, { "exit", #exits, ip })
       break
@@ -99,7 +107,7 @@ local function compile_version(J, node, c)
       -- and the next version, which starts at this statement, knows it (like `ip` after a return)
       local ip, k = S.env.ip.const, -n.st[3][2]
       local t = context.cached_top(S)
-      local moves, x, facts = context.leave(S, { live = live[ip], map = vm.ring(t) }, promoted)
+      local moves, x, facts = context.leave(S, target(ip, vm.ring(t)), promoted)
       local word = hir.temp()
       pe.emit(S, { "load", word, x, n.st[4] })
       exits[#exits + 1] = { node = id, ctx = facts(ip, t), dynamic = { at = "S" .. -k .. ">" .. n.st[4] } }
@@ -112,7 +120,7 @@ local function compile_version(J, node, c)
       if cv.const ~= nil or cv.base then id = (cv.base or alu.truth(cv.const)) and n.t or n.e
       else
         local ip, t = S.env.ip.const, context.cached_top(S)
-        local moves, cond, facts = context.leave(S, { live = live[ip], map = vm.ring(t) }, cv)
+        local moves, cond, facts = context.leave(S, target(ip, vm.ring(t)), cv)
         local function arm(truth)                -- what each arm learns is in its context
           local ops, learned, env = S.ops, S.learned, S.env
           S.ops, S.learned, S.env = copy(ops), copy(learned), copy(env)
@@ -149,7 +157,8 @@ end
 -- A block reached under `c` that its generalization `g` serves: put c's state where g has it.
 local function adapter(J, node, c, g, site)
   local S = context.enter(c, vm.ring(c.cached))
-  context.leave(S, { live = J.program.live[c.ip], map = vm.ring(g.cached),
+  context.leave(S, { live = J.program.live[c.ip], frame = c.frame, locals = J.program.locals[c.ip],
+                     map = vm.ring(g.cached),
                      objects = { refs = g.refs, objects = g.objects } })
   pe.emit(S, { "exit", 1 })
   J.stats.versions = J.stats.versions + 1
@@ -207,7 +216,7 @@ local function resolve(J, r, value)
   x.links = x.links or {}
   if x.links[value] then return x.links[value], false end
   local c = copy(x.ctx)
-  if x.dynamic == "ip" then c.ip = value
+  if x.dynamic == "ip" then c = x.at(value)
   else                                           -- the promoted word is known in the next block
     c.places = copy(x.ctx.places)
     c.places[x.dynamic.at] = value

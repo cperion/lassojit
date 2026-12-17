@@ -55,40 +55,16 @@ local function fuse(J, component)
   local members, live = component.members, J.program.live
   local index, exits, destinations, bodies = {}, {}, {}, {}
   for i, e in ipairs(members) do index[e] = i end
-  -- Inside the region, the locals its members write (the values carried around its cycles) stay cached
-  -- in the registers the data stack leaves free, but one: a result needs a register. Read-only locals
-  -- stay in memory, where reading them costs no more than reading a register.
-  local written = {}
-  local function writes(list)
-    for _, st in ipairs(list) do
-      for _, d in ipairs(hir.defs(st)) do if cell_of(d) == "L" then written[d] = true end end
-      if st[1] == "if" then writes(st[3]); writes(st[4]) end
-    end
-  end
-  for _, e in ipairs(members) do writes(e.version.residual) end
+  -- Inside the region every member keeps its context's cache: the locals are stack cells, and the ring
+  -- keeps the ones nearest the top in registers.
   local maps = {}
-  for i, e in ipairs(members) do
-    local ctx = e.version.ctx
-    -- the cached stack cells, the next push (S0) and the object words keep their registers
-    local map, used = vm.ring(ctx.cached), { ["r" .. ctx.cached % vm.NREGS] = true }
-    for _, r in pairs(map) do used[r] = true end
-    for _, o in ipairs(ctx.objects) do for _, w in pairs(o.words) do if w.reg then used[w.reg] = true end end end
-    local free = {}
-    for _, r in ipairs(vm.REGS) do if not used[r] then free[#free + 1] = r end end
-    for k = 0, vm.NLOC - 1 do
-      local c = "L" .. k
-      if written[c] and (not live[ctx.ip] or live[ctx.ip][k]) and #free > 0 then
-        map[c] = table.remove(free, 1)
-      end
-    end
-    maps[i] = map
-  end
-  -- An exit's target: the frame cells live there, its cache and the fresh objects it follows. An exit
-  -- record is a version's exit (ctx), or a transfer to a member (ctx and the member's region map).
+  for i, e in ipairs(members) do maps[i] = vm.ring(e.version.ctx.cached) end
+  -- An exit's target: its frame and the locals live there, its cache and the fresh objects it follows.
+  -- An exit record is a version's exit (ctx), or a transfer to a member (ctx and the member's map).
   local function target(x)
     local c = x.ctx
-    return { live = c.ip and live[c.ip] or nil, map = x.map or vm.ring(c.cached),
-             objects = { refs = c.refs, objects = c.objects } }
+    return { live = c.ip and live[c.ip] or nil, frame = c.frame, locals = c.ip and J.program.locals[c.ip],
+             map = x.map or vm.ring(c.cached), objects = { refs = c.refs, objects = c.objects } }
   end
   -- A version's own exits leave the target's state as its context has it.
   local function arrival(x)
@@ -135,7 +111,8 @@ local function fuse(J, component)
     -- Placement is decided once, by the PE that produces register code: before it, every exit leaves
     -- its cells in memory.
     local in_memory = context.exits(function(id)
-      return { live = target(exits[id]).live, map = {}, from = arrival(exits[id]),
+      local t = target(exits[id])
+      return { live = t.live, frame = t.frame, locals = t.locals, map = {}, from = arrival(exits[id]),
                objects = { refs = {}, objects = {} } }
     end)
     -- the registers the version's residual reads by name: its context's cache and object words
@@ -184,15 +161,12 @@ local function fuse(J, component)
     for i, e in ipairs(members) do ids[i] = e.version.uid end
     print(("-- fusion #%d: SCC [%s]"):format(J.stats.fusions, table.concat(ids, ", ")))
   end
-  -- Entered from outside, a member first fills the cells its region caches.
+  -- Each member's entry from outside.
   local n = #members
   for i, e in ipairs(members) do
-    local entry = {}
-    for c, r in pairs(maps[i]) do if cell_of(c) == "L" then entry[#entry + 1] = { "mov", r, c } end end
     exits[#exits + 1] = { ctx = e.version.ctx, map = maps[i] }
     destinations[#exits] = i
-    entry[#entry + 1] = { "exit", #exits }
-    bodies[n + i] = entry
+    bodies[n + i] = { { "exit", #exits } }
   end
   -- Every member is entered at its new entry, by the run loop and by the jumps already linked to it.
   local entries = J.compile(bodies, destinations, exits)

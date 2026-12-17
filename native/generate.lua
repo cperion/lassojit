@@ -1,32 +1,44 @@
--- Returns the stencils' C source. Each variant is a complete SysV tail-call function. Frame offsets
--- and continuations are undefined symbols, resolved only when copying a stencil.
+-- Returns the stencils' C source as `header, functions`: a file is the header and any of the functions,
+-- so the build can split them across compilers. Each function is a complete preserve_none tail-call
+-- function (abi.h). Frame offsets and continuations are undefined symbols, resolved only when copying a
+-- stencil.
+local NREGS, NFREGS = 9, 8                        -- abi.h, vm.lua
 local out = {}
 local function emit(s) out[#out + 1] = s end
-emit [=[
+local header = [=[
 #include "abi.h"
 extern Handler NEXT, TARGET;
 extern char A[], B[], D[], ID[];
 #define CELL(base, hole) (*(Val *)((char *)(base) + (uintptr_t)(hole)))
 // Prefer laying out TARGET first, leaving NEXT at the end for extraction.
 #define TARGET_FIRST(cond) __builtin_expect(!!(cond), 1)
-#if __GNUC__ >= 15
-#define TAIL [[gnu::musttail]] return
-#else
-#define TAIL return
-#endif
+#define TAIL __attribute__((musttail)) return
 ]=]
 
--- An operand is a frame cell (m), a data stack cell (s), a global cell (g) or a register.
-local function generate(op, signature, body)
+-- A word operand is a frame cell (m), a data stack cell (s), a global cell (g) or a register r0 .. r8;
+-- a float operand (kind "f") is a float register f0 .. f7, which holds an unboxed double.
+local LOCATIONS = { "m", "s", "g" }
+for j = 0, NREGS - 1 do LOCATIONS[#LOCATIONS + 1] = tostring(j) end
+local FLOATS = {}
+for j = 0, NFREGS - 1 do FLOATS[#FLOATS + 1] = tostring(j) end
+-- `kinds`: for each operand of the signature, "w" (a word, the default) or "f" (a float register).
+local function generate(op, signature, body, kinds)
   local operand = {}
   local function variants(i, suffix)
     if i > #signature then
       local code = body(table.unpack(operand))
-      emit(("uintptr_t st_%s%s(PARAMS) { %s }"):format(op, suffix, code))
+      emit(("VM_CC uintptr_t st_%s%s(PARAMS) { %s }"):format(op, suffix, code))
       return
     end
     local hole = signature:sub(i, i)
-    for _, loc in ipairs { "m", "s", "g", "0", "1", "2" } do
+    if kinds and kinds:sub(i, i) == "f" then
+      for _, loc in ipairs(FLOATS) do
+        operand[i] = "f" .. loc
+        variants(i + 1, suffix .. loc)
+      end
+      return
+    end
+    for _, loc in ipairs(LOCATIONS) do
       operand[i] = loc == "m" and ("CELL(F," .. hole .. ")") or loc == "s" and ("CELL(M," .. hole .. ")")
                    or loc == "g" and ("CELL(S," .. hole .. ")") or ("r" .. loc)
       variants(i + 1, suffix .. loc)
@@ -34,8 +46,8 @@ local function generate(op, signature, body)
   end
   variants(1, "")
 end
-local function step(name, sig, body)
-  generate(name, sig, function(...) return body(...) .. " TAIL NEXT(ARGS);" end)
+local function step(name, sig, body, kinds)
+  generate(name, sig, function(...) return body(...) .. " TAIL NEXT(ARGS);" end, kinds)
 end
 step("mov", "DA", function(d,a) return d.."="..a..";" end)
 step("tag", "DA", function(d,a) return d.."=tag("..a..");" end)
@@ -75,6 +87,20 @@ for _, p in ipairs { "add", "sub", "mul", "div", "mod", "lt", "le", "eq", "ne" }
   end)
 end
 
+-- Unboxed floats (backend.lua): arithmetic on float registers, comparisons into a word, and the two
+-- conversions. `unbox` is for a proven number (an integer converts to its nearest double); `box` gives
+-- the flonum, or the helper's box for a double outside the flonum range.
+for p, o in pairs(float) do
+  step("f"..p, "DAB", function(d,a,b) return ("%s=%s%s%s;"):format(d,a,o,b) end, "fff")
+end
+for p, o in pairs(cmp) do
+  step("f"..p, "DAB", function(d,a,b) return ("%s=(%s%s%s)?2:0;"):format(d,a,o,b) end, "wff")
+end
+step("unbox", "DA", function(d,a) return ("{ double v=0; number_of(%s,&v); %s=v; }"):format(a,d) end, "fw")
+step("box", "DA", function(d,a)
+  return ("{ Val w; if (!flonum_of(%s,&w)) w=S->box(S,%s); %s=w; }"):format(a,a,d)
+end, "wf")
+
 -- A branch on an integer has no slow path: only zero is false.
 generate("branchi", "A", function(a)
   return "if (__builtin_expect("..a.." == 0, 0)) { TAIL TARGET(ARGS); } TAIL NEXT(ARGS);"
@@ -102,7 +128,9 @@ generate("brancht", "A", function(a)
   return "if (TARGET_FIRST(truth("..a.."))) { TAIL TARGET(ARGS); } TAIL NEXT(ARGS);"
 end)
 generate("exit", "A", function(a)
-  return "S->out="..a.."; S->F=F; S->M=M; S->r[0]=r0; S->r[1]=r1; S->r[2]=r2; return (uintptr_t)ID;"
+  local save = {}
+  for j = 0, NREGS - 1 do save[#save + 1] = ("S->r[%d]=r%d;"):format(j, j) end
+  return "S->out="..a.."; S->F=F; S->M=M; "..table.concat(save, " ").." return (uintptr_t)ID;"
 end)
 
-return table.concat(out, "\n") .. "\n"
+return header, out

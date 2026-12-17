@@ -1,18 +1,24 @@
 -- The stack VM, and its interpreter INTERP written in HIR (docs/JIT.md § The registerized VM).
 --
--- The VM's state is two pointers, F (the running frame, on the return stack) and M (the top of the
--- data stack), plus memory. Its registers r0 .. r(NREGS-1) cache the top cells of the data stack.
+-- Two stacks, as in Forth. The data stack (its top: M) holds every value: a function's frame is its
+-- segment of it, its locals (the arguments first) and above them its operands. The return stack (its
+-- top: F) only holds return addresses. The registers r0 .. r(NREGS-1) cache the top cells of the data
+-- stack, so the locals nearest the top are in registers and the deepest are in memory: allocation is
+-- the stack's order.
 --
--- Calling convention: the arguments are on top of the data stack, which caller and callee share; the
--- callee pops them into its frame. A call stores its return address in the caller's last frame cell
--- and moves F to the next frame; a return moves F back and leaves the result on top.
+-- Calling convention: the caller pushes the arguments, which become the first locals of the callee's
+-- frame; its other locals start as zeros (`frame n`). A call pushes its return address on the return
+-- stack; a return leaves the result in the frame's first cell, drops the rest of the frame and pops the
+-- return address. A tail call moves its arguments to the base of the frame.
 --
 -- The VM's code is LIR: a structured stack code (see lower.lua for how HIR becomes LIR):
---   push x  pop x  perm n ...  bin p  tag  load  store  alloc  anew  alen  aget  aset
---   tnew  tget field  tset field  tmeta  tsetmeta  call f  tail f  ret  halt
---   if then else  loop body  block body  break d  cont d     (and, in fused units only: bump, exit)
--- An instruction may carry `to` (where its result goes), `last` (a push that is the variable's last
--- read), `returned` (a pop only a return reaches) and `inputs` (what is known of its operands' kinds).
+--   frame n  push x  pop x  perm n ...  bin p  tag  load  store  alloc  promote  kget
+--   call f  calli n  tail f  ret  halt  if then else  loop body  block body  break d  cont d
+--   (and, in fused units only: bump, exit)
+-- A local is named by its slot, L<k>: the depth of the stack at every instruction is known, so slot k
+-- is a cell at a known offset below M. An instruction may carry `to` (where its result goes), `last` (a
+-- push that is the variable's last read), `returned` (a pop only a return reaches) and `inputs` (what
+-- is known of its operands' kinds).
 local hir = require "hir"
 local util = require "util"
 local alu = require "alu"
@@ -23,13 +29,12 @@ local SHAPE, META = hir.SHAPE, hir.META
 
 local vm = {}
 
--- The machine has NREGS registers for values. A frame is NLOC locals and the return address of the
--- call it makes: W cells.
-vm.NREGS, vm.NLOC = 3, 24
-vm.W = vm.NLOC + 1
+-- The machine has NREGS registers for values. A function has at most NLOC locals. W: cells per frame
+-- on the return stack (a return address), which sizes the stacks at the start of a run.
+vm.NREGS, vm.NLOC = 9, 60                      -- NREGS: native/abi.h, native/generate.lua
+vm.W = 1
 vm.REGS = {}
 for j = 0, vm.NREGS - 1 do vm.REGS[#vm.REGS + 1] = "r" .. j end
-local NLOC, W = vm.NLOC, vm.W
 
 -- The cache convention: the top t stack cells are in registers, S-1 .. S-t in r(t-1) .. r0. Inside a
 -- unit the ring turns with M (a push or a pop moves no value); every exit turns it back to this.
@@ -43,13 +48,36 @@ end
 local SCRATCH = {}
 for _, s in ipairs { "v", "x", "c", "n", "hk", "hi", "ix", "sh", "ns" } do SCRATCH[s] = true end
 
+-- The cells an instruction pops and pushes. `arity`: a function's entry -> its parameter count.
+local function effect(i, arity)
+  local op = i[1]
+  local result = i.to and 0 or 1
+  if op == "push" then return 0, 1
+  elseif op == "pop" then return 1, 0
+  elseif op == "frame" then return 0, i[2]
+  elseif op == "bin" or op == "load" then return 2, result
+  elseif op == "kget" then return i[2] == "count" and 1 or 2, result
+  elseif op == "tag" or op == "alloc" or op == "promote" then return 1, result
+  elseif op == "store" then return 3, 0
+  elseif op == "call" then return arity[i[2]], 1
+  elseif op == "calli" then return i[2] + 1, 1
+  elseif op == "if" then return 1, 0 end
+  return 0, 0                                    -- perm, loop, block; and what ends a list
+end
+
 -- INTERP over LIR `code`: the HIR the VM runs for it, one handler per instruction. Handlers name the
 -- stack's positions: at(k) is the k-th value from the top. An operation reads its operands where they
--- are and writes its result where the instruction says it goes (`to`: a variable, or a cell of the
--- frame or of the stack), or into its first operand's position, so a value is computed in the
--- register of where it stays. The stream is static: dispatch instantiates HIR; it never evaluates a
--- guest branch or executes a guest loop.
-function vm.INTERP(code)
+-- are and writes its result where the instruction says it goes (`to`: a local, a variable or a cell),
+-- or into its first operand's position, so a value is computed in the register of where it stays. The
+-- stream is static: dispatch instantiates HIR; it never evaluates a guest branch or executes a guest
+-- loop.
+--
+-- `fn` describes the function `code` is the body of: { locals, params, arity }. Each instruction then
+-- sets D, the depth of its frame (its locals and operands, the cells below M that belong to it), which
+-- the exits of a version read (lbbv.lua), and B = M - D, the frame's base: local k is the cell at B + k,
+-- wherever M moves within the instruction. A fused unit's code (fn = nil) names cells, not locals.
+function vm.INTERP(code, fn)
+  local depth                                    -- the frame's depth at the running instruction
   local function at(k) return { "M", -k } end
   local function PUSH(x) return { { "store", "M", 0, x }, { "bin", "add", "M", "M", 1 } } end
   -- a cell the stack no longer holds is emptied: nothing keeps referring to a value that is gone
@@ -58,8 +86,10 @@ function vm.INTERP(code)
     for j = 0, n - 1 do l[#l + 1] = { "store", "M", j, 0 } end
     return l
   end
-  -- an LIR operand or destination: a cell of the frame or of the data stack, or a variable
+  -- an LIR operand or destination: a local (its cell below M), a cell, or a variable
   local function place_in(x)
+    local k = memory.slot(x)
+    if k then return { "B", k } end
     local b, o = cell_of(x)
     return b and { memory.BASE[b], o } or x
   end
@@ -79,14 +109,8 @@ function vm.INTERP(code)
     for j = 1, k do l[1].ends[j] = at(j) end
     return l
   end
-  local function clear_frame()
-    local l = {}
-    for k = 0, NLOC - 1 do l[#l + 1] = { "store", "F", k, 0 } end
-    return l
-  end
   local function call_to(target, resume)
-    return cat({ { "store", "F", NLOC, resume }, { "bin", "add", "F", "F", W } }, clear_frame(),
-      { { "dispatch", target } })
+    return { { "store", "F", 0, resume }, { "bin", "add", "F", "F", 1 }, { "dispatch", target } }
   end
   local function binary(p, i)
     return produce(i, 2, function(d) return { { "bin", p, d, at(2), at(1) } } end)
@@ -97,6 +121,13 @@ function vm.INTERP(code)
   local function write_word() return cat({ { "store", at(3), at(2), at(1) } }, DROP(3)) end
 
   local handlers = {
+    -- the locals after the arguments, as zeros
+    frame = function(i)
+      local l = {}
+      for j = 0, i[2] - 1 do l[#l + 1] = { "store", "M", j, 0 } end
+      l[#l + 1] = { "bin", "add", "M", "M", i[2] }
+      return l
+    end,
     push = function(i) return cat(fetch(i[2], "v"), PUSH "v", i.last and put(i[2], 0) or {}) end,
     pop = function(i) return cat(put(i[2], at(1)), DROP(1)) end,
     perm = function(i)                           -- operand order: a renaming of the top cells
@@ -120,13 +151,29 @@ function vm.INTERP(code)
       local k = i[2] == "count" and 1 or 2
       return produce(i, k, function(d) return { { "kget", d, i[2], at(k), k == 2 and at(1) or nil } } end)
     end,
+    -- the arguments stay where they are: they are the callee's first locals
     call = function(i) return call_to(i[2], i.next) end,
-    -- the function is on top of the stack, above its arguments
+    -- the function is on top of the stack, above its i[2] arguments
     calli = function(i) return cat({ { "mov", "hk", at(1) } }, DROP(1), call_to("hk", i.next)) end,
-    tail = function(i) return cat(clear_frame(), { { "dispatch", i[2] } }) end,
-    ret = function()                             -- the callee's frame is gone with its cells
-      local l = { { "bin", "sub", "F", "F", W }, { "load", "ip", "F", NLOC }, { "store", "F", NLOC, 0 } }
-      for k = 0, NLOC - 1 do l[#l + 1] = { "store", "F", W + k, 0 } end
+    -- the arguments, on top, move to the base of the frame; the rest of the frame is gone
+    tail = function(i)
+      local n, l = fn.arity[i[2]], {}
+      for j = 1, n do l[#l + 1] = { "mov", "p" .. j, at(n - j + 1) } end
+      for j = 1, n do l[#l + 1] = { "store", "M", j - 1 - depth, "p" .. j } end
+      for j = n, depth - 1 do l[#l + 1] = { "store", "M", j - depth, 0 } end
+      l[#l + 1] = { "bin", "sub", "M", "M", depth - n }
+      for j = 1, n do l[#l + 1] = { "const", "p" .. j, 0 } end
+      l[#l + 1] = { "dispatch", i[2] }
+      return l
+    end,
+    -- the result takes the frame's first cell; the rest of the frame is gone with its cells
+    ret = function()
+      local l = { { "mov", "v", at(1) }, { "store", "M", -depth, "v" } }
+      for j = 1, depth - 1 do l[#l + 1] = { "store", "M", -j, 0 } end
+      l[#l + 1] = { "bin", "sub", "M", "M", depth - 1 }
+      l[#l + 1] = { "bin", "sub", "F", "F", 1 }
+      l[#l + 1] = { "load", "ip", "F", 0 }
+      l[#l + 1] = { "store", "F", 0, 0 }
       l[#l + 1] = { "dispatch", "ip" }
       return l
     end,
@@ -138,21 +185,37 @@ function vm.INTERP(code)
     end,
   }
 
-  local function run_list(list)
+  -- `h`: how many operands are on the stack at the start of `list`
+  local function run_list(list, h)
     local body = {}
     for _, i in ipairs(list) do
       local op = i[1]
+      depth = fn and fn.locals + h
+      if fn and i.ip then fn.depth[i.ip] = depth end
+      local inputs                               -- a local's kind is its cell's
+      if i.inputs then
+        inputs = {}
+        for s, kind in pairs(i.inputs) do inputs[memory.slot(s) and place_in(s) or s] = kind end
+      end
+      local here = {}
+      if i.ip then here[#here + 1] = { "const", "ip", i.ip } end
+      if fn then
+        here[#here + 1] = { "const", "D", depth }
+        here[#here + 1] = { "bin", "sub", "B", "M", depth }
+      end
       local fragment
       if i.returned then
         -- Only a return reaches it, at its address; without one, nothing does.
-        fragment = i.ip and { { "block", cat({ { "break", 0 }, { "const", "ip", i.ip } }, handlers.pop(i)) } } or {}
+        fragment = i.ip and { { "block", cat({ { "break", 0 } }, here, handlers.pop(i)) } } or {}
       else
-        if i.ip then body[#body + 1] = { "const", "ip", i.ip } end
+        for _, s in ipairs(here) do body[#body + 1] = s end
         if op == "if" then
-          local function arm(l) return cat({ { "const", "x", 0 } }, run_list(l)) end
-          fragment = cat({ { "mov", "x", at(1) } }, DROP(1), { { "if", "x", arm(i[2]), arm(i[3]), after = i.after } })
+          local function arm(l) return cat({ { "const", "x", 0 } }, run_list(l, h - 1)) end
+          local after = fn and { { "const", "D", depth - 1 } } or {}
+          fragment = cat({ { "mov", "x", at(1) } }, DROP(1), after,
+            { { "if", "x", arm(i[2]), arm(i[3]), after = i.after } })
         elseif op == "block" or op == "loop" then
-          fragment = { { op, run_list(i[2]), live = i.live, after = i.after } }
+          fragment = { { op, run_list(i[2], h), live = i.live, after = i.after } }
         elseif op == "break" or op == "cont" then fragment = { i }
         else
           fragment = assert(handlers[op], op)(i)
@@ -161,20 +224,24 @@ function vm.INTERP(code)
           end
         end
       end
-      if i.inputs and fragment[1] then fragment[1].inputs = i.inputs end
+      if inputs and fragment[1] then fragment[1].inputs = inputs end
       for _, n in ipairs(fragment) do body[#body + 1] = n end
+      local pops, pushes = effect(i, fn and fn.arity or {})
+      h = h - pops + pushes
     end
     return body
   end
-  return run_list(code)
+  return run_list(code, fn and fn.params - fn.locals or 0)
 end
 
--- INTERP instantiated over a whole program, as the graph LBBV walks: its statements are nodes
--- { op, st (the statement), next (the node after it), and for an `if` cond, t and e (its arms) }.
--- Node HEADER is the dispatch point: the node to run is the one at `address[ip]`.
+-- INTERP instantiated over a whole program (an image, image.load), as the graph LBBV walks: its
+-- statements are nodes { op, st (the statement), next (the node after it), and for an `if` cond, t and e
+-- (its arms) }. Node HEADER is the dispatch point: the node to run is the one at `address[ip]`. For each
+-- instruction, `locals` says how many locals its function has and `depth` how deep its frame is.
 vm.HEADER = 0
-function vm.instantiate(functions, order)
-  local nodes, address = {}, {}
+function vm.instantiate(image)
+  local nodes, address, locals, depth, arity = {}, {}, {}, {}, {}
+  for name, ip in pairs(image.entry) do arity[ip] = image.params[name] end
   local function flatten(list, cont, loops)
     for i = #list, 1, -1 do
       local st = list[i]
@@ -195,21 +262,36 @@ function vm.instantiate(functions, order)
     end
     return cont
   end
-  for _, name in ipairs(order) do flatten(vm.INTERP(functions[name]), nil, {}) end
-  return { nodes = nodes, address = address }
+  local function mark(list, n)
+    for _, i in ipairs(list) do
+      if i.ip then locals[i.ip] = n end
+      if i[1] == "if" then mark(i[2], n); mark(i[3], n)
+      elseif i[1] == "loop" or i[1] == "block" then mark(i[2], n) end
+    end
+  end
+  for _, name in ipairs(image.order) do
+    local code, n = image.functions[name], image.locals[name]
+    mark(code, n)
+    flatten(vm.INTERP(code, { locals = n, params = image.params[name], arity = arity, depth = depth }), nil, {})
+  end
+  return { nodes = nodes, address = address, locals = locals, depth = depth }
 end
 
--- Room on the stacks: a unit that reaches memory past its frame or above M first makes sure it
+-- Room on the stacks: a unit that reaches memory above M or F, or moves them up, first makes sure it
 -- exists (`ensure`).
 function vm.make_room(list)
   local need = {}
   local function reach(l)
+    if l[1] == "bump" and type(l[3]) == "number" and l[3] > 0 then
+      local r = l[2]
+      need[r] = math.max(need[r] or 0, l[3])
+    end
     for _, x in ipairs(l) do
       if type(x) == "table" then reach(x)
       else
         local b, o = cell_of(x)
         if b == "S" and o >= 0 then need.M = math.max(need.M or 0, o + 1)
-        elseif b == "L" and o > NLOC then need.F = math.max(need.F or 0, o + 1) end
+        elseif b == "R" and o >= 0 then need.F = math.max(need.F or 0, o + 1) end
       end
     end
   end

@@ -21,7 +21,7 @@ local F = alu.float
 local function jit(prog, input, fuse, order)
   order = order or { "main" }
   local loaded = image.load(image.encode(image.compile(prog, order), order))
-  local program = vm.instantiate(loaded.functions, loaded.order)
+  local program = vm.instantiate(loaded)
   program.live = image.liveness(loaded.code)
   -- a cycle is fused at once, so that small inputs exercise fusion too
   local J = lbbv.new(program, backend(vm.W, #hir.symbol_names(), input), { fuse = fuse, hot = 1 })
@@ -212,7 +212,7 @@ for _, op in ipairs(OPS) do
       local input = { a, b, 0 }
       local ok, got = pcall(function()
         local loaded = image.load(bytes)
-        local program = vm.instantiate(loaded.functions, loaded.order)
+        local program = vm.instantiate(loaded)
         program.live = image.liveness(loaded.code)
         local J = lbbv.new(program, backend(vm.W, #hir.symbol_names(), input), { fuse = false })
         return lbbv.run(J, loaded.entry.main, input)

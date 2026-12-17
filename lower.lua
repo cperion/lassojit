@@ -289,7 +289,7 @@ local function lower(body, slot, exit_live)
       elseif op == "kget" then ins = put(op, st[3])
       elseif op == "fref" then put("push", st[3]).symbol = true
       elseif op == "call" then put(op, st[3]).symbol = true
-      elseif op == "calli" then put(op)
+      elseif op == "calli" then put(op, #st[4])          -- its argument count
       elseif op == "tail" then put(op, st[2]).symbol = true
       elseif op ~= "const" and op ~= "mov" then ins = put(op) end
       -- An operation whose result goes into a variable writes it there (`to`).

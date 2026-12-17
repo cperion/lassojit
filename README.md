@@ -4,7 +4,7 @@ A small, complete implementation of [`docs/JIT.md`](docs/JIT.md): one
 partial evaluator, lazy basic block versioning over the interpreter's blocks, fusion of version cycles,
 and copy-and-patch native code.
 
-Linux x86-64, GCC, objdump, pkg-config, Lua 5.4 and its development headers.
+Linux x86-64, Clang (for `preserve_none`), objdump, pkg-config, Lua 5.4 and its development headers.
 
 ```sh
 lua lassojit.lua                         # every example, fusion off and on, checked against the reference
@@ -17,7 +17,7 @@ lua test.lua                             # regression tests against the referenc
 make -j                                  # build the native backend, the bundle and the executable
 ```
 
-The first run builds the native backend with your GCC (`native/build.lua`) into `build/`, and
+The first run builds the native backend with your Clang (`native/build.lua`) into `build/`, and
 rebuilds it only when its sources change. `CC`, `OBJDUMP` and `LUA_PC` (the Lua pkg-config module, e.g. `lua5.4`) choose the tools. Use the same Lua version to build and run.
 
 
@@ -26,7 +26,7 @@ rebuilds it only when its sources change. `CC`, `OBJDUMP` and `LUA_PC` (the Lua 
 `bundle.lua` (run by `make`) writes lassojit in one piece, two ways. Both take the same commands.
 
 - `build/lassojit.lua` (`lua bundle.lua [output]`): every module and the C sources in one
-  Lua file. Copy it anywhere with Lua 5.4; its first run builds the native backend with the user's GCC
+  Lua file. Copy it anywhere with Lua 5.4; its first run builds the native backend with the user's Clang
   into `~/.cache/lassojit/<hash>/`.
 - `build/lassojit` (`lua bundle.lua --exe [output]`): an executable. Lua, the native
   runtime (`native/main.c`, `native/native.c`) and the stencils are built in; it only needs the Lua
@@ -48,10 +48,10 @@ The modules follow the pipeline. Each starts with what it does and the section o
 | `lisp.lua` | lassolisp: a small Lisp read and compiled to HIR; programs in `lisp/`. |
 | `hir.lua` | The HIR: a minimal set of statements, one meaning per operation, run-time values, shapes. |
 | `expand.lua` | The library: arrays, tables, `+` with its metatable hook and `%` with its guards, written once in HIR over the primitives. |
-| `memory.lua` | The names of the memory cells PE tracks (frame, stack, fresh object words, places). |
+| `memory.lua` | The names of the memory cells PE tracks (data and return stack, fresh object words, places). |
 | `alu.lua` | The guest's numbers: 63-bit ints, doubles, and what each primitive does with them. |
 | `reference.lua` | The concrete binding: a plain interpreter. Every result is checked against it. |
-| `vm.lua` | The stack VM: registers, frames, the cache ring, and `INTERP`, the VM written in HIR. |
+| `vm.lua` | The stack VM: two stacks (values, return addresses), the cache ring, and `INTERP`, the VM written in HIR. |
 | `pe.lua` | The partial evaluator: values and locations, knowledge, memory, materialization. |
 | `lower.lua` | HIR to LIR: liveness and stack scheduling. |
 | `image.lua` | Compiling a program into its bytecode image, and loading it back. |
@@ -76,11 +76,12 @@ after that runs from the image: varint operands, structure as `if`/`else`/`end` 
 
 `native/build.lua` runs the steps below; `native/files.lua` says from which sources and where, and
 `native/runtime.lua` loads what they built (the executable has both linked in).
-`native/generate.lua` emits C functions with the System V integer argument sequence
-`S, F, M, r0, r1, r2` (`rdi, rsi, rdx, rcx, r8, r9`): the state, the running
-frame, the top of the data stack and the registers. An operand is a register,
-a frame cell (`F`-relative), a data stack cell (`M`-relative) or a global cell
-(`S`-relative). `native/extract.lua` reads the ELF relocations and, with instruction
+`native/generate.lua` emits C functions with Clang's `preserve_none` convention and the argument
+sequence `S, F, M, r0 .. r8` (`r12-r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax`) and `f0 .. f7`
+(`xmm0-7`): the state, the return stack, the top of the data stack, the registers and the float
+registers. An operand is a register, a return stack cell (`F`-relative), a data stack cell
+(`M`-relative) or a global cell (`S`-relative); a float operand is a float register. The stencils are
+split into one part per processor ($JOBS), compiled and disassembled in parallel. `native/extract.lua` reads the ELF relocations and, with instruction
 boundaries from `objdump`, lays each stencil out so the common path falls
 through: branches to a `jmp NEXT/TARGET` trampoline go straight to the
 continuation, `jcc L; jmp K; L:` becomes `j!cc K`, and the trailing `NEXT` jump
@@ -88,13 +89,15 @@ is removed. Set `OBJDUMP` to use another objdump.
 To inspect an unpatched register addition (`r0 = r1 + r2`):
 
 ```sh
-objdump -dr -j .text.st_add012 build/stencils.o
+for o in build/stencils*.o; do objdump -dr -j .text.st_add012 $o 2>/dev/null; done
 ```
 
-`native/backend.lua` maps `r0..r2` to argument positions, cells `L<k>` and `S<j>` to
+`native/backend.lua` maps `r0..r8` to argument positions, cells `R<k>` and `S<j>` to
 `F+k` and `M+j`, and residual temporaries and constants to global cells. `F` and
-`M` only move at the end of a unit (`bump`); a unit that reaches past its frame or
-above `M` first makes room (`ensure`). All code goes into one code arena per run: main code
+`M` only move at the end of a unit (`bump`); a unit that reaches or moves past the top of a stack
+first makes room (`ensure`). Arithmetic and comparisons on proven numbers, one of them a float, run
+on the float registers: a value keeps an unboxed copy there until something reads it as a word, or
+control joins or leaves straight-line code. All code goes into one code arena per run: main code
 from its start, arithmetic slow paths and exit stubs in a cold half. A static exit is a `jmp` to a
 stub that returns to Lua; the first time it is taken, its target is compiled and the `jmp` patched
 to it, or, when that `jmp` is the last code compiled, the target is compiled over it and the

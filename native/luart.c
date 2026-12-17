@@ -94,5 +94,7 @@ int luaopen_native(lua_State *L) {
     luaL_checkversion(L);
     luaL_newmetatable(L, RUN); lua_pushcfunction(L, release_run); lua_setfield(L, -2, "__gc"); lua_pop(L, 1);
     static const luaL_Reg api[] = { {"new", new_run}, {"slot", slot}, {"write", write_code}, {"enter", enter}, {NULL, NULL} };
-    luaL_newlib(L, api); return 1;
+    luaL_newlib(L, api);
+    lua_pushinteger(L, NREGS); lua_setfield(L, -2, "nregs");    // the size of the register bank
+    return 1;
 }

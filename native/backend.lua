@@ -22,10 +22,17 @@
 --   backend.enter(offset)         runs from `offset` to the next exit: its id and value
 local hir = require "hir"
 local alu = require "alu"
+local vm = require "vm"
+
+local NFREGS = 8                                 -- float registers: native/abi.h, native/generate.lua
 
 return function(dump)
 local native = require "native.runtime"          -- the C runtime and the stencils
 local stencils = native.stencils
+assert(native.nregs == vm.NREGS and stencils["mov" .. (vm.NREGS - 1) .. "0"],
+       "the native register bank (abi.h, generate.lua) is not vm.NREGS")
+assert(stencils["fadd" .. (NFREGS - 1) .. "00"] and not stencils["fadd" .. NFREGS .. "00"],
+       "the native float registers (abi.h, generate.lua) are not NFREGS")
 
 -- The code arena: one mapping, so that every jump fits a rel32. Main code grows from its start, cold
 -- code (slow paths and the stubs of exits not linked yet) from its middle, out of the way of main code.
@@ -64,13 +71,13 @@ return function(frame, fields, args)
     local labels, bound = {}, {}
     for i in ipairs(bodies) do labels[i] = {} end
     local slots, used = names and names.slots or {}, names and names.used or 0
-    -- A cell of the frame or of the data stack is addressed from F or M; literals and residual
+    -- A cell of the return stack or of the data stack is addressed from F or M; literals and residual
     -- temporaries are global cells.
     local function operand(x)
       if alu.is(x) then return "g", literal(x) end
-      local reg = x:match("^r([0-2])$")
+      local reg = x:match("^r(%d)$") or x:match("^xmm(%d)$")
       if reg then return reg end
-      local loc = x:match("^L(%-?%d+)$")
+      local loc = x:match("^R(%-?%d+)$")
       if loc then return "m", tonumber(loc) * 8 end
       local cell = x:match("^S(%-?%d+)$")
       if cell then return "s", tonumber(cell) * 8 end
@@ -130,6 +137,98 @@ return function(frame, fields, args)
       local f = st.inputs and st.inputs[x]
       return f ~= nil and f.tag == hir.INT
     end
+
+    -- Unboxed floats. Arithmetic and comparisons on proven numbers, one of them a float, run on float
+    -- registers xmm0 .. xmm7. A word location may have a shadow there: its value as a double, read by
+    -- the next float operation without converting it again. A dirty shadow is newer than its word: the
+    -- word is written (boxed) only when something reads it as a word, and at every point control joins or
+    -- leaves straight-line code, where all shadows are forgotten. So no unit ever starts or ends with one.
+    local shadow, dirty, owner, turn = {}, {}, {}, 0   -- location -> register; register -> location
+    local function box(loc)
+      if dirty[loc] then emit("box", loc, "xmm" .. shadow[loc]); dirty[loc] = nil end
+    end
+    local function forget(loc)
+      local k = shadow[loc]
+      if k then shadow[loc], dirty[loc], owner[k] = nil, nil, nil end
+    end
+    local function settle()                      -- every word written, every shadow forgotten
+      local locs = {}
+      for loc in pairs(shadow) do locs[#locs + 1] = loc end
+      table.sort(locs)
+      for _, loc in ipairs(locs) do box(loc); forget(loc) end
+    end
+    local function free_register(busy)
+      for k = 0, NFREGS - 1 do if not owner[k] and not busy[k] then return k end end
+      for _ = 1, NFREGS do                       -- else the next one in turn
+        local k = turn
+        turn = (turn + 1) % NFREGS
+        if not busy[k] then
+          local loc = owner[k]
+          if loc ~= true then box(loc); forget(loc) end
+          owner[k] = nil
+          return k
+        end
+      end
+      error("no float register left")
+    end
+    -- The float register holding operand x as a double.
+    local function fvalue(x, busy)
+      if not alu.is(x) and shadow[x] then return shadow[x] end
+      local k = free_register(busy)
+      emit("unbox", "xmm" .. k, x)
+      if alu.is(x) then owner[k] = true          -- a constant: free again after the operation
+      else shadow[x], owner[k] = k, x end
+      return k
+    end
+    local function number(st, x)
+      if alu.is(x) then return alu.kind(x) ~= nil end
+      if shadow[x] then return true end
+      local f = st.inputs and st.inputs[x]
+      return f ~= nil and (f.tag == hir.INT or f.tag == hir.FLOAT)
+    end
+    local function float(st, x)
+      if alu.is(x) then return alu.kind(x) == "float" end
+      local f = st.inputs and st.inputs[x]
+      return f ~= nil and f.tag == hir.FLOAT
+    end
+    local FLOAT_OP = { add = true, sub = true, mul = true, div = true, lt = true, le = true, eq = true, ne = true }
+    local CMP = { lt = true, le = true, eq = true, ne = true }
+    local function floaty(st)
+      local p, a, b = st[2], st[4], st[5]
+      return st[1] == "bin" and FLOAT_OP[p] and number(st, a) and number(st, b)
+         and (p == "div" or float(st, a) or float(st, b))
+    end
+    local function float_op(st)
+      local p, d, a, b = st[2], st[3], st[4], st[5]
+      local busy = {}
+      local ka = fvalue(a, busy); busy[ka] = true
+      local kb = fvalue(b, busy); busy[kb] = true
+      if CMP[p] then
+        emit("f" .. p, d, "xmm" .. ka, "xmm" .. kb)
+        forget(d)
+      else
+        local kd = shadow[d]
+        if not kd then kd = free_register(busy) end
+        emit("f" .. p, "xmm" .. kd, "xmm" .. ka, "xmm" .. kb)
+        forget(d)
+        shadow[d], dirty[d], owner[kd] = kd, true, d
+      end
+      for k = 0, NFREGS - 1 do if owner[k] == true then owner[k] = nil end end
+    end
+    -- What a word statement reads and writes, by name.
+    local function reads_writes(st)
+      local op = st[1]
+      if op == "bin" then return { st[4], st[5] }, st[3] end
+      if op == "mov" or op == "const" or op == "tag" or op == "alloc" then return { st[3] }, st[2] end
+      if op == "load" then return { st[3], st[4] }, st[2] end
+      if op == "store" then return { st[2], st[3], st[4] }, nil end
+      return {}, nil
+    end
+    local function word_op(st)
+      local r, w = reads_writes(st)
+      for _, x in ipairs(r) do if type(x) == "string" then box(x) end end
+      return w
+    end
     -- An arm that goes straight to a site: plain moves, then a static exit to another unit.
     local STRAIGHT = { mov = true, const = true, bump = true, ensure = true, alloc = true, store = true }
     local function straight(arm)
@@ -144,6 +243,7 @@ return function(frame, fields, args)
     -- to sites, keeps one arm inline, last, so that its target can be compiled where its jump is, and
     -- the other aside in cold code: the then arm, or the else arm once flipped (backend.flip).
     local function branch(st)
+      settle()
       local test = int(st, st[2]) and "branchi" or "branch"
       if out == main and straight(st[3]) and straight(st[4]) then
         local inline, aside = st[3], st[4]
@@ -159,32 +259,40 @@ return function(frame, fields, args)
       end
       local other, join = {}, {}
       emit(test, nil, st[2], nil, nil, other)
-      local yes = gen(st[3]); if not yes then jump(join) end
-      bind(other); local no = gen(st[4]); bind(join)
+      local yes = gen(st[3]); if not yes then settle(); jump(join) end
+      bind(other); local no = gen(st[4]); settle(); bind(join)
       return yes and no
     end
     gen = function(body)
       for _, st in ipairs(body) do
         local op = st[1]
-        if op == "bin" then emit(st[2], st[3], st[4], st[5])
-        elseif op == "mov" or op == "const" then emit("mov", st[2], st[3])
-        elseif op == "tag" or op == "alloc" or op == "load" or op == "store" then
-          emit(op, st[2], st[3], st[4])
-        elseif op == "bump" or op == "ensure" then emit(op .. st[2], nil, nil, nil, st[3] * 8)
+        if op == "bin" and floaty(st) then float_op(st)
+        elseif op == "bin" or op == "mov" or op == "const" or op == "tag" or op == "alloc" or op == "load"
+               or op == "store" then
+          local w = word_op(st)
+          if op == "bin" then emit(st[2], st[3], st[4], st[5])
+          elseif op == "mov" or op == "const" then emit("mov", st[2], st[3])
+          else emit(op, st[2], st[3], st[4]) end
+          if w then forget(w) end
+        elseif op == "bump" or op == "ensure" then settle(); emit(op .. st[2], nil, nil, nil, st[3] * 8)
         elseif op == "if" then
           if branch(st) then return true end
         elseif op == "loop" or op == "block" then
+          settle()
           local scope = { head = {}, after = {} }
           loops[#loops+1] = scope; bind(scope.head)
           local terminal = gen(st[2])
+          settle()
           if not terminal and op == "loop" then jump(scope.head) end
           bind(scope.after); loops[#loops] = nil
           if (terminal or op == "loop") and not scope.broken then return true end
         elseif op == "cont" or op == "break" then
+          settle()
           local scope = assert(loops[#loops-st[2]])
           if op == "break" then scope.broken = true; jump(scope.after) else jump(scope.head) end
           return true
         elseif op == "exit" then
+          settle()
           local index = destinations[st[2]]
           if index then jump(labels[index])
           elseif st[3] ~= nil then emit("exit", nil, st[3], nil, exit_id(st[2]))
@@ -196,7 +304,7 @@ return function(frame, fields, args)
             last_site = id
           end
           return true
-        elseif op == "halt" then emit("exit", nil, st[2], nil, 0); return true
+        elseif op == "halt" then settle(); emit("exit", nil, st[2], nil, 0); return true
         else error("no stencil for " .. op) end
       end
       return false

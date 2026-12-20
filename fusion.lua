@@ -33,33 +33,32 @@ local function dispatch(keys, value, hit, miss)
   return from(1)
 end
 
--- Residuals read the incoming ring by register name. Only the VM projection
--- has an operand stack (above the cells named by the composed body).
-local function member_state(ctx, entry, base)
-  local S = context.enter(ctx, base == nil)
+-- Composed residuals consume the entry bank by name. Only the second
+-- projection needs evaluation slots above the cells named by the unit.
+local function member_state(ctx, entry, base, slot)
+  local S = context.enter(ctx)
   S.stack_base = base or 0
   if base then S.env.M = { base = "M", offset = base } end
   for _, r in ipairs(entry) do
-    if S.holder[r] then S.env[r] = { id = S.holder[r] } else pe.bind(S, r) end
+    S.env[slot(r)] = { id = assert(S.holder[r]) }
   end
-  for j = 1, ctx.cached do S.env["S" .. -j] = nil end
+  for s in pairs(ctx.map) do S.env[s] = nil end
   return S
 end
 
--- A cell name from the entry of an inlined residual, named from the label's entry instead: `dm` and
--- `df` are how far M and F moved on the way.
-local function renamed(x, dm, df)
-  local b, o = cell_of(x)
-  if b == "S" then return "S" .. (o + dm) elseif b == "R" then return "R" .. (o + df) end
+-- Name an inlined cell from the label's fp rather than its member's.
+local function renamed(x, dm)
+  local _, o = cell_of(x)
+  if o then return "S" .. (o + dm) end
   return x
 end
 -- The operands of a statement that are not names: shape tables, C names and types, texts.
 local NOT_NAMES = { kget = { [3] = true }, ffi = { [3] = true, [4] = true }, cstr = { [3] = true },
                     cload = { [3] = true }, cstore = { [2] = true } }
-local function renamed_set(set, dm, df)
+local function renamed_set(set, dm)
   if not set then return nil end
   local out = {}
-  for x, v in pairs(set) do out[renamed(x, dm, df)] = v end
+  for x, v in pairs(set) do out[renamed(x, dm)] = v end
   return out
 end
 
@@ -83,21 +82,21 @@ local function fuse(J, component)
     if i == 1 or into[e] ~= 1 then labels[#labels + 1] = e; index[e] = #labels end
   end
   local exits, destinations, bodies = {}, {}, {}
+  local function identity(s) return s end
   -- Between projections, cells are in memory but virtual objects stay virtual.
   -- Their register names are ordinary HIR variables read by the exit.
-  local function boundary(id, placing)
+  local function boundary(id, slot)
     local c = exits[id].ctx
-    local ring = vm.ring(c.cached)
     return { live = live[c.ip], frame = c.frame, locals = J.program.locals[c.ip],
-             from = { map = placing and {} or ring, refs = c.refs, objects = c.objects },
-             map = placing and ring or {}, objects = c, program = J.program }
+             from = { map = slot and {} or c.map, refs = c.refs, objects = c.objects, slot = slot or identity },
+             map = slot and c.map or {}, objects = c, program = J.program }
   end
 
   -- The composed body: a residual, its exits rewritten against the region, its cells named from the
   -- label's entry. An edge to a label is a transfer; to another member, that member's residual.
   local placed = {}
   local compose
-  local function transfer(e, dm, df)
+  local function transfer(e, dm)
     if index[e] then
       local id = #exits + 1
       exits[id] = { ctx = e.version.ctx }
@@ -106,12 +105,12 @@ local function fuse(J, component)
     end
     assert(not placed[e], "a member inlined twice")
     placed[e] = true
-    return compose(e.version, e.version.residual, dm, df)
+    return compose(e.version, e.version.residual, dm)
   end
   -- The code for a version's exit `x` carrying `value`: a transfer when it goes to a member, a dispatch
   -- over the members a dynamic exit has gone to, the original exit otherwise.
-  local function route(x, value, dm, df)
-    if x.link and member[x.link] then return transfer(x.link, dm, df) end
+  local function route(x, value, dm)
+    if x.link and member[x.link] then return transfer(x.link, dm) end
     exits[#exits + 1] = x
     local miss = { { "exit", #exits, value } }
     if not x.links then return miss end
@@ -120,36 +119,37 @@ local function fuse(J, component)
       if member[e] then keys[#keys + 1] = key end
     end
     if #keys == 0 then return miss end
-    return dispatch(keys, value, function(key) return transfer(x.links[key], dm, df) end, miss)
+    return dispatch(keys, value, function(key) return transfer(x.links[key], dm) end, miss)
   end
-  compose = function(v, list, dm, df)
+  compose = function(v, list, dm)
     local out = {}
     for _, st in ipairs(list) do
       local op = st[1]
       if op == "exit" then
-        local value = st[3] ~= nil and renamed(st[3], dm, df) or nil
-        for _, n in ipairs(route(v.exits[st[2]], value, dm, df)) do out[#out + 1] = n end
+        local value = st[3] ~= nil and renamed(st[3], dm) or nil
+        for _, n in ipairs(route(v.exits[st[2]], value, dm)) do out[#out + 1] = n end
       elseif op == "if" then
-        out[#out + 1] = { op, renamed(st[2], dm, df), compose(v, st[3], dm, df), compose(v, st[4], dm, df),
-                          after = renamed_set(st.after, dm, df), inputs = renamed_set(st.inputs, dm, df) }
+        out[#out + 1] = { op, renamed(st[2], dm), compose(v, st[3], dm), compose(v, st[4], dm),
+                          after = renamed_set(st.after, dm), inputs = renamed_set(st.inputs, dm) }
       elseif op == "loop" or op == "block" then
-        out[#out + 1] = { op, compose(v, st[2], dm, df), live = renamed_set(st.live, dm, df),
-                          after = renamed_set(st.after, dm, df) }
+        out[#out + 1] = { op, compose(v, st[2], dm), live = renamed_set(st.live, dm),
+                          after = renamed_set(st.after, dm) }
       else
         local c, skip = {}, NOT_NAMES[op] or {}
         for k, x in pairs(st) do
-          if type(k) == "number" and k > 1 and not skip[k] and type(x) == "string" then c[k] = renamed(x, dm, df)
+          if type(k) == "number" and k > 1 and not skip[k] and type(x) == "string" then c[k] = renamed(x, dm)
           else c[k] = x end
         end
-        c.inputs = renamed_set(st.inputs, dm, df)
+        -- The destination is a binding, not a physical constraint. Reusing
+        -- it must not evict the last copy of an earlier load before lowering.
+        if hir.defs(st)[1] then c.home = hir.temp() end
+        c.inputs = renamed_set(st.inputs, dm)
         if st.ends then
           c.ends = {}
-          for i, x in ipairs(st.ends) do c.ends[i] = renamed(x, dm, df) end
+          for i, x in ipairs(st.ends) do c.ends[i] = renamed(x, dm) end
         end
-        c.live, c.after = renamed_set(st.live, dm, df), renamed_set(st.after, dm, df)
-        if op == "bump" then                      -- M or F moves: what follows counts from there
-          if st[2] == "M" then dm = dm + st[3] else df = df + st[3] end
-        end
+        c.live, c.after = renamed_set(st.live, dm), renamed_set(st.after, dm)
+        if op == "bump" then dm = dm + st[3] end
         out[#out + 1] = c
       end
     end
@@ -159,18 +159,18 @@ local function fuse(J, component)
   for i, e in ipairs(labels) do
     local v = e.version
     placed[e] = true
-    local in_memory = context.exits(function(id) return boundary(id, false) end)
-    -- The label's incoming registers: stack cache and virtual words.
+    local reads = {}
+    local in_memory = context.exits(boundary, reads)
     local held = {}
-    for j = 1, v.ctx.cached do held[j] = vm.REGS[j] end
+    for _, r in pairs(v.ctx.map) do held[#held + 1] = r end
     for _, o in ipairs(v.ctx.objects) do for _, w in pairs(o.words) do if w.reg then held[#held + 1] = w.reg end end end
     table.sort(held)
-    local residual = pe.unit(member_state(v.ctx, held), compose(v, v.residual, 0, 0), in_memory)
-    -- Relowered, the residual is a program again. Its cells and registers keep their names; its other
-    -- variables must not meet INTERP's own. Its operand stack starts above the stack cells it names.
+    local residual = pe.unit(member_state(v.ctx, held, nil, identity), compose(v, v.residual, 0), in_memory)
+    -- Only frame cells retain their identity. All intermediate register
+    -- names become ordinary variables for the next allocation.
     local names, cells = {}, {}
     local function slot(s)
-      if cell_of(s) or s:match("^r%d+$") or vm.is_freg(s) then return s end
+      if cell_of(s) then return s end
       names[s] = names[s] or hir.temp()
       return names[s]
     end
@@ -189,16 +189,18 @@ local function fuse(J, component)
     end
     scan(residual)
     local function exit_live(id, vars)
-      for s in pairs(cells) do vars[s] = true end
+      local live_at = reads[id]
+      for s in pairs(cells) do if live_at(s) then vars[s] = true end end
       for _, o in ipairs(exits[id].ctx.objects) do
         for _, w in pairs(o.words) do if w.reg then vars[w.reg] = true end end
       end
     end
-    local lir, inputs = lower(residual, slot, exit_live)
-    local cached = {}
-    for _, r in ipairs(held) do if inputs[r] then cached[#cached + 1] = r end end
-    local to_targets = context.exits(function(id) return boundary(id, true) end)
-    bodies[i] = vm.make_room(pe.unit(member_state(v.ctx, cached, base), vm.INTERP(lir), to_targets))
+    local lir, inputs = lower.code(residual, slot, exit_live)
+    local entry = {}
+    for _, r in ipairs(held) do if inputs[r] then entry[#entry + 1] = r end end
+    local S = member_state(v.ctx, entry, base, slot)
+    local to_targets = context.exits(function(id) return boundary(id, slot) end)
+    bodies[i] = vm.make_room(pe.unit(S, vm.INTERP(lir), to_targets))
   end
   for _, e in ipairs(members) do assert(placed[e], "a member of the region is not in its code") end
   J.stats.fusions = J.stats.fusions + 1
@@ -207,17 +209,10 @@ local function fuse(J, component)
     for i, e in ipairs(labels) do ids[i] = e.version.uid end
     print(("-- fusion #%d: SCC of %d versions, labels [%s]"):format(J.stats.fusions, #members, table.concat(ids, ", ")))
   end
-  -- Each label's entry from outside.
-  local n = #labels
-  for i, e in ipairs(labels) do
-    exits[#exits + 1] = { ctx = e.version.ctx }
-    destinations[#exits] = i
-    bodies[n + i] = { { "exit", #exits } }
-  end
   -- Every label is entered at its new entry, by the run loop and by the jumps already linked to it. An
   -- inlined member keeps its own code for entries from outside the region.
   local entries = J.compile(bodies, destinations, exits)
-  for i, e in ipairs(labels) do J.move(e, entries[n + i]) end
+  for i, e in ipairs(labels) do J.move(e, entries[i]) end
 end
 
 -- A newly reached entry. The graph is the history of one walk, so its condensation is exactly the

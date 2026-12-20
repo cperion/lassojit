@@ -130,16 +130,15 @@ All precise:
 
 - the data stack, from its base to `M`: every word with `PTR_TAG` is a root;
 - the registers live at the safepoint (§2.2);
-- the global cells the backend uses as scratch (`S`-relative), which may hold pointers;
+- the backend's PC-relative scratch cells, which may hold pointers;
 - the live parts of the scope stacks (§3).
 
-The return stack holds only return addresses, and shapes are compile-time tables (heap words hold shape
-numbers): nothing there to scan.
+Saved return IPs in frames and shape numbers in objects are tagged integers, not pointers.
 
 ### 2.2 Safepoint and the live-register mask
 
 Only allocation collects, and allocation is a call of the runtime from a stencil (`alloc`). At that
-call, `r0 .. r8` hold values only some of which are live; a dead register may hold a stale pointer into
+call, only some of `r0 .. r7` and `t0 .. t2` are live; a dead register may hold a stale pointer into
 memory swept since, so the registers cannot all be roots.
 
 PE knows, at every statement it emits, which locations hold values still needed. The `alloc` statement

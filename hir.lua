@@ -190,6 +190,6 @@ end
 
 -- A fresh variable name.
 local ntemps = 0
-function hir.temp() ntemps = ntemps + 1; return "t" .. ntemps end
+function hir.temp() ntemps = ntemps + 1; return "tmp" .. ntemps end
 
 return hir

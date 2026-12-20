@@ -2,12 +2,17 @@
 -- so the build can split them across compilers. Each function is a complete preserve_none tail-call
 -- function (abi.h). Frame offsets and continuations are undefined symbols, resolved only when copying a
 -- stencil.
-local NREGS, NFREGS = 9, 8                        -- abi.h, vm.lua
+local NREGS, NFREGS = 8, 8
+local temps = { a = "t0", b = "t1", c = "t2" }
 local out = {}
 local function emit(s) out[#out + 1] = s end
 local header = [=[
 #include "abi.h"
 extern Handler NEXT, TARGET;
+extern State *RUNSTATE;
+#define S RUNSTATE
+extern Val *LIMIT;
+extern Val GA[], GB[], GD[];
 extern char A[], B[], D[], ID[];
 #define CELL(base, hole) (*(Val *)((char *)(base) + (uintptr_t)(hole)))
 // Prefer laying out TARGET first, leaving NEXT at the end for extraction.
@@ -15,32 +20,41 @@ extern char A[], B[], D[], ID[];
 #define TAIL __attribute__((musttail)) return
 ]=]
 
--- A word operand is a frame cell (m), a data stack cell (s), a global cell (g) or a register r0 .. r8;
--- a float operand (kind "f") is a float register f0 .. f7, which holds an unboxed double.
-local LOCATIONS = { "m", "s", "g" }
+local LOCATIONS = { "s", "g", "a", "b", "c" }
 for j = 0, NREGS - 1 do LOCATIONS[#LOCATIONS + 1] = tostring(j) end
 local FLOATS = {}
 for j = 0, NFREGS - 1 do FLOATS[#FLOATS + 1] = tostring(j) end
--- `kinds`: for each operand of the signature, "w" (a word, the default) or "f" (a float register).
+-- w: word, f: XMM, d: proven numeric input (XMM, FLOAT bits, or INT).
 local function generate(op, signature, body, kinds)
   local operand = {}
   local function variants(i, suffix)
     if i > #signature then
       local code = body(unpack(operand))
+      if not code then return end
       emit(("VM_CC uintptr_t st_%s%s(PARAMS) { %s }"):format(op, suffix, code))
       return
     end
     local hole = signature:sub(i, i)
-    if kinds and kinds:sub(i, i) == "f" then
+    local kind = kinds and kinds:sub(i, i)
+    if kind == "f" or kind == "d" then
       for _, loc in ipairs(FLOATS) do
         operand[i] = "f" .. loc
-        variants(i + 1, suffix .. loc)
+        variants(i + 1, suffix .. (kind == "d" and "x" or "") .. loc)
       end
-      return
+      if kind == "f" then return end
     end
     for _, loc in ipairs(LOCATIONS) do
-      operand[i] = loc == "m" and ("CELL(F," .. hole .. ")") or loc == "s" and ("CELL(M," .. hole .. ")")
-                   or loc == "g" and ("CELL(S," .. hole .. ")") or ("r" .. loc)
+      local value = loc == "s" and ("CELL(fp," .. hole .. ")")
+                    or loc == "g" and ("G" .. hole .. "[0]") or temps[loc] or ("r" .. loc)
+      if kind == "d" then
+        -- Two INT operands use word arithmetic, except for division.
+        if i == 2 or suffix:sub(-2, -2) ~= "i" or op:sub(-3) == "div" then
+          operand[i] = "(double)int_value(" .. value .. ")"
+          variants(i + 1, suffix .. "i" .. loc)
+        end
+        value = "double_value(" .. value .. ")"
+      end
+      operand[i] = value
       variants(i + 1, suffix .. loc)
     end
   end
@@ -55,6 +69,11 @@ step("alloc", "DA", function(d,a) return d.."=S->alloc(S,"..a..");" end)
 -- HIR checks the object and index before access (expand.lua).
 step("load", "DAB", function(d,a,b) return d.."=payload(box("..a.."))[int_value("..b..")];" end)
 step("store", "DAB", function(d,a,b) return "payload(box("..d.."))[int_value("..a..")]="..b..";" end)
+-- Fixed fields, including header words, use a patched byte displacement.
+local function field(o) return "CELL(payload(box("..o..")),ID)" end
+step("field", "DA", function(d,a) return d.."="..field(a)..";" end)
+step("put", "AB", function(a,b) return field(a).."="..b..";" end)
+step("putf", "AB", function(a,b) return field(a).."=mkdouble("..b..");" end, "wf")
 
 -- Arithmetic on two ints, which the library proved them (expand.lua). A result that is not an INT is
 -- the exact one as a double (+ -; * is the nearest): `__builtin_*_overflow` says when. % is floored,
@@ -63,6 +82,27 @@ step("store", "DAB", function(d,a,b) return "payload(box("..d.."))[int_value("..
 local cmp = { lt="<", le="<=", eq="==", ne="!=" }
 local float = { add="+", sub="-", mul="*", div="/" }
 local HEAD = "int32_t x=int_value(%s), y=int_value(%s); "
+-- A comparison consumed only by control goes directly from flags to a
+-- continuation. Both senses are needed when the linker flips a tail.
+local function transfer(cond, sense)
+  if sense == "" then cond = "!("..cond..")" end
+  return "if (TARGET_FIRST("..cond..")) { TAIL TARGET(ARGS); } TAIL NEXT(ARGS);"
+end
+for _, sense in ipairs { "", "t" } do
+  generate("branchint"..sense, "A", function(a) return transfer("is_int("..a..")", sense) end)
+  generate("branchfloat"..sense, "A", function(a) return transfer("is_double("..a..")", sense) end)
+  generate("branchnonneg"..sense, "A", function(a) return transfer("int_value("..a..")>=0", sense) end)
+end
+for p, o in pairs(cmp) do
+  for _, sense in ipairs { "", "t" } do
+    generate("branchi"..p..sense, "AB", function(a,b)
+      if a == b then return end -- constant comparison: no conditional edge
+      local identity = p == "eq" or p == "ne"
+      local cond = identity and a..o..b or "int_value("..a..")"..o.."int_value("..b..")"
+      return transfer(cond, sense)
+    end)
+  end
+end
 for p, o in pairs(cmp) do
   if p == "eq" or p == "ne" then
     step("i"..p, "DAB", function(d,a,b)
@@ -78,20 +118,23 @@ for p, o in pairs { add = "+", sub = "-", mul = "*" } do
     return (HEAD.."int32_t r; %s=__builtin_%s_overflow(x,y,&r) ? mkdouble((double)x%s(double)y) : mkint(r);"):format(a,b,d,p,o)
   end)
 end
+-- A proven in-range INT result needs no overflow edge.
+step("offset", "DA", function(d,a)
+  return d.."=mkint((int32_t)((uint32_t)"..a.."+(uint32_t)(uintptr_t)ID));"
+end)
 step("imod", "DAB", function(d,a,b)
   return (HEAD.."int32_t r=0; if (y != -1) { r=x%%y; if (r != 0 && (r^y) < 0) r+=y; } %s=mkint(r);"):format(a,b,d)
 end)
 
--- Floats (backend.lua): arithmetic on float registers, comparisons into a word, and the two moves
--- between words and float registers. `unbox` is for a proven number (an INT converts exactly); `box`
--- only makes a NaN the one NaN a word holds.
+-- Each arithmetic stencil accepts XMM, literal, word register or frame
+-- operands directly. Clang owns conversion temporaries, not the VM bank.
 for p, o in pairs(float) do
-  step("f"..p, "DAB", function(d,a,b) return ("%s=%s%s%s;"):format(d,a,o,b) end, "fff")
+  step("f"..p, "DAB", function(d,a,b) return ("%s=%s%s%s;"):format(d,a,o,b) end, "fdd")
+  step("boxed"..p, "DAB", function(d,a,b) return ("%s=mkdouble(%s%s%s);"):format(d,a,o,b) end, "wdd")
 end
 for p, o in pairs(cmp) do
-  step("f"..p, "DAB", function(d,a,b) return ("%s=mkint(%s%s%s);"):format(d,a,o,b) end, "wff")
+  step("f"..p, "DAB", function(d,a,b) return ("%s=mkint(%s%s%s);"):format(d,a,o,b) end, "wdd")
 end
-step("unbox", "DA", function(d,a) return ("{ double v=0; number_of(%s,&v); %s=v; }"):format(a,d) end, "fw")
 -- a word PE proved a FLOAT: its bits are the double
 step("unboxd", "DA", function(d,a) return ("%s=double_value(%s);"):format(d,a) end, "fw")
 step("fmov", "DA", function(d,a) return ("%s=%s;"):format(d,a) end, "ff")
@@ -108,8 +151,8 @@ step("box", "DA", function(d,a) return ("%s=mkdouble(%s);"):format(d,a) end, "wf
 local CTYPES = { { "i8", "int8_t" }, { "u8", "uint8_t" }, { "i16", "int16_t" }, { "u16", "uint16_t" },
   { "i32", "int32_t" }, { "u32", "uint32_t" }, { "i64", "int64_t" }, { "u64", "uint64_t" },
   { "f32", "float" }, { "f64", "double" } }
-local CALL = "int64_t *gi=(int64_t *)&CELL(S,A); double *gd=(double *)&CELL(S,A)+6; "
-  .. "void *fn=(void *)(uintptr_t)integer_of(CELL(S,B)); "
+local CALL = "int64_t *gi=(int64_t *)GA; double *gd=(double *)(GA+6); "
+  .. "void *fn=(void *)(uintptr_t)integer_of(GB[0]); "
 local ADDR = "char *p=(char *)(uintptr_t)integer_of(%s)+(intptr_t)ID; "
 local function boxed(d) return ("%s=mkdouble(r);"):format(d) end
 for _, ct in ipairs(CTYPES) do
@@ -143,15 +186,11 @@ generate("branchi", "A", function(a)
   return "if (__builtin_expect(int_value("..a..") == 0, 0)) { TAIL TARGET(ARGS); } TAIL NEXT(ARGS);"
 end)
 
--- F and M move by a known number of bytes; a stack that must reach further first grows.
-for _, r in ipairs { "F", "M" } do
-  step("bump"..r, "", function() return r.."=(Val *)((char *)"..r.."+(intptr_t)ID);" end)
-  local grow = r == "F" and "frames" or "grow"
-  step("ensure"..r, "", function()
-    return "if ((char *)"..r.."+(intptr_t)ID > (char *)S->"..(r == "F" and "rend" or "mend")..") "
-        ..r.."=S->"..grow.."(S,"..r..",(size_t)(intptr_t)ID);"
-  end)
-end
+-- LIMIT is adjacent to the code, so the fast path doesn't load State.
+step("bumpM", "", function() return "fp=(Val *)((char *)fp+(intptr_t)ID);" end)
+step("ensureM", "", function()
+  return "if ((uintptr_t)fp+(uintptr_t)ID > (uintptr_t)LIMIT) fp=S->grow(S,fp,(size_t)ID);"
+end)
 generate("jump", "", function() return "TAIL TARGET(ARGS);" end)
 generate("branch", "A", function(a)
   return "if (TARGET_FIRST(!truth("..a.."))) { TAIL TARGET(ARGS); } TAIL NEXT(ARGS);"
@@ -167,9 +206,9 @@ end)
 generate("exit", "A", function(a)
   local save = {}
   for j = 0, NREGS - 1 do save[#save + 1] = ("S->r[%d]=r%d;"):format(j, j) end
-  -- float registers are VM state too: cells live there (vm.lua)
+  for j = 0, 2 do save[#save + 1] = ("S->t[%d]=t%d;"):format(j, j) end
   for j = 0, NFREGS - 1 do save[#save + 1] = ("S->f[%d]=f%d;"):format(j, j) end
-  return "S->out="..a.."; S->F=F; S->M=M; "..table.concat(save, " ").." return (uintptr_t)ID;"
+  return "S->out="..a.."; S->fp=fp; "..table.concat(save, " ").." return (uintptr_t)ID;"
 end)
 
 return header, out

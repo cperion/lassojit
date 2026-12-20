@@ -6,7 +6,7 @@
 --
 -- A value is one of:
 --   { const = 3 }                    known: a constant
---   { base = "O1", offset = 2 }      known: an address, `offset` words past a base PE knows (F, M or
+--   { base = "O1", offset = 2 }      known: an address, `offset` words past a base PE knows (M or
 --                                    M0 at the unit's entry, or a fresh object)
 --   { id = 12 }                      unknown, by identity: two locations holding id 12 hold the same
 --
@@ -79,6 +79,7 @@ end
 local function where(S, id)
   local l = S.locations[id]
   for _, r in ipairs(vm.REGS) do if l[r] then return r end end
+  for _, r in ipairs(vm.TEMPS) do if l[r] then return r end end
   for _, r in ipairs(vm.FREGS) do if l[r] then return r end end
   local best
   for x in pairs(l) do if not best or x < best then best = x end end
@@ -365,7 +366,7 @@ function partial.write(S, s, v)
   if v.compute then
     local skip = { [s] = true }
     for _, e in ipairs(S.consumed or {}) do skip[slot_of(S, e)] = true end   -- operands consumed here
-    local h = S.turn and vm.home(S.turn, s, v.kind) or s
+    local h = vm.home(S.home, v.kind) or s
     local st = v.compute(h); annotate(S, st)     -- the operands are read before `h` is overwritten
     clobber(S, h, skip, st)
     S.out[#S.out + 1] = st
@@ -419,7 +420,7 @@ function partial.prim(S, p, a, b)
   elseif ta == FLOAT or tb == FLOAT then kind = FLOAT
   elseif ta == INT and tb == INT and fits(S, p, a, b) then kind = INT end
   local x, y = operand(S, a), operand(S, b)
-  return result(function(h) return { "bin", p, h, x, y } end, { id = id, kind = kind })
+  return result(function(h) return { "bin", p, h, x, y, kind = kind } end, { id = id, kind = kind })
 end
 function partial.kget(S, name, i, j)
   if i.const == nil or (j and j.const == nil) then          -- a shape not promoted yet: left for later
@@ -561,9 +562,9 @@ local function binding(S)
 end
 -- Run one data statement.
 function pe.data(S, st)
-  S.consumed = st.ends
+  S.consumed, S.home = st.ends, st.home
   hir.MEANING[st[1]](binding(S), st)
-  S.consumed = nil
+  S.consumed, S.home = nil, nil
 end
 
 -- Know again the operand kinds a residual statement recorded. "@j" is the j-th value from the top of
@@ -632,7 +633,7 @@ function pe.fork(S)
   return { scope = S.scope, env = copy(S.env), ops = copy(S.ops), learned = copy(S.learned),
            heap = heap, places = copy_rows(S.places), holder = copy(S.holder), locations = copy_rows(S.locations),
            green = copy(S.green),
-           out = {}, turn = S.turn, stack_base = S.stack_base, static = S.static }
+           out = {}, stack_base = S.stack_base, static = S.static }
 end
 local function same(a, b)
   return (a.const ~= nil and a.const == b.const) or (a.id ~= nil and a.id == b.id)

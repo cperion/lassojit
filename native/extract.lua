@@ -130,6 +130,12 @@ local function relayout(name, bytes, holes)
     if not (x.br and not x.br.cc and x.br.to and x.br.to == seq[q+1]) then keep[#keep+1] = x end
   end
   seq = keep
+  -- Clang can end a conditional tail call with jcc NEXT; jmp TARGET.
+  -- Invert it so NEXT is the trailing jump removed during extraction.
+  local x, y = seq[#seq - 1], seq[#seq]
+  if x and x.br and x.br.cc and x.br.ext == "NEXT" and y.br and not y.br.cc and y.br.ext == "TARGET" then
+    x.br.cc, x.br.ext, y.br.ext = bit.bxor(x.br.cc, 1), "TARGET", "NEXT"
+  end
   local pc = 0
   for _, x in ipairs(seq) do
     x.new = pc
@@ -176,7 +182,8 @@ for i = 1, count-1 do
           bytes = bytes:sub(1,pos-1); stripped = stripped + 1
         else keep[#keep+1] = h end
       else
-        assert((key == "ID" or key:match("^[DAB]$")) and (kind == 10 or kind == 11), where)
+        assert((key == "RUNSTATE" or key == "LIMIT" or key:match("^G[DAB]$")) and kind == 2 or
+               (key == "ID" or key:match("^[DAB]$")) and (kind == 10 or kind == 11), where)
         keep[#keep+1] = h
       end
     end

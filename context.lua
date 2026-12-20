@@ -4,7 +4,7 @@
 --   ip       the LIR instruction the block starts at (nil when only known at run time)
 --   frame    how many cells below M belong to the running function's frame: its locals and operands
 --            (nil when only known at run time)
---   cached   number of top stack cells in the VM's register ring
+--   map      live frame names to their block's typed register homes
 --   input    exact dispatch value supplied to the resuming operation, when present
 --   known    proofs over cells, virtual words and the contents of named memory places:
 --            { key = "(lt cS-3 k2)", tree = ..., value = 1 }. A tree is { cell = name },
@@ -18,7 +18,7 @@
 --   refs     cell -> the fresh object it holds (a number into `objects`)
 --   objects  the fresh objects the block follows: { size, words = offset -> word }; a word is
 --            { const = k }, { reg = register }, { cell = name } (that cell's value), or { object = n }
--- Cell names count from F and M at the block's entry. Facts are kept for the cells of the running
+-- Cell names count from the entry fp. Facts are kept for the cells of the running
 -- frame only (or the top NREGS cells when the frame is not known): never for a caller's cells, so a
 -- function's versions do not depend on where it is called from, and a context stays bounded.
 --
@@ -67,7 +67,10 @@ local function tree_key(t, shape)
 end
 local offsets = require("util").sorted_keys
 local function entry_key(c)
-  return c.ip .. ":" .. (c.frame or "") .. ":" .. c.cached .. ":" .. (c.input ~= nil and hir.lit(c.input) or "") .. ":"
+  local bank = {}
+  for _, s in ipairs(offsets(c.map)) do bank[#bank + 1] = s .. "=" .. c.map[s] end
+  return c.ip .. ":" .. (c.frame or "") .. ":" .. table.concat(bank, ",") .. ":"
+      .. (c.input ~= nil and hir.lit(c.input) or "") .. ":"
 end
 
 -- The identity of a context: versions of a block are keyed by it.
@@ -117,13 +120,10 @@ local function rebuild(S, refs, objects, cellname, word)
   end
 end
 
--- Incoming words occupy the same ring whether we interpret VM code or compose residuals.
-function context.enter(c, residual)
-  local map = vm.ring(c.cached)
+function context.enter(c)
+  local map = c.map
   local S = pe.new_state()
-  S.env = { M = { base = "M", offset = 0 }, M0 = { base = "M", offset = 0 },
-            F = { base = "F", offset = 0 } }
-  if not residual then S.turn = c.cached end
+  S.env = { M = { base = "M", offset = 0 }, M0 = { base = "M", offset = 0 } }
   local members = {}
   for x, rep in pairs(c.equal) do members[rep] = members[rep] or { rep }; table.insert(members[rep], x) end
   local function val(name)                       -- a cell's value: one value for all equal cells
@@ -176,10 +176,13 @@ function context.enter(c, residual)
   return S
 end
 
--- Place virtual words in the registers above the stack cache, leaving one result
--- register. A graph touching an escaped object must be materialized together.
-local function place_objects(order, graph, cached, escapes)
-  local nextreg, regs, adjacent = cached + 1, {}, {}
+-- Virtual words use the word homes not occupied by block parameters.
+-- A graph touching an escaped object must be materialized together.
+local function place_objects(order, graph, map, escapes)
+  local nextreg, regs, adjacent = 1, {}, {}
+  local used, bank = {}, {}
+  for _, r in pairs(map) do used[r] = true end
+  for _, r in ipairs(vm.REGS) do if not used[r] then bank[#bank + 1] = r end end
   for _, id in ipairs(order) do adjacent[id], regs[id] = {}, {} end
   for _, id in ipairs(order) do
     local first = nextreg
@@ -188,11 +191,11 @@ local function place_objects(order, graph, cached, escapes)
       if w.object then
         adjacent[id][w.object], adjacent[w.object][id] = true, true
       elseif w.reg then
-        regs[id][off] = vm.REGS[nextreg]
+        regs[id][off] = bank[nextreg]
         nextreg = nextreg + 1
       end
     end
-    if nextreg > NREGS or escapes[id] then escapes[id], nextreg = true, first end
+    if nextreg > #bank + 1 or escapes[id] then escapes[id], nextreg = true, first end
   end
   local function escape(id)
     if not regs[id] then return end
@@ -207,7 +210,7 @@ local VALUE = " value"                           -- the exit's value, held like 
 
 -- At an exit only the target's live state remains, where the target expects it: the cells at their
 -- homes (`map`, by the target's names; chosen here when there is none), the other live cells in memory, the fresh objects
--- it follows with their words in registers, and F and M moved to where the target counts its cells
+-- it follows with their words in registers, and fp moved to where the target counts its cells
 -- from. `target` is { live, frame, locals, map, objects, from }:
 --   frame    the target's frame depth (nil: not known, every cell below M is live), and
 --   locals   how many locals its function has, and
@@ -218,21 +221,24 @@ local VALUE = " value"                           -- the exit's value, held like 
 --   from     where the target's state is on arrival, as a context says it, for residual code that left
 --            it there
 --   program  the program (its depth, locals and live at each ip), to know which callers' cells are dead
--- `value` is one more value the exit carries. Returns the statements moving F and M (the last before
--- the exit), the operand for `value`, and `facts(S, ip [, at])`: the target's context.
+-- `value` is one more value the exit carries. Returns the statements moving fp (the last before
+-- the exit), the operand for `value`, `facts(S, ip [, at])` for the target's context, and
+-- `live(cell)` for the target's implicit reads in the source unit's coordinates.
 function context.leave(S, target, value)
   local live_at, map, from, objects = target.live, target.map, target.from, target.objects
   local frame, locals = target.frame, target.locals
-  local dm, df = S.env.M.offset - (S.stack_base or 0), S.env.F.offset
-  local function here(tc) local b, o = cell_of(tc); return b .. (o + (b == "S" and dm or df)) end
+  local dm = S.env.M.offset - (S.stack_base or 0)
+  local function here(tc) local _, o = cell_of(tc); return "S" .. (o + dm) end
   local function there(c)
     local b, o = cell_of(c)
-    if b == "S" then return "S" .. (o - dm) elseif b == "R" then return "R" .. (o - df) end
+    if b then return "S" .. (o - dm) end
   end
   if from then
     for tc, r in pairs(from.map) do S.env[here(tc)] = pe.read(S, r) end
     rebuild(S, from.refs, from.objects, here, function(w)
-      return w.const ~= nil and { const = w.const } or w.reg and pe.read(S, w.reg) or pe.read(S, here(w.cell))
+      if w.const ~= nil then return { const = w.const } end
+      if w.reg then return pe.read(S, from.slot(w.reg)) end
+      return pe.read(S, here(w.cell))
     end)
   end
   -- p counts from the target's M: its frame (`at`: { frame, locals, live }) is -frame .. -1, its locals
@@ -245,29 +251,28 @@ function context.leave(S, target, value)
     if k >= at.locals then return true end       -- an operand
     return not at.live or at.live[k] == true
   end
-  -- A caller's frame is below the target's, and where it returns to is on top of the return stack. When
+  -- The word below the callee is the caller's result slot, currently holding its return IP. When
   -- that return address is known, so is what the caller still reads: its locals not live there are dead.
   -- And so on down, while the next return address is known.
   local dead
   if target.program and frame then
-    local P, base, j = target.program, -frame, 1
+    local P, base = target.program, -frame
     dead = {}
     while true do
-      local r = S.env[here("R" .. -j)]
+      local r = S.env[here("S" .. (base - 1))]
       local ip = r and pe.refine(S, r).const
       local d = ip and P.depth[ip]
       if not d then break end
-      -- the caller's frame there: d cells, the top one the result, which takes the callee's first cell
+      base = base - d -- caller's depth includes the result slot
       for k = 0, math.min(d - 1, P.locals[ip]) - 1 do
-        if not (P.live[ip] and P.live[ip][k]) then dead[base - (d - 1) + k] = true end
+        if not (P.live[ip] and P.live[ip][k]) then dead[base + k] = true end
       end
-      base, j = base - (d - 1), j + 1
     end
   end
   local target_at = { frame = frame, locals = locals, live = live_at, dead = dead }
   local function live(c)
     local b, o = cell_of(c)
-    return (b == "S" and frame_live(o - dm, target_at)) or (b == "R" and o < df)   -- callers' return addresses
+    return b == "S" and frame_live(o - dm, target_at)
   end
 
   -- The fresh objects live cells hold, numbered in the order of the cells first holding them.
@@ -291,19 +296,26 @@ function context.leave(S, target, value)
     for _, w in ipairs(words(id)) do if w[2].base and S.heap[w[2].base] then visit(w[2].base) end end
   end
   for _, c in ipairs(holders) do visit(S.env[c].base) end
-  local cached = 0
   if not map then
-    local room = NREGS - 1
-    for _, id in ipairs(order) do
-      for _, w in pairs(S.heap[id].words) do if pe.refine(S, w).id then room = room - 1 end end
+    map = {}
+    local function assign(tc, r)
+      local s = here(tc)
+      if not live(s) then return end
+      local v = pe.read(S, s)
+      if v.base then return end
+      local kind = pe.kind_of(S, v)
+      map[tc] = vm.home(r, kind and kind.tag)
     end
-    while cached < math.min(frame or NREGS, room) do
-      local c = here("S" .. (-1 - cached))
-      local v = S.env[c] and pe.resolve(S, S.env[c])
-      if not v or not live(c) or v.base or pe.holds(S, c, v) then break end
-      cached = cached + 1
+    if target.args then
+      for s, r in pairs(vm.arguments(target.args)) do assign(s, r) end
+    elseif frame then
+      for name, i in pairs(target.bank or {}) do
+        assign("S" .. (memory.slot(name) - frame), vm.register(i))
+      end
+      for i = 1, math.min(vm.NTEMPS, frame - locals) do
+        assign("S" .. (locals + i - 1 - frame), vm.TEMPS[i])
+      end
     end
-    map = vm.ring(cached)
   end
   local to = {}
   for tc, r in pairs(map) do to[here(tc)] = r end
@@ -354,7 +366,7 @@ function context.leave(S, target, value)
         graph[id][off] = { object = v.base, reg = v.id and not in_cell(S, v) }
       end
     end
-    regs_of = place_objects(order, graph, cached, escapes)
+    regs_of = place_objects(order, graph, map, escapes)
   end
 
   local slots, keep = {}, {}
@@ -384,14 +396,13 @@ function context.leave(S, target, value)
   if value then
     local v = pe.refine(S, S.env[VALUE])
     operand = pe.operand(S, v)
-    if v.id and cell_of(operand) then             -- memory moves with F and M
+    if v.id and cell_of(operand) then             -- memory moves with fp
       local t = hir.temp(); S.out[#S.out + 1] = { "mov", t, operand }; pe.hold(S, t, v.id); operand = t
     end
   end
   S.env[VALUE] = nil
   local moves = {}
   if dm ~= 0 then moves[#moves + 1] = { "bump", "M", dm } end
-  if df ~= 0 then moves[#moves + 1] = { "bump", "F", df } end
 
   -- Freeze just the projected values and their proofs. A dynamic return may need to name
   -- them again for a different frame, long after this evaluation has finished.
@@ -515,18 +526,22 @@ function context.leave(S, target, value)
         end
       end
       table.sort(known, function(a, b) return a.key < b.key end)
-      return { ip = ip, frame = at.frame, cached = cached, known = known, places = observed, consts = consts,
+      return { ip = ip, frame = at.frame, map = map, known = known, places = observed, consts = consts,
                green = green,
                equal = equal, refs = refs, objects = objects }
     end
     return project(ip, at), project
   end
-  return moves, operand, facts
+  return moves, operand, facts, live
 end
 
 -- Exits for pe.unit that leave toward `target(id)` (see context.leave).
-function context.exits(target)
-  return { leave = function(S, id, value) return context.leave(S, target(id), value) end }
+function context.exits(target, reads)
+  return { leave = function(S, id, value)
+    local moves, operand, _, live = context.leave(S, target(id), value)
+    if reads then reads[id] = live end
+    return moves, operand
+  end }
 end
 
 ---------------------------------------------------------------------------------------------------------
@@ -536,7 +551,7 @@ end
 -- escape; the same layout rule places the remaining words as at any exit.
 function context.generalize(c, old)
   local changed = false
-  local g = { ip = c.ip, input = c.input, frame = c.frame, cached = c.cached, known = {}, places = {}, consts = {}, green = c.green, equal = c.equal,
+  local g = { ip = c.ip, input = c.input, frame = c.frame, map = c.map, known = {}, places = {}, consts = {}, green = c.green, equal = c.equal,
               refs = {}, objects = {} }
   for at, x in pairs(c.places) do if old.places[at] == x then g.places[at] = x else changed = true end end
   for cl, x in pairs(c.consts) do if old.consts[cl] == x then g.consts[cl] = x else changed = true end end
@@ -550,8 +565,8 @@ function context.generalize(c, old)
     if not prev or prev.size ~= o.size then gone[i] = true end
     for off, w in pairs(o.words) do
       local p = prev and prev.words[off]
-      if not p or p.object ~= w.object or p.cell ~= w.cell then gone[i] = true end
-      if w.const ~= nil and p and w.const ~= p.const then
+      if not p or p.object ~= w.object then gone[i] = true end
+      if p and (w.const ~= nil and w.const ~= p.const or w.cell and p.cell ~= w.cell) then
         graph[i][off], changed = { reg = true }, true
       else graph[i][off] = w end
     end
@@ -561,7 +576,7 @@ function context.generalize(c, old)
   end
   if next(gone) then changed = true end
   if not changed then return nil end
-  local regs = place_objects(order, graph, c.cached, gone)
+  local regs = place_objects(order, graph, c.map, gone)
   local keep, n = {}, {}
   for i, o in ipairs(c.objects) do
     if not gone[i] then

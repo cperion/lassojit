@@ -1,11 +1,10 @@
 -- Copy-and-patch for the structured residual HIR (docs/JIT.md § The backends).
--- Each stencil is GCC's function body for one operation and one combination of operand kinds, plus
+-- Each stencil is Clang's function body for one operation and one combination of operand kinds, plus
 -- the list of its operand and continuation relocations (generate.lua, extract.lua).
 --
--- require("native.backend")(dump) -> new(frame, fields, args) -> backend
---   new      starts a run: a native state with `frame` cells per frame, `fields` table slots, the
---            arguments in the first registers, and its code arena
---   backend.compile(bodies, destinations, exit_id, site) -> entries, sites, placed
+-- require("native.backend")(dump) -> new(fields, args) -> backend
+--   new      starts a run with `fields` table slots and arguments in the entry bank and frame
+--   backend.compile(bodies, destinations, exit_id, site, exit_live) -> entries, sites, placed
 --            lays out residual units in the arena. `destinations[id]` is the unit an exit jumps to
 --            directly. An exit carrying a value returns to Lua with `exit_id(id)`; any other exit is a
 --            jump to a stub that does, a *site*, until it is linked: sites[exit_id(id)] says where its
@@ -31,15 +30,18 @@ local function i4(n)
                      bit.band(bit.rshift(n, 24), 255))
 end
 local vm = require "vm"
+local lower = require "lower"
+local cat = require("util").cat
 
-local NFREGS = 8                                 -- float registers: native/abi.h, native/generate.lua
+local NFREGS = vm.NFREGS
+local temps = { t0 = "a", t1 = "b", t2 = "c" }
 
 return function(dump)
 local native = require "native.runtime"          -- the C runtime and the stencils
 local stencils = native.stencils
 assert(native.nregs == vm.NREGS and stencils["mov" .. (vm.NREGS - 1) .. "0"],
        "the native register bank (abi.h, generate.lua) is not vm.NREGS")
-assert(stencils["fadd" .. (NFREGS - 1) .. "00"] and not stencils["fadd" .. NFREGS .. "00"],
+assert(stencils["fadd" .. (NFREGS - 1) .. "x0x0"] and not stencils["fadd" .. NFREGS .. "x0x0"],
        "the native float registers (abi.h, generate.lua) are not NFREGS")
 
 -- The code arena: one mapping, so that every jump fits a rel32. Main code grows from its start, cold
@@ -52,8 +54,8 @@ local JMP = stencils.jump
 assert(#JMP[1] == 5 and JMP[1]:byte(1) == 0xe9 and #JMP == 2 and JMP[2][1] == 1 and JMP[2][2] == "TARGET",
        "the jump stencil is not a jmp rel32")
 
-return function(frame, fields, args)
-  local state = native.new(frame, fields, args, CODE)
+return function(fields, args)
+  local state = native.new(fields, args, CODE)
   -- Scratch storage is shared across units: no temporary is live across a
   -- version exit. Constants never alias it.
   local scratch, literals = {}, {}
@@ -62,7 +64,7 @@ return function(frame, fields, args)
     if not literals[key] then literals[key] = native.slot(state, n) end
     return literals[key]
   end
-  local ends = { main = 0, cold = COLD }         -- where the next code goes
+  local ends = { main = 16, cold = COLD } -- State pointer, stack limit, then code
   -- The FFI's staging area: 6 int64 and 8 double arguments, in consecutive global cells (generate.lua).
   local staging = native.slot(state)
   for k = 1, 13 do assert(native.slot(state) == staging + 8 * k, "the staging area is not contiguous") end
@@ -82,7 +84,7 @@ return function(frame, fields, args)
   local function last(site) return site.finish == ends.main and site.insn ~= site.unit.pc end
 
   -- `names`: the scratch slots and unit of the code being laid out again (backend.flip), else nil.
-  local function compile(bodies, destinations, exit_id, site, names)
+  local function compile(bodies, destinations, exit_id, site, names, exit_live)
     local placed = site ~= nil and last(site)
     if placed then ends.main = site.insn end
     local main = { chunks = {}, start = ends.main, pc = ends.main }
@@ -91,17 +93,14 @@ return function(frame, fields, args)
     local labels, bound = {}, {}
     for i in ipairs(bodies) do labels[i] = {} end
     local slots, used = names and names.slots or {}, names and names.used or 0
-    -- A cell of the return stack or of the data stack is addressed from F or M; literals and residual
-    -- temporaries are global cells.
+    -- Frame addresses are fp-relative, literals and scratch are PC-relative.
     local function operand(x)
       if alu.is(x) then return "g", literal(x) end
       local k = x:match("^~(%d+)$")               -- a cell of the FFI's staging area
       if k then return "g", staging + 8 * tonumber(k) end
-      local reg = x:match("^r(%d)$") or x:match("^xmm(%d)$")
+      local reg = x:match("^r(%d)$") or x:match("^xmm(%d)$") or temps[x]
       if reg then return reg end
       assert(not x:match("^f%d$"), "a float register as a word operand: " .. x)
-      local loc = x:match("^R(%-?%d+)$")
-      if loc then return "m", tonumber(loc) * 8 end
       local cell = x:match("^S(%-?%d+)$")
       if cell then return "s", tonumber(cell) * 8 end
       if not slots[x] then
@@ -117,12 +116,16 @@ return function(frame, fields, args)
     local function bind(label) label.pc = out.pc; bound[#bound+1] = label end
     -- Copy a stencil at the end of the current stream; returns its offset in the arena.
     -- `holes`: hole values that are not operands (the FFI's A and B)
-    local function emit(op, d, a, b, id, target, holes)
+    local function emit(op, d, a, b, id, target, holes, numeric)
       local suffix, values = "", { ID = id }
       for k, v in pairs(holes or {}) do values[k] = v end
       local function arg(key, x)
         if x == nil then return end
         local mode, offset = operand(x)
+        if numeric and key ~= "D" then
+          if type(x) == "string" and x:match("^xmm") then mode = "x" .. mode
+          elseif numeric.inputs and numeric.inputs[x] and numeric.inputs[x].tag == hir.INT then mode = "i" .. mode end
+        end
         suffix = suffix .. mode; values[key] = offset
       end
       arg("D", d); arg("A", a); arg("B", b)
@@ -135,7 +138,10 @@ return function(frame, fields, args)
       for i = 2, #template do
         local pos, key, add = unpack(template[i])
         chunks[#chunks+1] = bytes:sub(start+1, pos)
-        if key == "TARGET" then
+        if key == "RUNSTATE" or key == "LIMIT" or key:sub(1, 1) == "G" then
+          local addr = key == "RUNSTATE" and 0 or key == "LIMIT" and 8 or assert(values[key:sub(2)])
+          chunks[#chunks+1] = i4(addr + add - at - pos)
+        elseif key == "TARGET" then
           assert(target, name .. ": a continuation with nowhere to go")
           fixups[#fixups+1] = { chunks, #chunks+1, target, at+pos-add }
           chunks[#chunks+1] = ""
@@ -158,21 +164,17 @@ return function(frame, fields, args)
       return f ~= nil and f.tag == hir.INT
     end
 
-    -- Floats. A residual names float registers f0 .. f5 (xmm0 .. xmm5) as locations, like r0 .. r8:
-    -- PE puts a value there only when it is a FLOAT, whose word is its double's bits, so a move between
-    -- a float register and a word is a move. Float arithmetic and comparisons run on xmm registers; an
-    -- operand still in a word goes through xmm6 or xmm7 first, converted when it may be an INT.
+    -- All eight XMM lanes survive each stencil.
     local function freg(x) if type(x) == "string" then return tonumber(x:match("^f(%d)$")) end end
     local function known_float(st, x)
       if alu.is(x) then return alu.kind(x) == "float" end
       local f = st.inputs and st.inputs[x]
       return f ~= nil and f.tag == hir.FLOAT
     end
-    local function fvalue(st, x, scratch)        -- the xmm register holding operand x as a double
+    local function fvalue(x)
       local k = freg(x)
-      if k then return k end
-      emit(known_float(st, x) and "unboxd" or "unbox", "xmm" .. scratch, x)
-      return scratch
+      if k then return "xmm" .. k end
+      return alu.kind(x) == "int" and alu.float(x) or x
     end
     -- A word operand that is in a float register: its word, in a scratch cell.
     local function word(x)
@@ -217,29 +219,15 @@ return function(frame, fields, args)
     end
     local function float_op(st)
       local p, d, a, b = st[2], st[3], st[4], st[5]
-      local ka, kb = fvalue(st, a, 6), fvalue(st, b, 7)
-      if CMP[p] then emit("f" .. p, d, "xmm" .. ka, "xmm" .. kb); return end
       local kd = freg(d)
-      emit("f" .. p, "xmm" .. (kd or 6), "xmm" .. ka, "xmm" .. kb)
-      if not kd then emit("box", d, "xmm6") end
-    end
-    -- What a word statement reads and writes, by name.
-    local function reads_writes(st)
-      local op = st[1]
-      if op == "bin" then return { st[4], st[5] }, st[3] end
-      if op == "mov" or op == "const" or op == "tag" or op == "alloc" then return { st[3] }, st[2] end
-      if op == "load" then return { st[3], st[4] }, st[2] end
-      if op == "store" then return { st[2], st[3], st[4] }, nil end
-      if op == "ffi" then return { unpack(st, 5) }, st[2] end
-      if op == "cload" then return { st[4] }, st[2] end
-      if op == "cstore" then return { st[3], st[5] }, nil end
-      if op == "cstr" then return {}, st[2] end
-      return {}, nil
+      emit((kd or CMP[p]) and "f" .. p or "boxed" .. p, kd and "xmm" .. kd or d,
+           fvalue(a), fvalue(b), nil, nil, nil, st)
     end
     -- A word statement with its float register operands as words; its destination, when a float
     -- register, written through a scratch cell.
     local function word_op(st)
-      local r, w = reads_writes(st)
+      local f = lower.form(st)
+      local r, w = f.ops, f.dst
       local c = {}
       for k, x in pairs(st) do c[k] = x end
       for k = 2, #st do
@@ -268,23 +256,24 @@ return function(frame, fields, args)
     -- `if c then A else B` falls into A and branches to B. A tail, an `if` whose arms both go straight
     -- to sites, keeps one arm inline, last, so that its target can be compiled where its jump is, and
     -- the other aside in cold code: the then arm, or the else arm once flipped (backend.flip).
-    local function branch(st)
-      local cond = word(st[2])
-      local test = int(st, st[2]) and "branchi" or "branch"
+    local function branch(st, cmp)
+      local test, cond, rhs
+      if cmp then test, cond, rhs = unpack(cmp)
+      else test, cond = int(st, st[2]) and "branchi" or "branch", word(st[2]) end
       if out == main and straight(st[3]) and straight(st[4]) then
         local inline, aside = st[3], st[4]
         if st.flipped then inline, aside, test = st[4], st[3], test .. "t" end
         local other = {}
-        local at = emit(test, nil, cond, nil, nil, other)
+        local at = emit(test, nil, cond, rhs, nil, other)
         assert(gen(inline))
-        local tail = { start = at, finish = out.pc, st = st, ids = { [inline[#inline][2]] = last_site },
+        local tail = { start = at, finish = out.pc, st = st, cmp = cmp, ids = { [inline[#inline][2]] = last_site },
                        slots = slots, used = used, unit = unit }
         sites[last_site].flip = tail
         asides[#asides+1] = { label = other, arm = aside, tail = tail }
         return true
       end
       local other, join = {}, {}
-      emit(test, nil, cond, nil, nil, other)
+      emit(test, nil, cond, rhs, nil, other)
       local yes = gen(st[3]); if not yes then jump(join) end
       bind(other); local no = gen(st[4]); bind(join)
       return yes and no
@@ -301,19 +290,59 @@ return function(frame, fields, args)
       local call = result == "void" and "voidcc" or scalar(result) .. "cc"
       emit(call, st[2], nil, nil, nil, nil, { A = staging, B = cfunction(st[3]) })
     end
-    local function c(st)
+    local function foreign(st)
       local op = st[1]
       if op == "ffi" then ffi(st)
       elseif op == "cload" then emit(scalar(st[3]) .. "ld", st[2], st[4], nil, st[5])
       elseif op == "cstore" then emit(scalar(st[2]) .. "st", nil, st[3], st[5], st[4])
       else emit("mov", st[2], alu.int(native.cstr(st[3]))) end
     end
+    local arms
+    local function displacement(x)
+      if alu.kind(x) == "int" and x >= -4 and x < 2^27 then return x * 8 end
+    end
+    -- Select [tag;] compare; if as one transfer. Reconstruct the computed
+    -- values only where an arm reads them, including its implicit exit bank.
+    local function predicate(body, i)
+      local tag = body[i][1] == "tag" and body[i]
+      local j = tag and i + 1 or i
+      local c, arm = body[j], body[j + 1]
+      if not c or c[1] ~= "bin" or not CMP[c[2]] or not arm or arm[1] ~= "if" or arm[2] ~= c[3] then return end
+      local p, d, x, y = c[2], c[3], c[4], c[5]
+      if d:match("^S") or x == y or not int(c, x) or not int(c, y) then return end
+      local test
+      if tag then
+        if p ~= "eq" or x ~= tag[2] or x:match("^S") or freg(tag[3]) then return end
+        if y ~= hir.INT and y ~= hir.FLOAT then return end
+        test = { y == hir.INT and "branchint" or "branchfloat", tag[3] }
+      elseif p == "le" and x == 0 then test = { "branchnonneg", y }
+      else test = { "branch" .. word_bin(c), x, y } end
+      local function edge(list, bit)
+        local live = arms[list]
+        if live[d] then list = cat({ { "const", d, bit } }, list) end
+        if tag and d ~= x and live[x] then
+          list = cat({ bit == 1 and { "const", x, y } or tag }, list)
+        end
+        return list
+      end
+      return { "if", d, edge(arm[3], 1), edge(arm[4], 0) }, test, j + 2
+    end
     gen = function(body)
-      for _, st in ipairs(body) do
+      local i = 1
+      while i <= #body do
+        local st, cmp, following = predicate(body, i)
+        st, i = st or body[i], following or i + 1
         local op = st[1]
-        if op == "ffi" or op == "cload" or op == "cstore" or op == "cstr" then
+        if op == "if" then
+          if branch(st, cmp or names and names.cmp) then return true end
+        elseif op == "load" and displacement(st[4]) and not freg(st[2]) then
+          emit("field", st[2], st[3], nil, displacement(st[4]))
+        elseif op == "store" and displacement(st[3]) then
+          local k = freg(st[4])
+          emit(k and "putf" or "put", nil, st[2], k and "xmm" .. k or st[4], displacement(st[3]))
+        elseif op == "ffi" or op == "cload" or op == "cstore" or op == "cstr" then
           local w, written = word_op(st)
-          c(w)
+          foreign(w)
           written()
         elseif op == "bin" and floaty(st) then float_op(st)
         elseif op == "mov" or op == "const" then  -- a move: between float registers, into one, out of one
@@ -325,12 +354,13 @@ return function(frame, fields, args)
           else emit("mov", d, a) end
         elseif op == "bin" or op == "tag" or op == "alloc" or op == "load" or op == "store" then
           local w, written = word_op(st)
-          if op == "bin" then emit(word_bin(st), w[3], w[4], w[5])
+          if op == "bin" and st.kind == hir.INT and (st[2] == "add" or st[2] == "sub")
+             and alu.kind(st[5]) == "int" and st[5] ~= -0x80000000 then
+            emit("offset", w[3], w[4], nil, st[2] == "add" and st[5] or -st[5])
+          elseif op == "bin" then emit(word_bin(st), w[3], w[4], w[5])
           else emit(op, w[2], w[3], w[4]) end
           written()
         elseif op == "bump" or op == "ensure" then emit(op .. st[2], nil, nil, nil, st[3] * 8)
-        elseif op == "if" then
-          if branch(st) then return true end
         elseif op == "loop" or op == "block" then
           local scope = { head = {}, after = {} }
           loops[#loops+1] = scope; bind(scope.head)
@@ -364,6 +394,7 @@ return function(frame, fields, args)
       bind(labels[i])
       if not names then unit = labels[i] end
       if dump then print(("  %08x  member %d:"):format(out.pc, i)) end
+      if not names then arms = lower.analyze(body, exit_live).arms end
       assert(gen(body), "version falls through")
     end
     out = cold
@@ -397,7 +428,9 @@ return function(frame, fields, args)
     return entries, sites, placed
   end
 
-  function backend.compile(bodies, destinations, exit_id, site) return compile(bodies, destinations, exit_id, site) end
+  function backend.compile(bodies, destinations, exit_id, site, exit_live)
+    return compile(bodies, destinations, exit_id, site, nil, exit_live)
+  end
   function backend.patch(site, offset)
     native.write(state, site.at, i4(offset-(site.at+4)))
   end

@@ -52,12 +52,12 @@ The modules follow the pipeline. Each starts with what it does and the section o
 | `lisp.lua` | lassolisp: a small Lisp read and compiled to HIR, closures included (lassolisp's own: an array of code and captured values; HIR only has function references); programs in `lisp/`, its library in `lib/`. |
 | `hir.lua` | The HIR: a minimal set of statements, one meaning per operation, run-time values, shapes. |
 | `expand.lua` | The library: arrays, tables, `+` with its metatable hook and `%` with its guards, written once in HIR over the primitives. |
-| `memory.lua` | The names of the memory cells PE tracks (data and return stack, fresh object words, places). |
+| `memory.lua` | The names of the memory cells PE tracks (frame stack, fresh object words, places). |
 | `alu.lua` | The guest's numbers: 32-bit ints, doubles, and what each primitive does with them. |
 | `reference.lua` | The concrete binding: a plain interpreter. Every result is checked against it. |
-| `vm.lua` | The stack VM: two stacks (values, return addresses), the cache ring, and `INTERP`, the VM written in HIR. |
+| `vm.lua` | The registerized VM: block banks, evaluation stack and `INTERP` written in HIR. |
 | `pe.lua` | The partial evaluator: values and locations, knowledge, memory, materialization. |
-| `lower.lua` | HIR to LIR: liveness and stack scheduling. |
+| `lower.lua` | HIR to LIR: liveness, evaluation order and block register allocation. |
 | `image.lua` | Compiling a program into its bytecode image, and loading it back. |
 | `context.lua` | Contexts: entering a block, leaving it at an exit, keys, generalization. |
 | `lbbv.lua` | Versions: PE of `INTERP`'s blocks under contexts, lazy linking, the run loop. |
@@ -81,10 +81,9 @@ after that runs from the image: varint operands, structure as `if`/`else`/`end` 
 `native/build.lua` runs the steps below; `native/files.lua` says from which sources and where, and
 `native/runtime.lua` loads what they built (the executable has both linked in).
 `native/generate.lua` emits C functions with Clang's `preserve_none` convention and the argument
-sequence `S, F, M, r0 .. r8` (`r12-r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax`) and `f0 .. f7`
-(`xmm0-7`): the state, the return stack, the top of the data stack, the registers and the float
-registers. An operand is a register, a return stack cell (`F`-relative), a data stack cell
-(`M`-relative) or a global cell (`S`-relative); a float operand is a float register. The stencils are
+sequence `fp, r0 .. r7, t0 .. t2` and `f0 .. f7` (`xmm0-7`). The frame pointer, eight block
+registers and three evaluation slots fill the twelve integer argument registers. The code arena's
+first two words hold the run pointer and frame-stack limit. The stencils are
 split into one part per processor ($JOBS), compiled and disassembled in parallel. `native/extract.lua` reads the ELF relocations and, with instruction
 boundaries from `objdump`, lays each stencil out so the common path falls
 through: branches to a `jmp NEXT/TARGET` trampoline go straight to the
@@ -95,15 +94,14 @@ the backend decodes each selected template once.
 To inspect an unpatched register addition (`r0 = r1 + r2`):
 
 ```sh
-for o in build/stencils*.o; do objdump -dr -j .text.st_add012 $o 2>/dev/null; done
+for o in build/stencils*.o; do objdump -dr -j .text.st_iadd012 $o 2>/dev/null; done
 ```
 
-`native/backend.lua` maps `r0..r8` to argument positions, cells `R<k>` and `S<j>` to
-`F+k` and `M+j`, and residual temporaries and constants to global cells. `F` and
-`M` only move at the end of a unit (`bump`); a unit that reaches or moves past the top of a stack
-first makes room (`ensure`). Arithmetic and comparisons on proven numbers, one of them a float, run
-on the float registers: a value keeps an unboxed copy there until something reads it as a word, or
-control joins or leaves straight-line code. All code goes into one code arena per run: main code
+`native/backend.lua` maps `r0..r7` and `t0..t2` to argument positions, `S<j>` to `fp+j` in words,
+and residual temporaries and constants to PC-relative cells. The saved return IP below local zero
+becomes the result slot on return. `fp` moves at unit boundaries (`bump`); one capacity check
+(`ensure`) covers the unit. Mixed numeric stencils read word and XMM inputs directly and operate
+on the float registers. All eight can carry values across exits. Each run has one arena: main code
 from its start, arithmetic slow paths and exit stubs in a cold half. A static exit is a `jmp` to a
 stub that returns to Lua; the first time it is taken, its target is compiled and the `jmp` patched
 to it, or, when that `jmp` is the last code compiled, the target is compiled over it and the

@@ -6,15 +6,14 @@ local memory = {}
 -- A cell is a word at a base plus an offset, named:
 --   S<j>          data stack cell j: M + j, M as it was at the unit's entry (S-1 is the top). Arguments,
 --                 locals and operands all live on the data stack.
---   R<k>          return stack cell k: F + k, F as it was at the unit's entry. It only holds return
---                 addresses.
-local CELL = { F = "R", M = "S" }
-memory.BASE = { R = "F", S = "M0" }                 -- the pointer a cell counts from
+--                 The caller's continuation is the word just below local zero.
+local CELL = { M = "S" }
+memory.BASE = { S = "M0" }
 
 function memory.name(base, off) return CELL[base] .. off end
-function memory.of(name)                       -- "S" or "R", and the offset; nil for anything else
+function memory.of(name)
   if type(name) ~= "string" then return nil end
-  local b, o = name:match("^([RS])(%-?%d+)$")
+  local b, o = name:match("^(S)(%-?%d+)$")
   if b then return b, tonumber(o) end
 end
 

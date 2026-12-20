@@ -28,7 +28,7 @@ local function jit(prog, input, fuse, order)
   local program = vm.instantiate(loaded)
   program.live = image.liveness(loaded.code)
   -- a cycle is fused at once, so that small inputs exercise fusion too
-  local J = lbbv.new(program, backend(vm.W, #hir.symbol_names(), input), { fuse = fuse, hot = 1 })
+  local J = lbbv.new(program, backend(#hir.symbol_names(), input), { fuse = fuse, hot = 1 })
   return lbbv.run(J, loaded.entry.main, input)
 end
 
@@ -194,10 +194,59 @@ for _, op in ipairs(OPS) do
 end
 local alu_runs = runs
 
+-- Architectural and expression homes share no XMM lanes.
+do
+  local args = vm.arguments(10)
+  assert(args["S-10"] == "r0" and args["S-3"] == "r7" and not args["S-2"])
+  assert(vm.home("r4", hir.FLOAT) == "f4" and vm.home("r5", hir.FLOAT) == "r5")
+  assert(vm.home("t0", hir.FLOAT) == "f5" and vm.home("t2", hir.FLOAT) == "f7")
+  local params, values = {}, {}
+  for i = 1, 10 do params[i], values[i] = "a" .. i, i end
+  local body = { { "bin", "add", "x", "a8", "a10" }, { "ret", "x" } }
+  assert(jit({ main = { params = params, body = body } }, values, true) == 18)
+end
+
+-- Only the counter is a loop parameter. The other argument survives the
+-- loop but is read only by its continuation.
+do
+  local lower = require "lower"
+  local body = { { "loop", { { "bin", "sub", "i", "i", 1 },
+                             { "if", "i", { { "cont", 0 } }, { { "break", 0 } } } } },
+                 { "ret", "outer" } }
+  local code = lower.code(body, function(s) return s end, nil, { "outer", "i" })
+  assert(code.bank.outer == 1 and code.bank.i == 2)
+  assert(code[1].bank.i == 1 and not code[1].bank.outer)
+end
+
+-- Losing a word's alias does not change the virtual graph.
+do
+  local function ctx(w)
+    return { ip = 1, map = vm.arguments(1), known = {}, places = {}, consts = {}, equal = {},
+             refs = { ["S-2"] = 1 }, objects = { { size = 1, words = { [0] = w } } } }
+  end
+  local g = require("context").generalize(ctx({ cell = "S-1" }), ctx({ reg = "r1" }))
+  assert(g.refs["S-2"] == 1 and g.objects[1].words[0].reg == "r1")
+end
+
+-- A direct type branch still owes both the tag and Boolean to an exit
+-- that reads them only through its register convention.
+for _, x in ipairs { 7, F(7) } do
+  local b = backend(0, { x })
+  local body = { { "tag", "t1", "r0" },
+                 { "bin", "eq", "t0", "t1", hir.INT, inputs = { t1 = { tag = hir.INT } } },
+                 { "if", "t0", { { "exit", 1 } }, { { "exit", 2 } } } }
+  local at = b.compile({ body, { { "halt", "t0" } }, { { "halt", "t1" } } }, {},
+    function(id) return id end, nil, function(_, live) live.t0, live.t1 = true, true end)
+  local is_int = hir.tag(x) == hir.INT
+  assert(b.enter(at[1]) == (is_int and 1 or 2))
+  assert(select(2, b.enter(at[2])) == (is_int and 1 or 0))
+  assert(select(2, b.enter(at[3])) == hir.tag(x))
+end
+
 -- An incoming constant is already in its home. Only changes of representation need writes.
 do
   local context, pe = require "context", require "pe"
-  local c = { cached = 1, equal = {}, refs = {}, objects = {}, places = {}, known = {},
+  local c = { map = vm.arguments(1), equal = {}, refs = {}, objects = {}, places = {}, known = {},
               consts = { ["S-1"] = 0, ["S-2"] = 0 } }
   local S = context.enter(c)
   for _, k in ipairs { 0, F(0.0), F(0.0), F(-0.0) } do
@@ -212,7 +261,7 @@ do
   local context, pe = require "context", require "pe"
   local function at(index)
     local S = pe.new_state()
-    S.env.M, S.env.F = { base = "M", offset = 0 }, { base = "F", offset = 0 }
+    S.env.M = { base = "M", offset = 0 }
     pe.data(S, { "load", "x", "S-1", index })
     pe.bind_inputs(S, { x = { tag = hir.INT } })
     local _, _, facts = context.leave(S, { frame = 2, locals = 0 })
@@ -487,7 +536,7 @@ for _, op in ipairs(OPS) do
         local loaded = image.load(bytes)
         local program = vm.instantiate(loaded)
         program.live = image.liveness(loaded.code)
-        local J = lbbv.new(program, backend(vm.W, #hir.symbol_names(), input), { fuse = false })
+        local J = lbbv.new(program, backend(#hir.symbol_names(), input), { fuse = false })
         return lbbv.run(J, loaded.entry.main, input)
       end)
       runs = runs + 1

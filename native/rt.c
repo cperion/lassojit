@@ -12,7 +12,7 @@
 typedef struct {
     size_t used; jmp_buf jump; char error[160];
     unsigned char *code; size_t size;            // the code arena
-    State state;                                 // last: globals follow
+    State state;
 } Run;
 enum { GLOBALS = 1 << 16 };
 #define RUN(s) ((Run *)((char *)(s) - offsetof(Run, state)))
@@ -42,39 +42,35 @@ static Val object(State *s, Val length) {
     return pointer(allocate(s, n ? (size_t)n : s->fields));
 }
 
-// Both stacks double until the bytes asked for fit. Only offsets survive a
-// move: F and M are returned to the stencil that asked.
-static Val *enlarge(State *s, Val **base, Val **end, Val *p, size_t bytes, const char *what) {
-    size_t n = *end - *base, at = p - *base, need = at + (bytes + sizeof(Val) - 1) / sizeof(Val);
-    while (n < need) n *= 2;
-    Val *b = realloc(*base, n * sizeof(Val));
-    if (!b) fail(s, what);
-    *base = b; *end = b + n;
-    return b + at;
+static void publish_limit(State *s) {
+    *(Val **)(RUN(s)->code + 8) = s->mend;
 }
-static Val *frames(State *s, Val *F, size_t n) { return enlarge(s, &s->rbase, &s->rend, F, n, "return stack allocation failed"); }
-static Val *grow(State *s, Val *M, size_t n) { return enlarge(s, &s->mbase, &s->mend, M, n, "data stack allocation failed"); }
+static Val *grow(State *s, Val *fp, size_t bytes) {
+    size_t at = fp - s->mbase, n = s->mend - s->mbase;
+    while (n < at + bytes / sizeof(Val)) n *= 2;
+    Val *base = realloc(s->mbase, n * sizeof(Val));
+    if (!base) fail(s, "frame stack allocation failed");
+    s->mbase = base; s->mend = base + n;
+    publish_limit(s);
+    return base + at;
+}
 
 // ---- the FFI surface
-State *rt_new(size_t frame, size_t fields) {
-    Run *run = calloc(1, sizeof(Run) + GLOBALS * sizeof(Val));
-    if (!run || frame == 0 || frame >= INT32_MAX / 8) { free(run); return NULL; }
+State *rt_new(size_t fields) {
+    Run *run = calloc(1, sizeof(Run));
+    if (!run) return NULL;
     State *s = &run->state;
-    s->frame = frame; s->fields = fields; s->nglobals = GLOBALS;
-    s->alloc = object; s->frames = frames; s->grow = grow;
-    s->jump = &run->jump;
-    size_t n = 64 * frame;
-    s->rbase = calloc(n, sizeof(Val)); s->mbase = calloc(n, sizeof(Val));
-    if (!s->rbase || !s->mbase) { free(s->rbase); free(s->mbase); free(run); return NULL; }
-    s->rend = s->rbase + n; s->mend = s->mbase + n;
-    s->F = s->rbase; s->M = s->mbase;
+    s->fields = fields; s->alloc = object; s->grow = grow;
+    s->mbase = calloc(64, sizeof(Val));
+    if (!s->mbase) { free(run); return NULL; }
+    s->mend = s->mbase + 64;
     return s;
 }
 void rt_free(State *s) {
     if (!s) return;
-    if (RUN(s)->code) munmap(RUN(s)->code, RUN(s)->size);
+    if (RUN(s)->code) munmap(RUN(s)->code, RUN(s)->size + GLOBALS * sizeof(Val));
     while (s->heap) { Box *p = s->heap; s->heap = p->next; free(p); }
-    free(s->rbase); free(s->mbase);
+    free(s->mbase);
     free(RUN(s));
 }
 const char *rt_error(State *s) { return RUN(s)->error; }
@@ -91,19 +87,28 @@ int rt_unpack(Val x, int64_t *i, double *d) {
     if (is_double(x)) { *d = double_value(x); return 2; }
     return 0;
 }
-// The arguments are the cached top of the data stack: their cells are below M.
+// The entry block receives its first arguments in r0..r7.
 int rt_args(State *s, int n, const Val *v) {
-    if (n > 3) return 0;
-    for (int i = 0; i < n; i++) s->r[i] = v[i];
-    s->M = s->mbase + n;
+    if (n > s->mend - s->mbase) {
+        Val *p = realloc(s->mbase, (size_t)n * sizeof(Val));
+        if (!p) return 0;
+        s->mbase = p; s->mend = p + n;
+    }
+    for (int i = 0; i < n; i++) {
+        if (i < NREGS) s->r[i] = v[i];
+        else s->mbase[i] = v[i];
+    }
+    s->fp = s->mbase + n;
+    publish_limit(s);
     return 1;
 }
-// A global cell, initialized to `v`: its offset from S, or -1.
+// The literal and scratch pool follows the code, within rel32 reach.
 long rt_slot(State *s, Val v) {
     Run *run = RUN(s);
-    if (run->used == s->nglobals) return -1;
-    s->globals[run->used] = v;
-    return (char *)&s->globals[run->used++] - (char *)s;
+    if (run->used == GLOBALS) return -1;
+    size_t at = run->size + run->used++ * sizeof(Val);
+    *(Val *)(run->code + at) = v;
+    return (long)at;
 }
 // The FFI, for the reference interpreter: the same conversions as the stencils (generate.lua). A C
 // function is named "symbol", or "library:symbol" for one in a library, which is loaded the first time.
@@ -164,8 +169,9 @@ void rt_cstore(int t, void *p, int64_t i, double d) {
 // and patched in place (an exit linked to its target), so it stays writable and executable. Only
 // the trusted in-process stencil linker writes it.
 int rt_code(State *s, size_t size) {
-    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    void *p = mmap(NULL, size + GLOBALS * sizeof(Val), PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return 0;
+    *(State **)p = s;
     RUN(s)->code = p; RUN(s)->size = size;
     return 1;
 }
@@ -182,7 +188,8 @@ long rt_run(State *s, size_t at, int64_t *i, double *d, int *kind) {
     if (setjmp(run->jump)) return -1;
     Val *r = s->r;
     double *f = s->f;
-    uintptr_t id = ((Handler *)(run->code + at))(s, s->F, s->M, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8],
+    uintptr_t id = ((Handler *)(run->code + at))(s->fp, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
+                                                 s->t[0], s->t[1], s->t[2],
                                                  f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
     *kind = rt_unpack(s->out, i, d);
     return (long)id;

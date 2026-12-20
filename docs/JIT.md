@@ -83,14 +83,14 @@ algorithm or native backend. Those are written directly in Lua and C.
 VM        : a registerized VM (see below); its code is the LIR
 INTERP    : VM handlers expressed in HIR. A known `ip` selects a decoded LIR instruction.
 
-Cell      = a word of memory at a place: a base plus an offset. The base is the block's F or M, a
+Cell      = a word of memory at a place: a base plus an offset. The base is the block's M, a
             fresh object, or any value PE has (a pointer); the offset is a constant or a value (an
-            index). Stack cells are named by offset (`S-1` = M-1, `R-1` = F-1 on the return stack).
+            index). Stack cells are named by offset (`S-1` = M-1).
 Value     = a literal, an address (base + offset), or a symbolic identity. PE can know the exact
             constant of an identity and also know which physical locations hold it.
 Context   = what is known at the entry of a block:
-            `ip`; the depth of the running function's frame on the data stack; the cache: the number
-            `t` of top stack cells in registers, always in the same ring (S-1 .. S-t in r(t-1) .. r0);
+            `ip`; the depth of the running function's frame; the live cells in the block's
+            register bank and their typed homes;
             which cells hold exact constants; operations on cell values whose results are known
             (`tag(S-3) = int`, `S-3 < 2` is true), which cells hold the same value, the words known
             through the pointers they hold; and the fresh objects they hold, with their words. Kept for
@@ -330,13 +330,13 @@ call_op call_term branch loop_op block_op scope_op scope_end_op brk_op cont_op r
 ## The registerized VM
 
 The data stack holds frames. A frame contains arguments, other locals and then expression
-operands. `M` points just past its top word. The return stack holds return addresses; `F` points
-just past its top word. Objects live on the heap. Registers can cache a prefix of the data stack
-counted down from the top.
+operands. `M` points just past its top word. The caller's continuation lives immediately below
+the frame. Objects live on the heap. Each block assigns register homes independently
+of the frame offsets of its inputs.
 
 ### Why a stack
 
-`lower.lua` schedules evaluation without assigning machine registers. A single-use intermediate
+`lower.lua` schedules evaluation before assigning architectural registers. A single-use intermediate
 can stay on the operand stack. Values needed across statements can go into locals. For adjacent,
 independent, pure expression subtrees, lowering evaluates the subtree that needs more stack
 space first (Sethi–Ullman). This does not authorize reordering effects. A `perm` restores logical
@@ -344,39 +344,39 @@ operand order, so evaluating `b` first in `a - b` need not change the subtractio
 
 ### Properties of the VM
 
-- **Calling convention.** Arguments become the callee's first locals. A call pushes a return
-  address. A return replaces the frame with its result and pops that address. A tail call moves
+- **Calling convention.** Arguments become the callee's first locals. A call saves the return
+  IP below local zero. A return replaces that IP with its result and drops the frame. A tail call moves
   arguments to the frame base and reuses the caller's return address.
-- **Placement.** `vm.lua` expresses stack effects in HIR. PE knows the offsets of `F` and `M`
+- **Placement.** `vm.lua` expresses stack effects in HIR. PE knows the offset of `M`
   relative to entry. It can therefore name cells across pushes and pops without emitting a
   pointer update per instruction. The backend maps register operands to its calling convention.
 - **Checks.** An unresolved type test remains a real run-time operation. A proven kind can
   select a specialized stencil or remove a later check. A register name alone proves no kind.
 
-### The register ring
+### Block register allocation
 
-Let `N` be the number of word registers and `t` the entry cache depth. For a stack cell `S<j>`
-named relative to the **entry** `M`, the preferred register is `r((j + t) mod N)`. This is a
-destination rule, not evidence that the register already contains that cell. At entry only the
-`t` cached cells are guaranteed to occupy the ring.
+Lowering gives each function, loop and relowered unit a bank. Function parameters take
+`r0..r7` in order, excess arguments stay in the frame. Loop parameters are values live at
+the header and read by the body. A value used only after the loop does not compete with them.
+The allocator records interference between each definition and its live-out set. It assigns
+parameters first, then reuses homes for noninterfering definitions. `frame` and `loop` encode
+these assignments in the image. Frame slots remain stable names, not register numbers.
 
-For example, with `t = 2`, `S-2` arrives in `r0` and `S-1` in `r1`. A push can compute into
-`r2`. If the successor also caches two cells, its new `S-2` and `S-1` must arrive in `r0` and
-`r1`, not `r1` and `r2`. PE schedules those moves in parallel and preserves any other live value
-that would be overwritten. It then advances `M` by one word. If the push and a pop cancel
-inside one version, no net `M` adjustment is needed.
+The operand stack grows from `t0` through `t2`. A multi-use expression can occupy a slot
+above the maximum evaluation depth during its lifetime. Wider argument lists use frame cells.
+For proven floats the VM maps `r0..r4` to `f0..f4` and `t0..t2` to `f5..f7`; `r5..r7`
+remain word homes. PE interprets this rule, never searching for a free register.
 
-`context.leave` walks down from the top of the running frame, stopping at a dead, clean,
-unbound or virtual cell. It reserves room for reachable virtual words and one result.
-Inside a unit `vm.home` uses the same offset rule in the float bank for proven FLOAT results.
-At a version boundary the cache is always the word ring: only its depth crosses the edge.
+At a version edge the destination's live bank and reachable virtual words determine the
+parallel moves. Known transfers can disappear during projection. Dynamic calls pass arguments
+in order; dynamic returns pass one result. Unmapped live cells stay in the frame.
 
 ### Memory: registers cache cells
 
 PE distinguishes bindings it controls from observations that a store through an alias can invalidate.
 
 - **Variables and stack cells** are logical bindings. A cell at a known offset from the entry
-  `F` or `M` initially holds the value in its physical location. Assigning it changes the binding;
+  `M` initially holds the value in its physical location. Assigning it changes the binding;
   it need not write that location yet. An entry constant describes the word already in its
   incoming register or memory cell. Learning its value does not erase its location. Materializing
   the same word there is a no-op; numerically equal but differently represented words still move.
@@ -390,7 +390,7 @@ PE distinguishes bindings it controls from observations that a store through an 
   a machine move. Before overwriting its last physical copy, PE must preserve the value if a
   live use still needs it. A known constant can be reconstructed without a spill.
 - **Registers cache cells.** A cached cell's memory word may be stale. At a boundary, satisfy
-  the successor's layout before moving `F` or `M`. A dead cell imposes no write requirement.
+  the successor's layout before moving `M`. A dead cell imposes no write requirement.
 - **Calls and returns.** If the return address is known, PE can follow the return directly.
   Otherwise the residual reads the address at run time and takes a dynamic exit.
 - **Allocation is a store PE may never make.** Static PE leaves allocations in HIR. During VM
@@ -399,7 +399,7 @@ PE distinguishes bindings it controls from observations that a store through an 
   Shared children and cycles therefore refer to one allocation per identity, not one per edge.
 - **Fresh objects cross boundaries.** A live fresh object goes into the target's context: which cells
   hold it, its size, and each word as a constant, the value of a cell, another fresh object, or a
-  register. Its words take the registers the cache leaves free, keeping one for a result. An object
+  register. Its words take word registers not occupied by the live block bank. An object
   whose words do not fit escapes, together with the objects it refers to and that refer to it.
 - **A proof does not require a copy.** A fact can name the contents of a place such as
   `S-2>0` or `S-2>@S-1` when its base and index are live cells. On entry the word has an
@@ -412,8 +412,8 @@ PE distinguishes bindings it controls from observations that a store through an 
   exception is an index known not to be negative: it never reaches a header word, which has a
   negative offset. A shape, a length and a metatable are header words, so a store into an array
   element keeps them.
-- **Room.** A unit that reaches or moves past the top of a stack first makes sure the room exists; the
-  stacks grow by moving, and every address is relative to `F` or `M`.
+- **Room.** A unit checks its highest stack access or upward bump once. Growth can move the
+  stack: all frame addresses are relative to the updated `fp`.
 
 ### Writing handlers
 
@@ -443,14 +443,22 @@ is a comparison design, not an alternative execution mode in this repository.
 
 One residual statement need not produce one stencil. For example, floating arithmetic may
 require conversions into float registers and a move back to a boxed word. Conversely, an
-already satisfied move needs no instruction.
+already satisfied move needs no instruction. A fixed object offset is a patched displacement,
+not an index loaded from a literal cell. A FLOAT store can canonicalize and write the value
+directly from its XMM register. An INT add or subtract by a constant can use an immediate
+when PE has also proved the result fits.
+
+A comparison followed by `if` can branch directly on the operands. For a test of the INT
+or FLOAT tag the branch can inspect the encoded word itself. The backend uses the same
+structured liveness analysis as lowering, counting the destination bank and virtual words
+as implicit exit reads. It writes the Boolean or tag only on edges that still need it.
 
 ### The C shape of a handler
 
 A stencil is compiled from a C function with the following calling convention (schematic):
 
 ```c
-VM_CC uintptr_t handler(State *S, Val *F, Val *M, Val r0, ..., Val r8,  /* the VM's registers  */
+VM_CC uintptr_t handler(Val *fp, Val r0, ..., Val r7, Val t0, Val t1, Val t2,
                         double f0, ..., double f7)
 {
     /* Read the selected operands, perform the operation and write its result. */
@@ -459,15 +467,12 @@ VM_CC uintptr_t handler(State *S, Val *F, Val *M, Val r0, ..., Val r8,  /* the V
 }
 ```
 
-- **The VM's registers are the C parameters**: the runtime state `S`, the return stack `F`, the top
-  of the data stack `M`, and the registers `r0 .. r(n-1)`. `$D`, `$A`, `$B` are substituted per variant
-  with a register, a return stack cell (`F`-relative), a data stack cell (`M`-relative) or a global
-  cell (`S`-relative), so one template expands into one function per operand combination.
-- **The parameter list is what the calling convention keeps in registers.** On x86-64 System V that
-  is six integer arguments: `S, F, M, r0 .. r2`. Clang's `preserve_none` passes twelve and saves none,
-  so lassojit's handlers take `S, F, M, r0 .. r8`, and the float registers `f0 .. f7` (unboxed doubles
-  in `xmm0-7`). Word registers carry values across linked entries. Float registers are scratch;
-  an exit to the run loop does not preserve them.
+- **The VM's registers are the C parameters.** Clang's `preserve_none` passes twelve integer
+  arguments and eight doubles. `fp` is the HIR cursor `M`. The arena header holds the run's
+  `State *` for helpers and exits, then the current stack limit. The limit, literal pool and
+  scratch cells have direct PC-relative relocations; none requires a load of `State *`.
+- **All eight XMM lanes are VM state.** An exit saves them with the eleven word registers.
+  Float stencils accept register or memory inputs; conversions do not commandeer `f6` or `f7`.
 - Transfers to `NEXT` and `TARGET` use `musttail` with the same signature. An exit instead
   saves the VM state and returns an exit ID. The run loop resolves that ID, not a native return
   address on the guest stack.
@@ -518,8 +523,8 @@ justify reusing a result: PE needs a known constant or a surviving physical copy
   or version exit, each required location must hold its live value. Emit only the missing moves.
   Schedule them in parallel: a move runs once nothing still reads its destination, and a cycle
   goes through a temp.
-- **Compute directly into the destination's home.** Use the stack cell's ring register, a
-  cached register or the slot itself. If overwriting the home would destroy a needed value,
+- **Compute directly into the destination's home.** Use the assigned architectural register,
+  evaluation slot or frame cell. If overwriting the home would destroy a needed value,
   first spill it to a free cell bound to that value or, failing that, to a temporary.
 
 ### Worked example: learning a constant is not a write
@@ -643,7 +648,7 @@ entry(node, c) -> Entry =
 compile_version(node, c) =
     PE INTERP from `node` with the context known:
       - the dispatch reads the LIR code at a known `ip`: it folds to one handler;
-      - `F` and `M` are known offsets from the block's entry: every push, pop and local names a cell;
+      - `M` is a known offset from the block's entry: every push, pop and local names a cell;
       - known control is followed, through as many VM instructions as it goes, calls and returns
         included when the return address was stored in the block;
     the version ends
@@ -655,9 +660,9 @@ compile_version(node, c) =
       - at a promotion of a value not yet known as a fact:
             leave; emit a dynamic exit carrying the missing input; resume at this operation;
       - at the end of the program.
-    leave = choose the target layout: the cached top cells in the ring (S-1 .. S-t in
-            r(t-1) .. r0), other live cells in memory, fresh objects carried or escaped.
-            Materialize only differences, then move F and M. Express facts in target cell names.
+    leave = satisfy the target's live register assignments, keep remaining cells in memory,
+            and carry or escape fresh objects.
+            Materialize only differences, then move M. Express facts in target cell names.
     -> (the residual HIR, its exits)
 ```
 
@@ -766,8 +771,8 @@ compile_region(C):
   is a backend continuation, not a new unstructured HIR operation; it is entered with its own context
   (there is no single head context for a multi-entry SCC).
 - **Inlined residuals are renamed.** A residual names its cells from its own entry (`S-3` is `M - 3`
-  there); inlined after the `bump`s that move `M` and `F` on the way to it, its cells are named from
-  the label's entry, and PE follows `M` and `F` through the bumps as everywhere.
+  there); inlined after the `bump`s that move `M` on the way to it, its cells are named from
+  the label's entry, and PE follows `M` through the bumps as everywhere.
 - **Entered from outside.** A label's stable entry gets the region's code. An inlined member keeps its
   own code for entries from outside the region (a cycle is entered at its head, a label); its exits
   lead back into the region through their links.
@@ -778,11 +783,17 @@ compile_region(C):
 The two PE runs have different exit contracts (`fusion.lua`):
 
 1. **Remove intermediate placement decisions.** Interpret the composed residual using the
-   label's entry layout. Leave stack cells in memory. Carry virtual graphs in the exit context;
+   label's entry layout. Give computed results fresh names so that reusing a member register
+   cannot discard an earlier load before the allocator sees its uses. Leave stack cells in
+   memory. Carry virtual graphs in the exit context;
    their runtime words are ordinary variables live at that exit, not allocations and stores.
+   Lowering uses the same per-exit liveness as placement, with cells named relative to the
+   label's entry. A cell used on one arm need not survive the other.
 2. **Choose the final placement.** Lower the residual and specialize `INTERP` on it. Put its
    operand stack above the cells it names. At each exit reconstruct the virtual words from
-   their variables and satisfy the destination's ring and object layout.
+   their variables and satisfy the destination's bank and object layout. Intermediate
+   register names are ordinary variables for the new allocation. Internal transfers and
+   side exits use the same convention; no fusion-specific entry code is needed.
 
 ### Dynamic edges
 

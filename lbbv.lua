@@ -45,7 +45,13 @@ function lbbv.new(program, backend, options)
     local entries, sites, placed = backend.compile(bodies, destinations, function(id)
       J.exits[#J.exits + 1] = { x = records[id] }
       return #J.exits
-    end, site)
+    end, site, function(id, live)
+      local c = records[id].ctx
+      for _, r in pairs(c.map) do live[r] = true end
+      for _, o in ipairs(c.objects) do
+        for _, w in pairs(o.words) do if w.reg then live[w.reg] = true end end
+      end
+    end)
     for id, s in pairs(sites) do J.exits[id].site = s end
     return entries, placed
   end
@@ -78,7 +84,7 @@ local function compile_version(J, node, c)
   local nodes, address, live = J.program.nodes, J.program.address, J.program.live
   local S = context.enter(c)
   local function target(st)
-    return { live = live[st.ip], frame = st.frame, locals = J.program.locals[st.ip], program = J.program }
+    return { live = live[st.ip], frame = st.frame, locals = J.program.locals[st.ip], bank = st.bank, program = J.program }
   end
   local exits = {}
   local id, input = node, c.input
@@ -126,7 +132,7 @@ local function compile_version(J, node, c)
       local to = pe.read(S, n.st[2])
       if to.const ~= nil then id = assert(address[to.const], "invalid dispatch address")
       else
-        local moves, ip, facts = context.leave(S, {}, to)
+        local moves, ip, facts = context.leave(S, { args = n.st.argc }, to)
         local P = J.program
         local ctx, project = facts(S, nil)
         exits[#exits + 1] = { node = vm.HEADER, ctx = ctx, at = function(dest)
@@ -156,7 +162,7 @@ end
 local function adapter(J, node, c, g, site)
   local S = context.enter(c)
   context.leave(S, { live = J.program.live[c.ip], frame = c.frame, locals = J.program.locals[c.ip],
-                     map = vm.ring(g.cached), program = J.program,
+                     map = g.map, program = J.program,
                      objects = { refs = g.refs, objects = g.objects } })
   -- Forgetting knowledge alone needs neither code nor another vertex.
   if #S.out == 0 then return lbbv.entry(J, node, g, site) end
@@ -226,8 +232,7 @@ end
 -- fused, the next time each is taken it is linked to the fused code.
 function lbbv.run(J, entry_ip, args)
   local stack = {}
-  -- the arguments are in r0 .. r(n-1): the top n cells of the ring
-  local target = lbbv.entry(J, vm.HEADER, { ip = entry_ip, cached = #args, known = {}, places = {}, consts = {}, equal = {},
+  local target = lbbv.entry(J, vm.HEADER, { ip = entry_ip, map = vm.arguments(#args), known = {}, places = {}, consts = {}, equal = {},
                                             refs = {}, objects = {} })
   if J.fuse then fusion.observe(J, stack, target) end
   while true do

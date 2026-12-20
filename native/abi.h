@@ -60,34 +60,25 @@ static inline AI int truth(Val x) {
     return 1;
 }
 
-// The VM's registers: a handler's parameters. preserve_none passes S, F, M and r0 .. r8 in machine
-// registers (Clang: r12-r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax) and saves none of them, and the
-// float registers f0 .. f7 (unboxed doubles) in xmm0 .. xmm7, so control passes from handler to handler
-// with the whole bank in place.
-#define NREGS 9
+// preserve_none: fp and eleven words consume all twelve integer arguments.
+// All eight double arguments are VM homes, including the three evaluation slots.
+#define NREGS 8
+#define NTEMPS 3
 #define NFREGS 8
 #if !defined(__clang__)
 #error lassojit's handlers need Clang's preserve_none with 12 argument registers
 #endif
 #define VM_CC __attribute__((preserve_none))
 
-// The VM state: the frame F of the running function on the return stack, the
-// top M of the data stack, and the registers r0 .. r8, which cache cells.
-// A frame is its locals followed by the return address of the call it makes.
-// Helper addresses travel with S; moving a stencil never invalidates a call.
-// Scratch and literal cells (`globals`) are addressed from S: F moves on calls.
+// Code header: the run pointer for helpers and the current frame-stack limit.
 struct State {
     Val (*alloc)(State *, Val);
-    Val *(*frames)(State *, Val *, size_t);   // room for n bytes past F; returns the moved F
-    Val *(*grow)(State *, Val *, size_t);     // room for n bytes past M; returns the moved M
-    Val *F, *M;
-    Val *rbase, *rend, *mbase, *mend;
-    size_t frame, fields, nglobals;          // words per frame, table capacity, global cells
+    Val *(*grow)(State *, Val *, size_t);
+    Val *fp, *mbase, *mend;
+    size_t fields;
     Box *heap;
-    void *jump;                              // where a helper's error returns to (rt_run)
-    Val r[NREGS], out;
+    Val r[NREGS], t[NTEMPS], out;
     double f[NFREGS];                        // the float registers, across an exit (vm.lua: cells' homes)
-    Val globals[];
 };
 
 // A C function, called through the FFI. System V passes integers in rdi, rsi, ... and doubles in xmm0,
@@ -101,7 +92,7 @@ typedef double CFunD(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, ...);
 typedef float CFunF(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, ...);
 #define CARGS(i, d) i[0], i[1], i[2], i[3], i[4], i[5], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
 
-#define PARAMS State *S, Val *F, Val *M, Val r0, Val r1, Val r2, Val r3, Val r4, Val r5, Val r6, Val r7, Val r8, \
+#define PARAMS Val *fp, Val r0, Val r1, Val r2, Val r3, Val r4, Val r5, Val r6, Val r7, Val t0, Val t1, Val t2, \
     double f0, double f1, double f2, double f3, double f4, double f5, double f6, double f7
-#define ARGS S, F, M, r0, r1, r2, r3, r4, r5, r6, r7, r8, f0, f1, f2, f3, f4, f5, f6, f7
+#define ARGS fp, r0, r1, r2, r3, r4, r5, r6, r7, t0, t1, t2, f0, f1, f2, f3, f4, f5, f6, f7
 typedef VM_CC uintptr_t Handler(PARAMS);

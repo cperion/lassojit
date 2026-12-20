@@ -1,15 +1,12 @@
 -- The stack VM, and its interpreter INTERP written in HIR (docs/JIT.md § The registerized VM).
 --
--- Two stacks, as in Forth. The data stack (its top: M) holds every value: a function's frame is its
--- segment of it, its locals (the arguments first) and above them its operands. The return stack (its
--- top: F) only holds return addresses. The registers r0 .. r(NREGS-1) cache the top cells of the data
--- stack, so the locals nearest the top are in registers and the deepest are in memory: allocation is
--- the stack's order.
+-- M is the native fp. Frame slots give values stable names across blocks;
+-- the function or loop bank assigns their register homes. Evaluation slots
+-- are independent of locals. The return IP sits immediately below local 0.
 --
 -- Calling convention: the caller pushes the arguments, which become the first locals of the callee's
--- frame; its other locals start as zeros (`frame n`). A call pushes its return address on the return
--- stack; a return leaves the result in the frame's first cell, drops the rest of the frame and pops the
--- return address. A tail call moves its arguments to the base of the frame.
+-- frame; its other locals start as zeros (`frame n`). A return replaces the saved IP with
+-- the result. A tail call reuses that IP and moves its arguments to the frame base.
 --
 -- The VM's code is LIR: a structured stack code (see lower.lua for how HIR becomes LIR):
 --   frame n  push x  pop x  perm n ...  bin p  tag  load  store  alloc  promote  promotev  kget
@@ -28,30 +25,28 @@ local SHAPE, META = hir.SHAPE, hir.META
 
 local vm = {}
 
--- The machine has NREGS registers for values, and NFREGS float registers for values known to be
--- FLOATs: a FLOAT's word is its double's bits (native/abi.h), so a float register holds the value
--- itself, and moving it to a word is a move. W: cells per frame on the return stack (a return
--- address), which sizes the stacks at the start of a run.
-vm.NREGS = 9                                   -- native/abi.h, native/generate.lua
-vm.NFREGS = 6                                  -- xmm0 .. xmm5; the backend keeps xmm6, xmm7 for itself
-vm.W = 1
-vm.REGS, vm.FREGS = {}, {}
-for j = 0, vm.NREGS - 1 do vm.REGS[#vm.REGS + 1] = "r" .. j end
-for j = 0, vm.NFREGS - 1 do vm.FREGS[#vm.FREGS + 1] = "f" .. j end
-function vm.is_freg(x) return type(x) == "string" and x:match("^f%d$") ~= nil end
-
--- Only the top t words cross an edge in the ring. Inside a unit, the stack
--- offset also selects the corresponding XMM slot for a proven float.
-function vm.home(turn, slot, kind)
-  local b, j = cell_of(slot)
-  if b ~= "S" then return slot end
-  local bank = kind == hir.FLOAT and vm.FREGS or vm.REGS
-  return bank[(turn + j) % #bank + 1]
+-- r0..r7 hold block values, t0..t2 evaluate expressions. A proven FLOAT
+-- uses the corresponding double argument where one exists.
+vm.NREGS, vm.NTEMPS, vm.NFREGS = 8, 3, 8
+vm.REGS, vm.FREGS, vm.TEMPS = {}, {}, {}
+local floats = {}
+for i = 1, vm.NFREGS do vm.FREGS[i] = "f" .. (i - 1) end
+for i = 1, vm.NREGS do
+  vm.REGS[i] = "r" .. (i - 1)
+  if i <= 5 then floats[vm.REGS[i]] = vm.FREGS[i] end
 end
-function vm.ring(t)
-  local m = {}
-  for j = 1, t do m["S" .. -j] = "r" .. (t - j) % vm.NREGS end
-  return m
+for i = 1, vm.NTEMPS do
+  vm.TEMPS[i] = "t" .. (i - 1)
+  floats[vm.TEMPS[i]] = vm.FREGS[5 + i]
+end
+function vm.register(i)
+  if i then return vm.REGS[i] or vm.TEMPS[i - vm.NREGS] end
+end
+function vm.home(r, kind) return kind == hir.FLOAT and floats[r] or r end
+function vm.arguments(n)
+  local map = {}
+  for i = 1, math.min(n, vm.NREGS) do map["S" .. (i - 1 - n)] = vm.REGS[i] end
+  return map
 end
 
 -- The cells an instruction pops and pushes. `arity`: a function's entry -> its parameter count.
@@ -114,8 +109,15 @@ function vm.INTERP(code, fn)
     for j = 1, k do l[1].ends[j] = at(j) end
     return l
   end
-  local function call_to(target, resume)
-    return { { "store", "F", 0, resume }, { "bin", "add", "F", "F", 1 }, { "dispatch", target } }
+  local function call_to(target, resume, n)
+    -- Open one word below the arguments, high to low. PE forwards these
+    -- bindings, so register arguments need no physical stack shuffle.
+    local l = {}
+    for j = 1, n do l[j] = { "store", "M", 1 - j, at(j) } end
+    l[n + 1] = { "store", "M", -n, resume }
+    l[n + 2] = { "bin", "add", "M", "M", 1 }
+    l[n + 3] = { "dispatch", target, argc = n }
+    return l
   end
   -- A tail call of `target` with the n arguments below the `above` cells on top of the stack, after `l`.
   local function tail_to(target, n, l, above)
@@ -125,7 +127,7 @@ function vm.INTERP(code, fn)
     for j = n, depth - 1 do l[#l + 1] = { "store", "M", j - depth, 0 } end
     l[#l + 1] = { "bin", "sub", "M", "M", depth - n }
     for j = 1, n do l[#l + 1] = { "const", "p" .. j, 0 } end
-    l[#l + 1] = { "dispatch", target }
+    l[#l + 1] = { "dispatch", target, argc = n }
     return l
   end
   local function binary(p, i)
@@ -173,23 +175,19 @@ function vm.INTERP(code, fn)
       local k = (i[2] == "count" or i[2] == "ast") and 1 or 2
       return produce(i, k, function(d) return { { "kget", d, i[2], at(k), k == 2 and at(1) or nil } } end)
     end,
-    -- the arguments stay where they are: they are the callee's first locals
-    call = function(i) return call_to(i[2], i.next) end,
+    call = function(i) return call_to(i[2], i.next, fn.arity[i[2]]) end,
     -- the function is on top of the stack, above its i[2] arguments
-    calli = function(i) return cat({ { "mov", "hk", at(1) } }, DROP(1), call_to("hk", i.next)) end,
+    calli = function(i) return cat({ { "mov", "hk", at(1) } }, DROP(1), call_to("hk", i.next, i[2])) end,
     -- the arguments, on top, move to the base of the frame; the rest of the frame is gone
     tail = function(i) return tail_to(i[2], fn.arity[i[2]], {}) end,
     -- the same, the function on top of the stack, above its i[2] arguments
     taili = function(i) return tail_to("hk", i[2], { { "mov", "hk", at(1) } }, 1) end,
-    -- the result takes the frame's first cell; the rest of the frame is gone with its cells
+    -- Read the link before the result takes its place.
     ret = function()
-      local l = { { "store", "M", -depth, at(1) } }
-      for j = 1, depth - 1 do l[#l + 1] = { "store", "M", -j, 0 } end
-      l[#l + 1] = { "bin", "sub", "M", "M", depth - 1 }
-      l[#l + 1] = { "bin", "sub", "F", "F", 1 }
-      l[#l + 1] = { "load", "ip", "F", 0 }
-      l[#l + 1] = { "store", "F", 0, 0 }
-      l[#l + 1] = { "dispatch", "ip" }
+      local l = { { "load", "ip", "M", -depth - 1 }, { "store", "M", -depth - 1, at(1) } }
+      for j = 1, depth do l[#l + 1] = { "store", "M", -j, 0 } end
+      l[#l + 1] = { "bin", "sub", "M", "M", depth }
+      l[#l + 1] = { "dispatch", "ip", argc = 1 }
       return l
     end,
     -- a C function, its arguments on the stack
@@ -214,7 +212,7 @@ function vm.INTERP(code, fn)
   }
 
   -- `h`: how many operands are on the stack at the start of `list`
-  local function run_list(list, h)
+  local function run_list(list, h, bank)
     local body = {}
     for _, i in ipairs(list) do
       local op = i[1]
@@ -227,21 +225,25 @@ function vm.INTERP(code, fn)
       end
       local fragment
       if op == "if" then
-        local function arm(l) return cat({ { "const", "x", 0 } }, run_list(l, h - 1)) end
+        local function arm(l) return cat({ { "const", "x", 0 } }, run_list(l, h - 1, bank)) end
         local branch = { "if", "x", arm(i[2]), arm(i[3]), after = i.after }
-        if fn then branch.ip, branch.frame = i.ip, fn.locals + h - 1 end
+        if fn then branch.ip, branch.frame, branch.bank = i.ip, fn.locals + h - 1, bank end
         fragment = cat({ { "mov", "x", at(1) } }, DROP(1), { branch })
       elseif op == "block" or op == "loop" then
-        fragment = { { op, run_list(i[2], h), live = i.live, after = i.after } }
+        fragment = { { op, run_list(i[2], h, i.bank or bank), live = i.live, after = i.after } }
       elseif op == "break" or op == "cont" then fragment = { i }
       else
         fragment = assert(handlers[op], op)(i)
         if fn and fragment[1][1] == "promote" then
-          fragment[1].ip, fragment[1].frame = i.ip, depth
+          fragment[1].ip, fragment[1].frame, fragment[1].bank = i.ip, depth, bank
         end
       end
       local first = fragment[1]
       first.address, first.inputs = i.ip, inputs
+      if first.ends then
+        if i.to then first.home = vm.register(bank[i.to])
+        else first.home = vm.TEMPS[h - #first.ends + 1] end
+      end
       if i.returned then
         -- The return address enters the pop directly; fallthrough skips it.
         fragment = { { "block", cat({ { "break", 0 } }, fragment) } }
@@ -252,7 +254,7 @@ function vm.INTERP(code, fn)
     end
     return body
   end
-  return run_list(code, fn and fn.params - fn.locals or 0)
+  return run_list(code, fn and fn.params - fn.locals or 0, fn and code[1].bank or code.bank)
 end
 
 -- INTERP instantiated over a whole program (an image, image.load), as the graph LBBV walks: its
@@ -291,29 +293,22 @@ function vm.instantiate(image)
   return { nodes = nodes, address = address, locals = locals, depth = depth }
 end
 
--- Room on the stacks: a unit that reaches memory above M or F, or moves them up, first makes sure it
--- exists (`ensure`).
+-- One check for the highest frame word the whole unit can touch.
 function vm.make_room(list)
-  local need = {}
+  local need = 0
   local function reach(l)
-    if l[1] == "bump" and type(l[3]) == "number" and l[3] > 0 then
-      local r = l[2]
-      need[r] = math.max(need[r] or 0, l[3])
-    end
+    if l[1] == "bump" then need = math.max(need, l[3]) end
     for _, x in ipairs(l) do
       if type(x) == "table" then reach(x)
       else
-        local b, o = cell_of(x)
-        if b == "S" and o >= 0 then need.M = math.max(need.M or 0, o + 1)
-        elseif b == "R" and o >= 0 then need.F = math.max(need.F or 0, o + 1) end
+        local _, o = cell_of(x)
+        if o then need = math.max(need, o + 1) end
       end
     end
   end
   reach(list)
-  local r = {}
-  if need.M then r[#r + 1] = { "ensure", "M", need.M } end
-  if need.F then r[#r + 1] = { "ensure", "F", need.F } end
-  return cat(r, list)
+  if need == 0 then return list end
+  return cat({ { "ensure", "M", need } }, list)
 end
 
 return vm

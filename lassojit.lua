@@ -65,7 +65,7 @@ local function run(bytes, input, fuse)
   local program = vm.instantiate(loaded)
   program.live = image.liveness(loaded.code)
   local new_backend = require "native.backend" (dump)
-  local J = lbbv.new(program, new_backend(vm.W, #hir.symbol_names(), input), { fuse = fuse, dump = dump, hot = hot })
+  local J = lbbv.new(program, new_backend(#hir.symbol_names(), input), { fuse = fuse, dump = dump, hot = hot })
   local t0 = os.clock()
   local got = lbbv.run(J, loaded.entry.main, input)
   J.stats.time = os.clock() - t0

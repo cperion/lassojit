@@ -38,7 +38,7 @@ local loaded = image.load(image.encode(image.compile(prog, order), order))
 local program = vm.instantiate(loaded)
 program.live = image.liveness(loaded.code)
 local input = { alu.int(n) }
-local J = lbbv.new(program, (require "native.backend" (false))(vm.W, #hir.symbol_names(), input),
+local J = lbbv.new(program, (require "native.backend" (false))(#hir.symbol_names(), input),
                    { fuse = arg[4] ~= "off" })
 local t1 = os.clock()
 local r = lbbv.run(J, loaded.entry.main, input)

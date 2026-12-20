@@ -8,7 +8,7 @@ local alu = require "alu"
 ffi.cdef [[
 typedef struct State State;
 typedef uint64_t Val;
-State *rt_new(size_t frame, size_t fields);
+State *rt_new(size_t fields);
 void rt_free(State *s);
 const char *rt_error(State *s);
 int rt_nregs(void);
@@ -54,20 +54,18 @@ return function(lib)
   end
   local function address(p) return tonumber(ffi.cast("uintptr_t", p)) end
 
-  -- A run: `frame` cells per frame, `fields` table slots, the arguments in the first registers, and a
-  -- code arena of `code` bytes. It is freed with the Lua value.
-  function native.new(frame, fields, args, code)
-    local s = lib.rt_new(frame, fields)
+  -- The run and its code arena are freed with the Lua value.
+  function native.new(fields, args, code)
+    local s = lib.rt_new(fields)
     assert(s ~= nil, "lassojit: cannot start a run")
     s = ffi.gc(s, lib.rt_free)
     assert(lib.rt_code(s, code) ~= 0, "lassojit: cannot map the code arena")
-    assert(#args <= 3, "too many arguments")
-    local w = ffi.new("Val[3]")
+    local w = ffi.new("Val[?]", #args)
     for i, a in ipairs(args) do w[i - 1] = encode(a) end
-    lib.rt_args(s, #args, w)
+    assert(lib.rt_args(s, #args, w) ~= 0, "lassojit: cannot allocate argument frame")
     return s
   end
-  -- A global cell, initialized to a number or zero: its offset from S.
+  -- A literal or scratch cell: its byte offset from the code arena base.
   function native.slot(s, n)
     local at = tonumber(lib.rt_slot(s, n == nil and lib.rt_int(0) or encode(n)))
     assert(at >= 0, "lassojit: out of global cells")

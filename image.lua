@@ -8,7 +8,8 @@
 --
 -- Code is the LIR as bytes, its structure as markers: `if` .. `else` .. `end`, `loop` .. `end`,
 -- `block` .. `end`; `break`/`cont` carry a depth, so there are no jump offsets and no CFG to recover.
--- An instruction is its opcode byte, then its operands:
+-- `frame` and `loop` carry a count and (local, register) pairs. Local slots
+-- not in the bank are frame-resident. An instruction is its opcode, then its operands:
 --   low 6 bits  the operation
 --   0x40        a `push` that is the variable's last read, a `pop` that only a return reaches, or a
 --               destination local follows the operands
@@ -69,8 +70,8 @@ function image.compile(prog, order)
     end
     -- the arguments are the first locals; the others start as zeros
     for _, p in ipairs(f.params) do slot(p) end
-    local list = lower(body, slot)
-    table.insert(list, 1, { "frame", n - #f.params })
+    local list = lower.code(body, slot, nil, f.params)
+    table.insert(list, 1, { "frame", n - #f.params, bank = list.bank })
     if name == "main" then halts(list) end
     functions[name], params[name], locals[name] = list, #f.params, n
   end
@@ -124,6 +125,11 @@ function image.encode(compiled, order)
       elseif op == "cstr" then str(i[2])
       elseif op == "break" or op == "cont" then uint(i[2]) end
       if i.to then loc(i.to) end
+      if op == "frame" or op == "loop" then
+        local names = util.sorted_keys(i.bank)
+        uint(#names)
+        for _, s in ipairs(names) do loc(s); byte(i.bank[s]) end
+      end
       if i.inputs then                           -- "@j" (a stack position) or a local, then a kind
         local keys = util.sorted_keys(i.inputs)
         uint(#keys)
@@ -194,6 +200,10 @@ function image.load(bytes)
       elseif name == "break" or name == "cont" then i = { name, uint() }
       else i = { name } end
       if flag and name ~= "pushl" and name ~= "pop" then i.to = loc() end
+      if name == "frame" or name == "loop" then
+        i.bank = {}
+        for _ = 1, uint() do local s = loc(); i.bank[s] = byte() end
+      end
       if band(b, 0x80) ~= 0 then
         i.inputs = {}
         for _ = 1, uint() do

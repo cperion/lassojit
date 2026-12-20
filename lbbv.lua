@@ -18,8 +18,7 @@
 --   stats      { versions, fusions, transfers }
 --   fuse       whether to fuse cycles; hot: after how many runs; dump: print the native code
 -- An entry is { version, at (where its native code starts), component, incoming (the sites linked to
--- it), fell (whether code falls into it) }. A version is { uid, node, ctx, residual, exits }. An exit is { node, ctx } and, for a dynamic exit, `dynamic`: "ip" (the value is the
--- next ip), { at = place } (the value is a promoted word) or { cell = name } (a promoted value).
+-- it), fell (whether code falls into it) }. A dynamic exit completes its target context with at(value).
 local hir = require "hir"
 local vm = require "vm"
 local pe = require "pe"
@@ -74,61 +73,46 @@ end
 -- PE a block of INTERP under its context. Known control is followed. The version ends at an `if` on an
 -- unknown value (two exits; each arm's context keeps what the arm learned), at a promotion of a value
 -- not yet known, or at the dispatch point when ip became unknown (a dynamic exit: ip is read at run
--- time). At each, the top stack cells not in memory stay cached in registers.
+-- time). Each exit chooses where the target's cells are: their homes (context.leave).
 local function compile_version(J, node, c)
   local nodes, address, live = J.program.nodes, J.program.address, J.program.live
-  local S = context.enter(c, vm.ring(c.cached))
-  -- an exit's target at instruction ip: its frame's depth (D, which each instruction sets) and locals
-  local function target(ip, map)
-    return { live = live[ip], frame = S.env.D and S.env.D.const, locals = J.program.locals[ip], map = map }
+  local S = context.enter(c)
+  local function target(st)
+    return { live = live[st.ip], frame = st.frame, locals = J.program.locals[st.ip], program = J.program }
   end
   local exits = {}
-  local id = node
+  local id, input = node, c.input
+  if id == vm.HEADER then id = assert(address[c.ip], "invalid dispatch address") end
   while true do
-    if S.env.ip.id and id == vm.HEADER then
-      local t = context.cached_top(S)
-      local moves, ip, facts = context.leave(S, { map = vm.ring(t) }, S.env.ip)
-      -- where it returns to is known when it is taken: the facts are then of that instruction's frame
-      local P = J.program
-      local ctx, project = facts(S, nil, t)
-      exits[#exits + 1] = { node = id, ctx = ctx, dynamic = "ip", at = function(to)
-        return project(to, { frame = P.depth[to], locals = P.locals[to], live = P.live[to] })
-      end }
-      for _, m in ipairs(moves) do S.out[#S.out + 1] = m end
-      pe.emit(S, { "exit", #exits, ip })
-      break
-    end
-    if id == vm.HEADER then id = assert(address[S.env.ip.const], "invalid dispatch address") end
     local n = nodes[id]
     if n.st.inputs then pe.bind_inputs(S, n.st.inputs) end
-    local promoted = n.op == "promote" and pe.promotion(S, n.st)
-    if promoted then
-      -- promote a run-time word into the context: the version ends with a dynamic exit carrying it,
-      -- and the next version, which starts at this statement, knows it (like `ip` after a return)
-      -- (a promoted value goes the same way, and is the constant of its cell there)
-      local ip, k = S.env.ip.const, -n.st[3][2]
-      local t = context.cached_top(S)
-      local moves, x, facts = context.leave(S, target(ip, vm.ring(t)), promoted)
-      local carried, dynamic = x, { cell = "S" .. -k }
-      if n.st[4] ~= nil then
-        carried, dynamic = hir.temp(), { at = "S" .. -k .. ">" .. n.st[4] }
-        pe.emit(S, { "load", carried, x, n.st[4] })
+    if hir.MEANING[n.op] then
+      local missing = pe.step(S, n.st, input)
+      input = nil
+      if missing then
+        local ip = n.st.ip
+        local moves, carried, facts = context.leave(S, target(n.st), missing)
+        local ctx = facts(S, ip)
+        exits[#exits + 1] = { node = id, ctx = ctx, at = function(value)
+          local next_ctx = copy(ctx)
+          next_ctx.input = value
+          return next_ctx
+        end }
+        for _, m in ipairs(moves) do S.out[#S.out + 1] = m end
+        pe.emit(S, { "exit", #exits, carried })
+        break
       end
-      exits[#exits + 1] = { node = id, ctx = facts(S, ip, t), dynamic = dynamic }
-      for _, m in ipairs(moves) do S.out[#S.out + 1] = m end
-      pe.emit(S, { "exit", #exits, carried })
-      break
-    elseif hir.MEANING[n.op] then pe.data(S, n.st); id = n.next
+      id = n.next
     elseif n.op == "if" then
       local cv = pe.read(S, n.cond)
       if cv.const ~= nil or cv.base then id = (cv.base or alu.truth(cv.const)) and n.t or n.e
       else
-        local ip, t = S.env.ip.const, context.cached_top(S)
-        local moves, cond, facts = context.leave(S, target(ip, vm.ring(t)), cv)
+        local ip = n.st.ip
+        local moves, cond, facts = context.leave(S, target(n.st), cv)
         local function arm(truth)                -- what each arm learns is in its context
           local path = pe.fork(S)
           pe.learn(path, cv, truth)
-          return facts(path, ip, t)
+          return facts(path, ip)
         end
         local ct, ce = arm(true), arm(false)
         exits[#exits + 1] = { node = n.t, ctx = ct }
@@ -138,7 +122,20 @@ local function compile_version(J, node, c)
                      after = {}, inputs = kind and { [cond] = kind } })
         break
       end
-    elseif n.op == "dispatch" then S.env.ip = pe.read(S, n.st[2]); id = vm.HEADER
+    elseif n.op == "dispatch" then
+      local to = pe.read(S, n.st[2])
+      if to.const ~= nil then id = assert(address[to.const], "invalid dispatch address")
+      else
+        local moves, ip, facts = context.leave(S, {}, to)
+        local P = J.program
+        local ctx, project = facts(S, nil)
+        exits[#exits + 1] = { node = vm.HEADER, ctx = ctx, at = function(dest)
+          return project(dest, { frame = P.depth[dest], locals = P.locals[dest], live = P.live[dest] })
+        end }
+        for _, m in ipairs(moves) do S.out[#S.out + 1] = m end
+        pe.emit(S, { "exit", #exits, ip })
+        break
+      end
     elseif n.op == "loop" or n.op == "block" or n.op == "break" or n.op == "cont" then id = n.next
     elseif n.op == "halt" then pe.emit(S, { "halt", pe.operand(S, pe.read(S, n.st[2])) }); break
     else error("version: " .. n.op) end
@@ -157,10 +154,12 @@ end
 
 -- A block reached under `c` that its generalization `g` serves: put c's state where g has it.
 local function adapter(J, node, c, g, site)
-  local S = context.enter(c, vm.ring(c.cached))
+  local S = context.enter(c)
   context.leave(S, { live = J.program.live[c.ip], frame = c.frame, locals = J.program.locals[c.ip],
-                     map = vm.ring(g.cached),
+                     map = vm.ring(g.cached), program = J.program,
                      objects = { refs = g.refs, objects = g.objects } })
+  -- Forgetting knowledge alone needs neither code nor another vertex.
+  if #S.out == 0 then return lbbv.entry(J, node, g, site) end
   pe.emit(S, { "exit", 1 })
   J.stats.versions = J.stats.versions + 1
   return install(J, { uid = J.stats.versions, node = node, ctx = c, residual = vm.make_room(S.out),
@@ -205,7 +204,7 @@ end
 -- where the exit's jump was, that jump is gone; otherwise the jump is linked by the run loop.
 local function resolve(J, r, value)
   local x = r.x
-  if not x.dynamic then
+  if not x.at then
     local fresh, placed = not x.link, false
     if fresh then
       if not J.versions[x.node .. "@" .. context.key(x.ctx)] then flip(J, r) end
@@ -216,16 +215,7 @@ local function resolve(J, r, value)
   end
   x.links = x.links or {}
   if x.links[value] then return x.links[value], false end
-  local c = copy(x.ctx)
-  if x.dynamic == "ip" then c = x.at(value)
-  elseif x.dynamic.cell then                     -- the promoted value is its cell's in the next block
-    c.consts = copy(x.ctx.consts)
-    c.consts[x.dynamic.cell] = value
-  else                                           -- the promoted word is known in the next block
-    c.places = copy(x.ctx.places)
-    c.places[x.dynamic.at] = value
-  end
-  x.links[value] = lbbv.entry(J, x.node, c)
+  x.links[value] = lbbv.entry(J, x.node, x.at(value))
   return x.links[value], true
 end
 

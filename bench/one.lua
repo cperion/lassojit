@@ -2,8 +2,10 @@
 --
 --   luajit bench/one.lua lassojit <program> <n> <fuse: on|off>
 --   luajit bench/one.lua luajit   <program> <n>
+--   luajit bench/one.lua lua      <program> <n> <fuse: on|off>
 --
--- lassojit runs lisp/<program>.lisp on n; LuaJIT runs bench/lua/<program>.lua, the same program in Lua.
+-- lassojit runs lisp/<program>.lisp on n; LuaJIT runs bench/lua/<program>.lua, the same program in Lua;
+-- `lua` is lassojit running that Lua program (lua.lua).
 -- Prints one line: `key=value` pairs. `run` is the time of the run alone, in seconds: for lassojit,
 -- from the first instruction to the result, compiling versions and regions included; compiling the
 -- image and loading the backend are `setup`.
@@ -22,9 +24,16 @@ end
 jit.off()                                        -- as lassojit.lua: its compiler runs interpreted
 local hir, vm, image, lbbv, alu = require "hir", require "vm", require "image", require "lbbv", require "alu"
 local t0 = os.clock()
-local f = assert(io.open(root .. "lisp/" .. name .. ".lisp", "rb"))
-local prog, order = require("lisp").program(f:read("*a"))
-f:close()
+local prog, order
+if engine == "lua" or engine == "luai" then
+  local f = assert(io.open(root .. "bench/lua/" .. name .. ".lua", "rb"))
+  prog, order = require("lua")[engine == "lua" and "program" or "interpreted"](f:read("*a"))
+  f:close()
+else
+  local f = assert(io.open(root .. "lisp/" .. name .. ".lisp", "rb"))
+  prog, order = require("lisp").program(f:read("*a"))
+  f:close()
+end
 local loaded = image.load(image.encode(image.compile(prog, order), order))
 local program = vm.instantiate(loaded)
 program.live = image.liveness(loaded.code)

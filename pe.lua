@@ -79,6 +79,7 @@ end
 local function where(S, id)
   local l = S.locations[id]
   for _, r in ipairs(vm.REGS) do if l[r] then return r end end
+  for _, r in ipairs(vm.FREGS) do if l[r] then return r end end
   local best
   for x in pairs(l) do if not best or x < best then best = x end end
   return best
@@ -110,14 +111,24 @@ local function free(S, loc, skip)
 end
 -- `loc` is about to be overwritten. If it holds the last copy of a value still needed, the value moves
 -- first: to the memory of a cell holding it (a spill), else to a temp.
-local function clobber(S, loc, skip)
+local function clobber(S, loc, skip, st)
   local id = S.holder[loc]
   if id and count(S.locations[id]) == 1 and needed(S, id, skip) then
     local t
     local cells = {}
     for k, v in pairs(S.env) do if v.id == id and cell_of(k) and k ~= loc then cells[#cells + 1] = k end end
     table.sort(cells)
-    for _, c in ipairs(cells) do if free(S, c, skip) then t = c; break end end
+    -- The pending instruction already names its physical operands. Even a
+    -- last use must survive the spill inserted immediately before it.
+    for _, c in ipairs(cells) do
+      if free(S, c, skip) then
+        t = c
+        if st then
+          for i = 3, #st do if st[i] == c then t = nil; break end end
+        end
+        if t then break end
+      end
+    end
     t = t or hir.temp()
     S.out[#S.out + 1] = { "mov", t, loc }
     hold(S, t, id)
@@ -338,13 +349,6 @@ local function slot_of(S, x)
   local p = S.env[x[1]]
   return cell(p.base, p.offset + x[2])
 end
--- Where a value written to a slot is computed: a stack cell's register in the ring, a frame cell's
--- register if the unit caches it, else the slot itself.
-local function home(S, s)
-  local b, o = cell_of(s)
-  if b == "S" and S.turn then return "r" .. (o + S.turn) % vm.NREGS end
-  return S.cache and S.cache[s] or s
-end
 
 ---------------------------------------------------------------------------------------------------------
 -- The partial binding: the leaves of hir.MEANING on PE's values
@@ -361,9 +365,9 @@ function partial.write(S, s, v)
   if v.compute then
     local skip = { [s] = true }
     for _, e in ipairs(S.consumed or {}) do skip[slot_of(S, e)] = true end   -- operands consumed here
-    local h = home(S, s)
+    local h = S.turn and vm.home(S.turn, s, v.kind) or s
     local st = v.compute(h); annotate(S, st)     -- the operands are read before `h` is overwritten
-    clobber(S, h, skip)
+    clobber(S, h, skip, st)
     S.out[#S.out + 1] = st
     -- an operation PE only knew of is now computed: its value is the one PE knew of
     local id = v.id or new_value(S)
@@ -432,16 +436,8 @@ function partial.alloc(S, n)
   return result(function(h) return { "alloc", h, x } end)
 end
 -- A word at a known offset, or at an index PE has a value for, is a place, whatever the base.
--- What a place holds, when PE can still give it: a constant, an object PE follows, or a value with a
--- location. A value whose every location was reused is gone: the place is forgotten, to be loaded again.
-local function known_place(S, id, off)
-  local words = S.places[id]
-  local v = words and words[off]
-  if not v then return end
-  v = refine(S, v)
-  if v.const ~= nil or where(S, v.id) then return v end
-  words[off] = nil
-end
+-- A place can retain its identity and proofs after its last physical copy
+-- is gone. Reload into that identity; only a store can change the word.
 local function pointer(S, o)
   if o.base then escape(S, o) end
   return resolve(S, o)
@@ -450,16 +446,20 @@ function partial.load(S, o, i, op)
   if o.base and i.const ~= nil then
     local off = o.offset + i.const
     local object = S.heap[o.base]
-    if object then return refine(S, object.words[off] or { const = 0 }) end
-    return partial.read(S, cell(o.base, off))
+    if not object then return partial.read(S, cell(o.base, off)) end
+    return refine(S, object.words[off] or { const = 0 })
   end
   o = pointer(S, o)
   local off = i.const or "@" .. i.id
-  local known = known_place(S, o.id, off)
-  if known then return known end
+  local words = S.places[o.id]
+  local v = words and words[off]
+  if v then
+    v = refine(S, v)
+    if v.const ~= nil or where(S, v.id) then return v end
+  end
   local x, y = operand(S, o), operand(S, i)
   return result(function(h) return { op or "load", h, x, y } end, {
-    kind = (i.const == SHAPE or i.const == LEN) and INT or nil, at = { o.id, off } })
+    id = v and v.id, kind = (i.const == SHAPE or i.const == LEN) and INT or nil, at = { o.id, off } })
 end
 -- Where nothing is promoted, a promotion is the load.
 -- Promoting a value: at run time, the value itself (lbbv.lua has made it known); compiled ahead of
@@ -476,16 +476,26 @@ function partial.green(S, s)
   local name = slot_of(S, s)
   if cell_of(name) == "S" then S.green[name] = true end
 end
--- The object whose word a `promote` statement asks for, when the word is not yet known: the version
--- must end there (lbbv.lua). Nil when it is known, or in an object PE follows.
-function pe.promotion(S, st)
-  local x = partial.read(S, st[3])
-  if st[4] == nil then                           -- a value: known, or the version ends
-    if x.const ~= nil or x.base then return nil end
-    return x
+-- An incremental step either executes the statement or requests its missing
+-- input. A promoted word uses ordinary load forwarding, including virtual words.
+function pe.step(S, st, input)
+  if st[1] == "promote" then
+    local x, off = partial.read(S, st[3]), st[4]
+    if input ~= nil then
+      if off == nil then S.learned[x.id] = input
+      elseif x.base then S.heap[x.base].words[x.offset + off] = { const = input }
+      else remember(S, x.id, off, { const = input }) end
+    else
+      local v = off ~= nil and partial.load(S, x, { const = off }) or x
+      if v.compute then
+        local t = hir.temp()
+        partial.write(S, t, v)
+        return S.env[t]
+      end
+      if v.id then return v end
+    end
   end
-  if x.base or (x.id and known_place(S, x.id, st[4])) then return nil end
-  return x
+  pe.data(S, st)
 end
 -- A store through a pointer PE did not allocate is written through. Another such pointer may be the
 -- same object, and two offsets that are not both numbers may be the same word: what PE knows of such
@@ -500,7 +510,8 @@ function partial.store(S, o, i, v)
   if o.base and i.const ~= nil then
     local off = o.offset + i.const
     local object = S.heap[o.base]
-    if object then object.words[off] = v else S.env[cell(o.base, off)] = v end
+    if not object then S.env[cell(o.base, off)] = v; return end
+    object.words[off] = v
     return
   end
   o = pointer(S, o)
@@ -615,11 +626,13 @@ end
 
 function pe.fork(S)
   local heap = {}
-  for id, o in pairs(S.heap) do heap[id] = o.real and o or { words = copy(o.words) } end
+  for id, o in pairs(S.heap) do
+    heap[id] = o.real and o or { words = copy(o.words) }
+  end
   return { scope = S.scope, env = copy(S.env), ops = copy(S.ops), learned = copy(S.learned),
            heap = heap, places = copy_rows(S.places), holder = copy(S.holder), locations = copy_rows(S.locations),
            green = copy(S.green),
-           out = {}, turn = S.turn, cache = S.cache, stack_base = S.stack_base, static = S.static }
+           out = {}, turn = S.turn, stack_base = S.stack_base, static = S.static }
 end
 local function same(a, b)
   return (a.const ~= nil and a.const == b.const) or (a.id ~= nil and a.id == b.id)
@@ -836,6 +849,11 @@ run = function(S, list, loops, exits)
       local a = {}
       for i, x in ipairs(st[3]) do a[i] = operand(S, partial.read(S, x)) end
       emit(S, { "tail", st[2], a })
+      return true
+    elseif op == "taili" then
+      local a = {}
+      for i, x in ipairs(st[3]) do a[i] = operand(S, partial.read(S, x)) end
+      emit(S, { "taili", operand(S, partial.read(S, st[2])), a })
       return true
     else error("pe: " .. op) end
   end

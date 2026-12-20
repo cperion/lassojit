@@ -1,4 +1,4 @@
--- The runtime for the backend, over rt.c through LuaJIT's FFI: `api(lib, stencils)` -> { new, slot,
+-- The runtime for the backend, over rt.c through LuaJIT's FFI: `api(lib)` -> { new, slot,
 -- write, enter, stencils, nregs, symbol, ccall, cload, cstore, cstr }. `lib` is rt.c: `ffi.load` of
 -- rt.so, or `ffi.C` when it is linked into the executable. Numbers cross as alu numbers (an INT is a
 -- Lua number, a FLOAT an `alu.float`); addresses as Lua numbers (exact: they are below 2^48).
@@ -12,6 +12,8 @@ State *rt_new(size_t frame, size_t fields);
 void rt_free(State *s);
 const char *rt_error(State *s);
 int rt_nregs(void);
+extern const unsigned char rt_stencils[];
+extern const uint32_t rt_stencils_size;
 Val rt_int(int64_t n);
 Val rt_float(double d);
 int rt_args(State *s, int n, const Val *v);
@@ -28,7 +30,20 @@ int rt_cload(int t, const void *p, int64_t *ri, double *rd);
 void rt_cstore(int t, void *p, int64_t i, double d);
 ]]
 
-return function(lib, stencils)
+return function(lib)
+  -- The linker maps the records read-only. Decode the index once, then only
+  -- the templates actually selected by the backend.
+  local buf = require("string.buffer").new()
+  local size = lib.rt_stencils_size
+  local index = buf:set(lib.rt_stencils, size):decode()
+  local start = size - #buf
+  local stencils = setmetatable({}, { __index = function(t, name)
+    local offset = index[name]
+    if not offset then return nil end
+    local template = buf:set(lib.rt_stencils, size):skip(start + offset):decode()
+    t[name] = template
+    return template
+  end })
   local native = { stencils = stencils, nregs = lib.rt_nregs() }
 
   -- An alu number as a word.

@@ -366,9 +366,10 @@ For example, with `t = 2`, `S-2` arrives in `r0` and `S-1` in `r1`. A push can c
 that would be overwritten. It then advances `M` by one word. If the push and a pop cancel
 inside one version, no net `M` adjustment is needed.
 
-`context.cached_top` stops at a clean memory cell, an unbound cell or a virtual object. It also
-reserves registers for virtual words and a result. Thus register pressure can change a boundary
-layout without changing the meaning of the program.
+`context.leave` walks down from the top of the running frame, stopping at a dead, clean,
+unbound or virtual cell. It reserves room for reachable virtual words and one result.
+Inside a unit `vm.home` uses the same offset rule in the float bank for proven FLOAT results.
+At a version boundary the cache is always the word ring: only its depth crosses the edge.
 
 ### Memory: registers cache cells
 
@@ -400,6 +401,10 @@ PE distinguishes bindings it controls from observations that a store through an 
   hold it, its size, and each word as a constant, the value of a cell, another fresh object, or a
   register. Its words take the registers the cache leaves free, keeping one for a result. An object
   whose words do not fit escapes, together with the objects it refers to and that refer to it.
+- **A proof does not require a copy.** A fact can name the contents of a place such as
+  `S-2>0` or `S-2>@S-1` when its base and index are live cells. On entry the word has an
+  identity, not a location. A reload gives it a location and retains its proofs. A possibly
+  aliasing store breaks the link between the place and that identity.
 - **Aliasing.** Stack addresses never escape: nothing can take the address of a local, so a
   store through a pointer PE does not know never touches them. Places through pointers PE did not
   allocate may be the same word. A store through one forgets every place that might be its word: the
@@ -627,7 +632,8 @@ the context. A version is `PE` of one block of `INTERP` under its context.
 entry(node, c) -> Entry =
     if table[(node, c)] exists: return it
     if a previous context with the same skeleton yields a generalization g:
-        cache and return an adapter from (node, c) to (node, g)
+        if no physical moves are needed: reuse entry(node, g)
+        otherwise generate the moves from c to g and exit to entry(node, g)
     record c under its skeleton
     (low, exits) = compile_version(node, c)
     v = Version { node = node, ctx = c, low = low, code = backend(low), exits = exits }
@@ -647,7 +653,7 @@ compile_version(node, c) =
       - at the dispatch point, when part of the context became unknown (e.g. `ip` after a return):
             leave; emit a dynamic exit that carries the unknown value;
       - at a promotion of a value not yet known as a fact:
-            leave; emit a dynamic exit that carries the value; the next version has it as a fact;
+            leave; emit a dynamic exit carrying the missing input; resume at this operation;
       - at the end of the program.
     leave = choose the target layout: the cached top cells in the ring (S-1 .. S-t in
             r(t-1) .. r0), other live cells in memory, fresh objects carried or escaped.
@@ -657,13 +663,15 @@ compile_version(node, c) =
 
 ### Generalization
 
-Versions of a block are compared by their **skeleton**: the context without the values of its
-constants. If a block is reached under a context whose skeleton matches an earlier version's, and
-only constants differ, the constants are not a property of the block. They are generalized:
+A block's **skeleton** includes the entry layout, facts by operation shape, aliases and
+virtual roots, not the whole graph behind each root. The input of a dynamic exit is exact:
+a return selects the IP, a promotion supplies the missing operand for the resuming operation.
+The latter is consumed once. It does not make the source cell permanently green.
+Other differences between visits generalize as follows:
 
 - cell constants that differ are forgotten; the incoming words still occupy the target layout;
-- fresh-object words whose constants differ become registers. When no register is left, their
-  object escapes;
+- varying virtual words use the same register layout as at an ordinary exit. A graph that
+  changes structure or no longer fits escapes;
 - places whose values differ are forgotten;
 - known operations stay known. A generalized word keeps its tag.
 
@@ -677,9 +685,9 @@ stays green whatever it holds next; contexts carry the green cells. The values a
 must be bounded (program counters are): that is the writer's part. `lisp/interp.lisp` marks its `pc`
 (`(promote! pc)`): its loop is then specialized away, the guest program compiled through it.
 
-An **adapter** is an executable version that converts the incoming layout to the generalized
-one, then exits to the same node under the generalized context. It may have to materialize
-objects or move their words. The adapter does not re-execute the guest instruction.
+Forgetting a fact requires no executable code. Only a physical change, such as materializing
+a virtual object, needs an **adapter**. It performs those moves and exits to the generalized
+entry without executing the guest instruction.
 
 A static exit starts at a stub. The first transfer resolves its target and can compile a missing
 version. Once linked, execution can pass directly to that version without returning to Lua.
@@ -770,12 +778,11 @@ compile_region(C):
 The two PE runs have different exit contracts (`fusion.lua`):
 
 1. **Remove intermediate placement decisions.** Interpret the composed residual using the
-   label's entry layout. For each remaining exit, reconstruct the arriving VM state and put
-   its live cells in memory. This gives lowering a program that does not depend on the old
-   destination cache.
-2. **Choose the final placement.** Lower that program and specialize `INTERP` on it. Put its
-   operand stack above the cells the residual names. At each transfer, satisfy the actual
-   target's cache and virtual-object layout.
+   label's entry layout. Leave stack cells in memory. Carry virtual graphs in the exit context;
+   their runtime words are ordinary variables live at that exit, not allocations and stores.
+2. **Choose the final placement.** Lower the residual and specialize `INTERP` on it. Put its
+   operand stack above the cells it names. At each exit reconstruct the virtual words from
+   their variables and satisfy the destination's ring and object layout.
 
 ### Dynamic edges
 

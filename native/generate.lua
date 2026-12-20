@@ -92,6 +92,9 @@ for p, o in pairs(cmp) do
   step("f"..p, "DAB", function(d,a,b) return ("%s=mkint(%s%s%s);"):format(d,a,o,b) end, "wff")
 end
 step("unbox", "DA", function(d,a) return ("{ double v=0; number_of(%s,&v); %s=v; }"):format(a,d) end, "fw")
+-- a word PE proved a FLOAT: its bits are the double
+step("unboxd", "DA", function(d,a) return ("%s=double_value(%s);"):format(d,a) end, "fw")
+step("fmov", "DA", function(d,a) return ("%s=%s;"):format(d,a) end, "ff")
 step("box", "DA", function(d,a) return ("%s=mkdouble(%s);"):format(d,a) end, "wf")
 
 -- The FFI (backend.lua), one stencil of each kind per C type (hir.CTYPES; ptr, cstr and bool are i64,
@@ -164,8 +167,8 @@ end)
 generate("exit", "A", function(a)
   local save = {}
   for j = 0, NREGS - 1 do save[#save + 1] = ("S->r[%d]=r%d;"):format(j, j) end
-  -- Float registers are scratch; only boxed words survive an exit.
-  for j = 0, NFREGS - 1 do save[#save + 1] = ("(void)f%d;"):format(j) end
+  -- float registers are VM state too: cells live there (vm.lua)
+  for j = 0, NFREGS - 1 do save[#save + 1] = ("S->f[%d]=f%d;"):format(j, j) end
   return "S->out="..a.."; S->F=F; S->M=M; "..table.concat(save, " ").." return (uintptr_t)ID;"
 end)
 

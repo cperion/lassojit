@@ -1,4 +1,5 @@
--- The benchmarks: lassojit (fusion on and off) and LuaJIT on the programs of lisp/, each at two sizes.
+-- The benchmarks: lassojit (fusion on and off) on the programs of lisp/, lassojit on the same programs in Lua
+-- (bench/lua/, through lua.lua), and LuaJIT on those, each at two sizes.
 --
 --   luajit bench/run.lua [program ...]
 --
@@ -9,7 +10,8 @@
 local root = arg[0]:match("^(.*/)bench/") or "./"
 local SIZES = {                                  -- program, smaller input, larger input
   { "sieve", 1000000, 10000000 }, { "sort", 10000, 30000 }, { "mandel", 300, 950 },
-  { "queens", 8, 9 }, { "bodies", 200000, 2000000 }, { "interp", 100000, 1000000 }, { "fib", 30, 33 },
+  { "queens", 8, 9 }, { "bodies", 200000, 2000000 }, { "interp", 100000, 1000000 }, { "threaded", 100000, 1000000 },
+  { "fib", 30, 33 },
 }
 local wanted = {}
 for _, a in ipairs(arg) do wanted[a] = true end
@@ -33,7 +35,7 @@ print("program  engine         slope   small   large  versions fusions transfers
 for _, s in ipairs(SIZES) do
   local name, a, b = s[1], s[2], s[3]
   if next(wanted) == nil or wanted[name] then
-    for _, e in ipairs { { "lassojit", "on" }, { "lassojit", "off" }, { "luajit" } } do
+    for _, e in ipairs { { "lassojit", "on" }, { "lassojit", "off" }, { "lua", "on" }, { "luajit" } } do
       local ta = measure(e[1], name, a, e[2])
       local tb, fb = measure(e[1], name, b, e[2])
       local label = e[2] and (e[1] .. " " .. e[2]) or e[1]

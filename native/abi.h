@@ -86,6 +86,7 @@ struct State {
     Box *heap;
     void *jump;                              // where a helper's error returns to (rt_run)
     Val r[NREGS], out;
+    double f[NFREGS];                        // the float registers, across an exit (vm.lua: cells' homes)
     Val globals[];
 };
 

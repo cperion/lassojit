@@ -42,6 +42,11 @@ local function show(v) return v == nil and "nothing" or alu.show(v) end
 local inf = math.huge
 local big = 2147483647                            -- 2^31 - 1, the largest INT
 local tests = {                                  -- name, inputs (n, f, k), body of main
+  { "a changing promoted word", { 12, 0, 0 },
+    { { "alloc", "a", "n" }, { "const", "i", 0 },
+      { "loop", { { "store", "a", "k", "i" }, { "promote", "v", "a", 0 },
+        { "bin", "add", "i", "i", 1 }, { "bin", "lt", "c", "i", "n" },
+        { "if", "c", {}, { { "break" } } } } }, { "ret", "v" } } },
   { "both breaks reach the loop exit", { 1, 0, 0 },
     { { "bin", "eq", "c", "n", 1 }, { "loop", { { "if", "c", { { "break" } }, {} }, { "break" } } },
       { "ret", "c" } } },
@@ -132,6 +137,37 @@ table.insert(tests, { "floats in an array and a table", { 0, F(0.1), 0 },
     { "tget", "w", "t", "y" }, { "bin", "add", "r", "p", "q" }, { "bin", "add", "r", "r", "u" },
     { "bin", "add", "r", "r", "w" }, { "bin", "div", "z", "z", 1 }, { "bin", "div", "r", "r", "z" }, { "ret", "r" } } })
 
+-- Scalar reference cases for a future width-4 loop specialization. Exercise every tail length,
+-- including shifted in-place writes where later iterations must observe earlier stores.
+local function elementwise(shifted)
+  local source = shifted and "a" or "b"
+  local out_index = shifted and "j" or "i"
+  return {
+    { "anew", "a", 12 }, { "anew", "b", 12 }, { "const", "i", 0 },
+    { "loop", { { "bin", "lt", "c", "i", 12 },
+      { "if", "c", { { "bin", "add", "x", "i", "f" }, { "aset", "a", "i", "x" },
+        { "bin", "mul", "y", "x", F(2.0) }, { "aset", "b", "i", "y" },
+        { "bin", "add", "i", "i", 1 } }, { { "break" } } } } },
+    { "const", "i", 0 },
+    { "loop", { { "bin", "lt", "c", "i", "n" },
+      { "if", "c", { { "bin", "add", "j", "i", 1 }, { "aget", "x", source, "i" },
+        { "bin", "add", "x", "x", F(1.0) }, { "aset", "a", out_index, "x" },
+        { "bin", "add", "i", "i", 1 } }, { { "break" } } } } },
+    { "const", "i", 0 }, { "const", "sum", F(0.0) },
+    { "loop", { { "bin", "lt", "c", "i", 12 },
+      { "if", "c", { { "aget", "x", "a", "i" }, { "bin", "add", "weight", "i", 1 },
+        { "bin", "mul", "x", "x", "weight" }, { "bin", "add", "sum", "sum", "x" },
+        { "bin", "add", "i", "i", 1 } }, { { "break" } } } } },
+    { "ret", "sum" },
+  }
+end
+for n = 0, 9 do
+  for _, shifted in ipairs { false, true } do
+    table.insert(tests, { (shifted and "shifted alias " or "elementwise ") .. n,
+      { n, F(0.25), 0 }, elementwise(shifted) })
+  end
+end
+
 local failed, runs = 0, 0
 local function fail(...) failed = failed + 1; if failed <= 30 then print(...) end end
 
@@ -163,11 +199,46 @@ do
   local context, pe = require "context", require "pe"
   local c = { cached = 1, equal = {}, refs = {}, objects = {}, places = {}, known = {},
               consts = { ["S-1"] = 0, ["S-2"] = 0 } }
-  local S = context.enter(c, vm.ring(1))
+  local S = context.enter(c)
   for _, k in ipairs { 0, F(0.0), F(0.0), F(-0.0) } do
     pe.materialize(S, { { "r0", { const = k } }, { "S-2", { const = 0 } } })
   end
   assert(#S.out == 2 and S.out[1][3] == F(0.0) and S.out[2][3] == F(-0.0))
+end
+
+-- A memory proof survives projection without a physical copy. A store through
+-- another pointer may alias the word, but a different constant offset cannot.
+do
+  local context, pe = require "context", require "pe"
+  local function at(index)
+    local S = pe.new_state()
+    S.env.M, S.env.F = { base = "M", offset = 0 }, { base = "F", offset = 0 }
+    pe.data(S, { "load", "x", "S-1", index })
+    pe.bind_inputs(S, { x = { tag = hir.INT } })
+    local _, _, facts = context.leave(S, { frame = 2, locals = 0 })
+    return facts(S, 1)
+  end
+  local c, d = at(0), at(1)
+  assert(context.key(c) ~= context.key(d) and context.skeleton(1, c) == context.skeleton(1, d))
+  for off = 0, 1 do
+    local S = context.enter(c)
+    pe.data(S, { "store", "S-2", off, 1 })
+    pe.data(S, { "load", "x", "S-1", 0 })
+    assert(S.out[2][1] == "load")
+    pe.data(S, { "tag", "t", "x" })
+    assert((S.env.t.const == hir.INT) == (off == 1))
+  end
+end
+
+-- The old S-1 still feeds the multiply, even though its logical value is now r3.
+do
+  local pe = require "pe"
+  local S = pe.new_state()
+  pe.data(S, { "mov", "x", "S-1" })
+  pe.data(S, { "mov", "S-1", "r3" })
+  pe.data(S, { "bin", "mul", "r3", "x", "x", ends = { "x" } })
+  assert(S.out[1][1] == "mov" and S.out[1][2] ~= "S-1")
+  assert(S.out[2][1] == "bin" and S.out[2][4] == "S-1")
 end
 
 -- 2. programs
@@ -189,7 +260,7 @@ end
 local lisp_tests = {
   { "sieve", "sieve.lisp", 100 }, { "sort", "sort.lisp", 30 }, { "mandel", "mandel.lisp", 10 },
   { "queens", "queens.lisp", 5 }, { "bodies", "bodies.lisp", 10 }, { "interp", "interp.lisp", 20 },
-  { "ffi", "ffi.lisp", 7 },
+  { "ffi", "ffi.lisp", 7 }, { "threaded", "threaded.lisp", 20 },
   -- C calls: doubles and int64s in mixed order, and an argument of the wrong kind (lisp.lua, expand.lua)
   { "ccall", [[
       (define (main n)
@@ -200,6 +271,53 @@ local lisp_tests = {
             (set! k (+ k (ccall labs i64>i64 (- 0 i)))))
           (+ s k)))]], 50 },
   { "ccall with a float for an int", "(define (main n) (ccall labs i64>i64 1.5))", 1 },
+  -- include (each file once), a C function under another name, the kind predicates (lisp.lua)
+  { "include, aliases, kinds", [[
+      (include "lib/io.lisp") (include "lib/io.lisp")
+      (extern ((absval labs) i64 -> i64))
+      (define (main n)
+        (let ((k 0))
+          (for (i 0 n) (set! k (+ k (absval (- 0 i)) (int? i) (* 10 (float? (* i 0.5))) (int? 0.5))))
+          (+ k (flush))))]], 20 },
+  -- The promoted input must survive until the tail-called interpreter resumes.
+  { "a promoted argument", [[
+      (define (step pc acc n)
+        (promote! pc)
+        (if (< acc n) (step (+ (mod (+ pc 1) 3) (ccall labs i64>i64 0)) (+ acc pc) n) acc))
+      (define (main n) (step 0 0 n))]], 50 },
+  -- closures (lisp.lua): a counter assigning what it captured (a box), closures as values and in a
+  -- table, nested lambdas, two closures sharing a box, a named function as a closure (fn)
+  { "closures", [[
+      (define (counter start)
+        (let ((n start))
+          (lambda (step) (set! n (+ n step)) n)))
+      (define (compose f g) (lambda (x) (funcall f (funcall g x))))
+      (define (adder k) (lambda (x) (+ x k)))
+      (define (twice x) (* 2 x))
+      (define (fold f acc n)
+        (if (= n 0) acc (fold f (funcall f acc n) (- n 1))))
+      (define (main n)
+        (let ((c (counter 10))
+              (h (compose (adder 3) (fn twice)))
+              (t (table))
+              (total 0))
+          (put! t 'f (lambda (a b) (+ a (* b b))))
+          (for (i 0 n) (funcall c i))
+          (let ((shared 0))
+            (let ((inc (lambda () (set! shared (+ shared 1)) shared))
+                  (get (lambda () shared)))
+              (funcall inc) (funcall inc)
+              (set! total (+ (funcall c 0) (funcall h n) (fold (get t 'f) 0 n)
+                             (* 1000 (funcall get))
+                             (funcall (funcall (lambda (a) (lambda (b) (- a b))) 100) 1)))))
+          total))]], 10 },
+  -- a metatable hook is a raw function reference (code), not a closure
+  { "a hook", [[
+      (define (vadd a b) (+ (get a 'x) b))
+      (define (main n)
+        (let ((t (table)) (mt (table)))
+          (put! t 'x 5) (put! mt '@add (code vadd)) (setmeta! t mt)
+          (+ t n)))]], 10 },
   -- main has no caller: its tail call is a call (image.lua)
   { "a tail call out of main", "(define (twice x) (* 2 x)) (define (main n) (twice n))", 10 },
   -- a generalized context follows a fresh table only a fresh array holds (context.leave)
@@ -238,6 +356,118 @@ for _, t in ipairs(lisp_tests) do
     runs = runs + 1
     if not (ok0 and ok and same(got, expect)) then
       fail(("FAIL lisp %s (fusion %s): expected %s, got %s"):format(name, fuse and "on" or "off",
+        ok0 and show(expect) or expect, ok and show(got) or got))
+    end
+  end
+end
+
+-- Lua (lua.lua): the programs of bench/lua/ on small inputs, and the shapes of the language. Each
+-- result must be the reference's, and the number LuaJIT gives running the same source.
+local lua_tests = {
+  { "sieve", "sieve.lua", 100 }, { "sort", "sort.lua", 30 }, { "mandel", "mandel.lua", 10 },
+  { "queens", "queens.lua", 5 }, { "bodies", "bodies.lua", 10 }, { "interp", "interp.lua", 20 },
+  { "threaded", "threaded.lua", 20 }, { "fib", "fib.lua", 15 },
+  -- truth: 0 is true, nil and false are not; and/or give values; not
+  { "truth", [[return function(n)
+      local s, z, none, no = 0, 0, nil, false
+      if z then s = s + 1 end
+      if none then s = s + 10 end
+      if no then s = s + 100 end
+      if not none and not no then s = s + 1000 end
+      local a = none or n
+      local b = n and 7
+      local c = no or none
+      if c == nil then s = s + 10000 end
+      return s + a * 100000 + b * 1000000
+    end]], 3 },
+  -- closures: a counter assigning what it captured (a box), closures as values, a local function its
+  -- own closure captures, a call with the closure as an argument
+  { "closures", [[
+      local function counter()
+        local c = 0
+        return function() c = c + 1; return c end
+      end
+      local function apply(f, x) return f(x) end
+      local function fact(n) if n <= 1 then return 1 end return n * fact(n - 1) end
+      local function me() return me end
+      return function(n)
+        local a, b = counter(), counter()
+        a(); a()
+        local s = a() * 100 + b()
+        if me() == me then s = s + 1000 end
+        local k = 5
+        s = s + apply(function(x) return x + k end, n) * 10000
+        return s + apply(fact, n) * 1000000
+      end]], 4 },
+  -- loops: repeat with a local in until, a negative and a float step, break out of a nested loop,
+  -- ipairs, and the loop's variable assigned in its body
+  { "loops", [[return function(n)
+      local s, i = 0, 0
+      repeat local j = i * 2; s = s + j; i = i + 1 until j >= n
+      for k = n, 1, -1 do s = s + k * 10 end
+      for x = 0, 1.75, 0.25 do s = s + x end  -- sum 7; the final loop must be able to reach an even integer
+      for a = 1, 10 do
+        for b = 1, 10 do if b > a then break end s = s + 1 end
+        if a == n then break end
+      end
+      for k, v in ipairs { 10, 20, 30 } do s = s + k * v end
+      for k = 1, 3 do k = k * 2; s = s + k end
+      while true do s = s + 1; if s % 2 == 0 then break end end
+      return s
+    end]], 6 },
+  -- tables: an array part from 0 and from 1, keys a hash part holds (negative, fractional, a table),
+  -- a float key that is an integer, fields, methods, #, nil stored, swapping by multiple assignment
+  { "tables", [[return function(n)
+      local t, u, key = {}, { 5, 6, 7, x = 1 }, {}
+      for i = 0, n do t[i] = i * i end
+      t[-3] = 9; t[0.5] = 2; t[key] = 40; t[2.0] = 100
+      local s = t[n] + t[-3] + t[0.5] + t[key] + t[2] + #u + u.x + (u.y == nil and 1000 or 0)
+      u[#u + 1] = 8
+      u[2] = nil
+      local obj = { v = 3 }
+      function obj:add(k) self.v = self.v + k; return self.v end
+      obj:add(4)
+      local p, q = 1, 2
+      p, q = q, p
+      return s + #t * 10000 + u[4] * 100000 + obj.v * 1000000 + (p * 10 + q) * 100000000
+    end]], 5 },
+  -- arithmetic: % on ints and floats (Lua's floored), / always a float, unary minus, ^
+  { "numbers", [[return function(n)
+      local a = (7 % 3) + (-7 % 3) * 10 + (7 % -3) * 100 + (5.5 % 2) * 1000
+      local b = 7 / 2 + -n + 2 ^ 10
+      return a + b
+    end]], 3 },
+  -- a linked list, built and walked until nil
+  { "list", [[return function(n)
+      local head = nil
+      for i = 1, n do head = { value = i, next = head } end
+      local s, node = 0, head
+      while node do s = s + node.value; node = node.next end
+      return s
+    end]], 50 },
+}
+local lua = require "lua"
+for _, t in ipairs(lua_tests) do
+  local name, src, n = unpack(t)
+  if src:match("%.lua$") then
+    local f = assert(io.open(root .. "bench/lua/" .. src, "rb"))
+    src = f:read("*a")
+    f:close()
+  end
+  local truth = assert(loadstring(src))()(n)       -- LuaJIT's answer
+  local okp, prog, order = pcall(lua.program, src)
+  local input = { n }
+  local ok0, expect = false, prog
+  if okp then ok0, expect = pcall(reference.call, prog, "main", input) end
+  if not (ok0 and alu.is(expect) and alu.double(expect) == truth) then
+    fail(("FAIL lua %s (reference): expected %s, got %s"):format(name, tostring(truth), ok0 and show(expect) or expect))
+  end
+  for _, fuse in ipairs { false, true } do
+    local ok, got = false, prog
+    if okp then ok, got = pcall(jit, prog, input, fuse, order) end
+    runs = runs + 1
+    if not (ok0 and ok and same(got, expect)) then
+      fail(("FAIL lua %s (fusion %s): expected %s, got %s"):format(name, fuse and "on" or "off",
         ok0 and show(expect) or expect, ok and show(got) or got))
     end
   end

@@ -16,7 +16,7 @@
 -- Operands are varints, zigzag for signed immediates, 8 bytes for a float. An instruction's address
 -- (`ip`) is its position in the image.
 local bit = require "bit"
-local band, bor, bnot, lshift = bit.band, bit.bor, bit.bnot, bit.lshift
+local band, bor = bit.band, bit.bor
 local hir = require "hir"
 local vm = require "vm"
 local pe = require "pe"
@@ -43,9 +43,9 @@ function image.compile(prog, order)
   local function calls(list)
     local out = {}
     for _, st in ipairs(list) do
-      if st[1] == "tail" then
+      if st[1] == "tail" or st[1] == "taili" then
         local t = hir.temp()
-        out[#out + 1] = { "call", t, st[2], st[3] }
+        out[#out + 1] = { st[1] == "tail" and "call" or "calli", t, st[2], st[3] }
         out[#out + 1] = { "ret", t }
       else
         local c = st
@@ -64,7 +64,7 @@ function image.compile(prog, order)
     local body = pe.unit(pe.new_state(true), expand.list(f.body))
     if name == "main" then body = calls(body) end
     local function slot(s)
-      if not loc[s] then assert(n < vm.NLOC, name .. ": too many locals"); loc[s] = "L" .. n; n = n + 1 end
+      if not loc[s] then loc[s] = "L" .. n; n = n + 1 end
       return loc[s]
     end
     -- the arguments are the first locals; the others start as zeros
@@ -78,7 +78,7 @@ function image.compile(prog, order)
 end
 
 local OPS = { "pushl", "pushi", "pushf", "pushfn", "pop", "perm", "tag", "load", "store", "alloc", "promote",
-  "kget slots", "kget count", "kget successor", "call", "calli", "tail", "ret", "halt",
+  "kget slots", "kget count", "kget successor", "kget ast", "call", "calli", "tail", "taili", "ret", "halt",
   "if", "else", "end", "loop", "block", "break", "cont", "frame", "ffi", "cload", "cstore", "cstr", "promotev" }
 for _, p in ipairs(util.sorted_keys(hir.PRIM)) do OPS[#OPS + 1] = "bin " .. p end
 local OPCODE = {}
@@ -118,7 +118,7 @@ function image.encode(compiled, order)
       elseif name == "pushfn" or op == "call" or op == "tail" then uint(fnum[i[2]])
       elseif op == "perm" then for j = 2, 2 + i[2] do uint(i[j]) end
       elseif op == "promote" then int(i[2])
-      elseif op == "frame" or op == "calli" then uint(i[2])
+      elseif op == "frame" or op == "calli" or op == "taili" then uint(i[2])
       elseif op == "ffi" then str(i[2]); str(i[3])          -- C names, types and strings: as text
       elseif op == "cload" or op == "cstore" then str(i[2]); int(i[3])
       elseif op == "cstr" then str(i[2])
@@ -186,7 +186,7 @@ function image.load(bytes)
       elseif name:match("^bin ") then i = { "bin", name:sub(5) }
       elseif name:match("^kget ") then i = { "kget", name:sub(6) }
       elseif name == "promote" then i = { name, int() }
-      elseif name == "frame" or name == "calli" then i = { name, uint() }
+      elseif name == "frame" or name == "calli" or name == "taili" then i = { name, uint() }
       elseif name == "ffi" then i = { name, str(), str() }
       elseif name == "cload" or name == "cstore" then i = { name, str(), int() }
       elseif name == "cstr" then i = { name, str() }
@@ -240,31 +240,42 @@ function image.load(bytes)
 end
 
 -- The program's liveness: ip -> the set of locals (by slot) live there.
+-- A read makes its slot live backwards up to each definition. The live set
+-- doubles as the visited set: each (instruction, slot) propagates only once.
 function image.liveness(code)
-  local live = {}
-  -- uint64_t operands keep bit operations wide enough for all 60 slots.
-  local function mask(loc) return lshift(1ULL, tonumber(loc:sub(2))) end
-  for ip in pairs(code) do live[ip] = 0ULL end
-  local changed = true
-  while changed do
-    changed = false
-    for ip, i in pairs(code) do
-      local op, v = i[1], live[i.next] or 0ULL
-      if i.to then v = band(v, bnot(mask(i.to))) end
-      if op == "push" and type(i[2]) == "string" then v = bor(v, mask(i[2]))
-      elseif op == "pop" then v = band(v, bnot(mask(i[2])))
-      elseif op == "if" then v = bor(v, live[i.other] or 0ULL)
-      elseif op == "tail" or op == "ret" or op == "halt" then v = 0ULL end
-      if v ~= live[ip] then live[ip] = v; changed = true end
+  local live, pred, writes = {}, {}, {}
+  for ip in pairs(code) do live[ip], pred[ip] = {}, {} end
+  for ip, i in pairs(code) do
+    local op = i[1]
+    local dst = i.to or op == "pop" and i[2]
+    if dst then writes[ip] = tonumber(dst:sub(2)) end
+    if i.next and op ~= "tail" and op ~= "taili" and op ~= "ret" and op ~= "halt" then
+      local p = pred[i.next]
+      p[#p + 1] = ip
+    end
+    if i.other then
+      local p = pred[i.other]
+      p[#p + 1] = ip
     end
   end
-  local sets = {}
-  for ip, m in pairs(live) do
-    local s = {}
-    for k = 0, vm.NLOC - 1 do if band(m, lshift(1ULL, k)) ~= 0ULL then s[k] = true end end
-    sets[ip] = s
+  local work = {}
+  for ip, i in pairs(code) do
+    if i[1] == "push" and type(i[2]) == "string" then
+      local k = tonumber(i[2]:sub(2))
+      if not live[ip][k] then
+        live[ip][k], work[1] = true, ip
+        while #work > 0 do
+          local at = table.remove(work)
+          for _, p in ipairs(pred[at]) do
+            if writes[p] ~= k and not live[p][k] then
+              live[p][k], work[#work + 1] = true, p
+            end
+          end
+        end
+      end
+    end
   end
-  return sets
+  return live
 end
 
 return image

@@ -7,7 +7,8 @@
 --   { "if", c, then_list, else_list }   { "loop", body }   { "block", body }
 --   { "break", depth }   { "cont", depth }   { "ret", x }   { "halt", x }
 --   { "call", dst, function_name, { args } }   { "tail", function_name, { args } }
---   { "calli", dst, f, { args } }               a call of the function a variable holds (`fref`)
+--   { "calli", dst, f, { args } }   { "taili", f, { args } }   a call, a tail call, of the function a
+--                                                               variable holds (`fref`)
 --   { "ccall", dst, name, signature, args... }  a call of a C function (hir.signature)
 --   { "cget", dst, type, ptr, offset }  { "cput", type, ptr, offset, value }  a C value in C memory
 --   { "cstr", dst, text }                        a pointer to a C string
@@ -59,6 +60,10 @@ hir.SYM_ADD = hir.symbol("@add")                 -- the metatable hook `+` calls
 --   count[shape]              the number of fields
 --   successor[shape][symbol]  the shape after adding the field
 hir.SHAPES = { slots = {}, count = {}, successor = {} }
+-- One more constant table: `ast`, the words of a program a frontend gives as data to an interpreter
+-- written in HIR (lib/luai.lisp): read with `kget dst ast i` at a node PE knows, it folds, wherever and
+-- however deep in calls the read is.
+hir.SHAPES.ast = {}
 local next_shape = 0
 local function intern(map, n)
   local id = next_shape

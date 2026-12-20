@@ -4,8 +4,8 @@ A small, complete implementation of [`docs/JIT.md`](docs/JIT.md): one
 partial evaluator, lazy basic block versioning over the interpreter's blocks, fusion of version cycles,
 and copy-and-patch native code.
 
-Linux x86-64, Clang (for `preserve_none`), objdump, LuaJIT 2.1 (and its development files, with
-pkg-config, for the executable).
+Linux x86-64, Clang (for `preserve_none`), objdump, LuaJIT 2.1 with `string.buffer`
+(and its development files, with pkg-config, for the executable).
 
 ```sh
 luajit lassojit.lua                         # every example, fusion off and on, checked against the reference
@@ -14,6 +14,7 @@ luajit lassojit.lua fib --dump              # also print each native unit: stenc
 luajit lassojit.lua compile fib fib.img     # write an example's image
 luajit lassojit.lua run fib.img 0 30 0      # run an image: main(n, f, k)
 luajit lassojit.lua lisp lisp/queens.lisp 8 # run a lassolisp program, checked against the reference
+luajit lassojit.lua lisp lisp/hello.lisp 5 --run   # run it once, compiled: for programs with output
 luajit test.lua                             # regression tests against the reference
 luajit bench/run.lua [program ...]          # the benchmarks of § Results, against LuaJIT
 make -j                                     # build the native backend, the bundle and the executable
@@ -48,7 +49,7 @@ The modules follow the pipeline. Each starts with what it does and the section o
 |---|---|
 | `lassojit.lua` | The driver: compile, load, run each example with fusion off and on, check the result. |
 | `programs.lua` | The example programs, written in HIR. |
-| `lisp.lua` | lassolisp: a small Lisp read and compiled to HIR; programs in `lisp/`. |
+| `lisp.lua` | lassolisp: a small Lisp read and compiled to HIR, closures included (lassolisp's own: an array of code and captured values; HIR only has function references); programs in `lisp/`, its library in `lib/`. |
 | `hir.lua` | The HIR: a minimal set of statements, one meaning per operation, run-time values, shapes. |
 | `expand.lua` | The library: arrays, tables, `+` with its metatable hook and `%` with its guards, written once in HIR over the primitives. |
 | `memory.lua` | The names of the memory cells PE tracks (data and return stack, fresh object words, places). |
@@ -88,7 +89,9 @@ split into one part per processor ($JOBS), compiled and disassembled in parallel
 boundaries from `objdump`, lays each stencil out so the common path falls
 through: branches to a `jmp NEXT/TARGET` trampoline go straight to the
 continuation, `jcc L; jmp K; L:` becomes `j!cc K`, and the trailing `NEXT` jump
-is removed. Set `OBJDUMP` to use another objdump.
+is removed. Set `OBJDUMP` to use another objdump. The build links an indexed binary
+stencil store into `rt.so` and the executable. Only the index is decoded at startup;
+the backend decodes each selected template once.
 To inspect an unpatched register addition (`r0 = r1 + r2`):
 
 ```sh
@@ -127,7 +130,14 @@ C acts on the world: PE keeps each in its place, and never follows C memory, whi
 gets no address in it). In lassolisp, `(extern "libm.so.6" (hypot f64 f64 -> f64))` declares C
 functions called by name, `(defstruct body (tag u8) (pos vec2) (hist i16 4))` lays a C struct out as
 System V does (in the frontend: HIR knows no structs), and `(cget body.pos p)`, `(cput! vec2.x q v)`,
-`(sizeof body)` and `"text"` use them (`lisp/ffi.lisp`).
+`(sizeof body)` and `"text"` use them (`lisp/ffi.lisp`). `((printf-int printf) cstr i64 -> i32)`
+declares a C function under another name, so a variadic one can have a signature per use.
+
+Output is library code over C's stdio: `(include "lib/io.lisp")` gives `print` (an int or a float, by
+`int?`), `println`, `print-str` (a literal), `newline`, `space` and `flush` (`lisp/hello.lisp`). The
+checked `lisp` command runs a program three times (reference, fusion off and on), so its output shows
+three times; `--run` runs it once, compiled. Strings, input and files wait for the memory layer
+(`docs/MEMORY.md`: raw memory and `u8` grows).
 
 The backend has four stencils per C type: `<t>arg` puts an argument in a staging area (6 integers,
 then 8 doubles), `<t>cc` calls through the function's address in a global cell, `<t>ld` and `<t>st`
@@ -209,6 +219,7 @@ setup (compiling the image and loading the backend) is 0.06 to 0.13 s per progra
 | `queens` | recursion over an array | 8 → 9 | 0.003 s | 0.002 s | 1.5× (both tiny) |
 | `fib` | calls and returns only | 30 → 33 | 0.050 s | 0.021 s | 2.4× |
 | `interp` | a bytecode interpreter written in lassolisp | 100k → 1M | 0.004 s | 0.058 s | 14× faster |
+| `threaded` | the same interpreter threaded: each instruction tail-calls its successor's handler, nothing promoted | 100k → 1M | 0.003 s | 0.150 s | 50× faster |
 | `sort` | insertion sort, integer arithmetic | 10k → 30k | 0.989 s | 0.344 s | 2.9× |
 | `mandel` | float arithmetic in nested loops | 300 → 950 | 0.139 s | 0.045 s | 3.1× |
 | `bodies` | floats in table fields, calls | 200k → 2M | 0.169 s | 0.033 s | 5.1× |

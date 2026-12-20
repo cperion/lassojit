@@ -8,8 +8,7 @@
 --
 -- Both carry the native backend's sources (C included) in place of native/files.lua. The Lua file builds
 -- them on its first run with the user's Clang into ~/.cache/lassojit/<hash>/ (see native/build.lua). The
--- executable has them built: native/runtime.lua is replaced by the stencils, and the C runtime is linked
--- in (native/main.c).
+-- executable links both the runtime and stencil data directly.
 local root = arg[0]:match("^(.*[/])") or "./"
 package.path = root .. "?.lua;" .. package.path
 local exe = arg[1] == "--exe"
@@ -36,10 +35,8 @@ do -- the native sources, and a build directory in the user's cache keyed by the
   l[#l + 1] = "} }"
   replaced["native.files"] = table.concat(l)
 end
-if exe then -- the runtime is linked in, the stencils are built now
-  local dir = build.ensure(files)
-  replaced["native.runtime"] = "local stencils = (function()\n" .. read(dir .. "stencils.lua")
-    .. '\nend)()\nreturn require("native.api")(require("ffi").C, stencils)'
+if exe then
+  replaced["native.runtime"] = 'return require("native.api")(require("ffi").C)'
 end
 
 -- Modules after the modules they require.

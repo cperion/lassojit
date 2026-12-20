@@ -5,8 +5,8 @@
 --                   per processor ($JOBS, default nproc)
 --   stencils<k>.o   compiled with $CC (default clang; the handlers need Clang's preserve_none, abi.h),
 --                   and disassembled by $OBJDUMP (default objdump), all parts at once
---   stencils.lua    extract.lua: each stencil's bytes and holes
---   rt.so           rt.c, loaded through LuaJIT FFI
+--   stencils.bin    name -> byte offset, followed by independently encoded stencil records
+--   rt.so           rt.c and the read-only stencil data, loaded through LuaJIT FFI
 -- and, for the executable (build.executable): main.c, rt.c and the bundle, linked with LuaJIT.
 -- A stamp records what was built; a build whose sources and settings did not change is not redone.
 local bit = require "bit"
@@ -82,23 +82,25 @@ function build.ensure(files)
   write(dir .. "stencils.sh", table.concat(script, "\n") .. "\n")
   run("sh " .. quote(dir .. "stencils.sh"))
   local extract = assert(load(src["extract.lua"], "=extract.lua"))
-  local entries, total, stripped = { "local stencils = {}\n" }, 0, 0
+  local buffer = require "string.buffer"
+  local index, records, total, stripped = {}, buffer.new(), 0, 0
   for k = 1, jobs do
     local base = dir .. "stencils" .. k
-    local text, n, s = extract(base .. ".o", base .. ".dis")
-    entries[#entries + 1], total, stripped = text, total + n, stripped + s
+    local n, s = extract(base .. ".o", base .. ".dis", index, records)
+    total, stripped = total + n, stripped + s
   end
   assert(total > 0)
-  entries[#entries + 1] = "return stencils\n"
   io.stderr:write(("%d stencils in %d parts; %d fallthroughs\n"):format(total, jobs, stripped))
-  write(dir .. "stencils.lua", table.concat(entries))
-  run(("%s %s -fPIC -shared %s -ldl -o %s"):format(cc, CFLAGS, quote(dir .. "rt.c"), quote(dir .. "rt.so")))
+  write(dir .. "stencils.bin", buffer.encode(index) .. tostring(records))
+  write(dir .. "stencils.s", src["stencils.s"])
+  run(("cd %s && %s -c stencils.s -o stencils.o"):format(quote(dir), cc))
+  run(("%s %s -fPIC -shared %s %s -ldl -o %s"):format(
+    cc, CFLAGS, quote(dir .. "rt.c"), quote(dir .. "stencils.o"), quote(dir .. "rt.so")))
   write(dir .. "stamp", stamp)
   return dir
 end
 
--- Link the executable `out`: main.c, the runtime, and `bundle` (lassojit's Lua code with its stencils
--- built in, from bundle.lua --exe) as a byte array.
+-- Link the launcher, runtime, stencil data and Lua bundle into one executable.
 function build.executable(files, bundle, out)
   local dir, src = build.ensure(files), files.sources
   local cc = os.getenv("CC") or "clang"
@@ -109,8 +111,9 @@ function build.executable(files, bundle, out)
   end
   c[#c + 1] = ("};\nconst size_t lassojit_bundle_size = %d;\n"):format(#bundle)
   write(dir .. "bundle.c", table.concat(c))
-  run(("%s %s -I%s %s %s %s -Wl,--export-dynamic -ldl $(pkg-config --cflags --libs luajit) -o %s"):format(
-    cc, CFLAGS, quote(dir), quote(dir .. "main.c"), quote(dir .. "rt.c"), quote(dir .. "bundle.c"), quote(out)))
+  run(("%s %s -I%s %s %s %s %s -Wl,--export-dynamic -ldl $(pkg-config --cflags --libs luajit) -o %s"):format(
+    cc, CFLAGS, quote(dir), quote(dir .. "main.c"), quote(dir .. "rt.c"), quote(dir .. "stencils.o"),
+    quote(dir .. "bundle.c"), quote(out)))
 end
 
 return build

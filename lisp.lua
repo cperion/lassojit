@@ -17,13 +17,20 @@
 --   (= a b)  (!= a b)                       a comparison is 1 or 0; 0 and 0.0 are false
 --   (array n)  (len a)  (aref a i)  (aset! a i v)
 --   (table)  (get t 'f)  (put! t 'f v)  (meta t)  (setmeta! t m)
---   (fn name)  (funcall f e ...)  (name e ...)                    a call in tail position is a tail call
+--   (lambda (x ...) body ...)  (fn name)  (funcall f e ...)  (name e ...)
+--                                           closures: lambda captures the variables it uses (those
+--                                           also assigned live in a shared box); fn makes a named
+--                                           function a closure. A call in tail position is a tail call.
+--   (code name)                             the raw function reference HIR calls (a metatable hook)
 --   (error code)                            halts the program with `code`
 --
 -- C (hir.CTYPES: i8 u8 i16 u16 i32 u32 i64 u64 f32 f64 bool ptr cstr). A pointer is an int.
+--   (include "path")                        the definitions of another file (lib/io.lisp: output)
+--   (int? x)  (float? x)                    1 or 0
 --   (extern ["library"] (name type ... -> type) ...)   C functions, called as (name e ...); without a
 --                                           library, from the program's own process (libc). A variadic
---                                           function is declared with the types of the calls made.
+--                                           function is declared with the types of the calls made;
+--                                           ((name symbol) ...) declares C's `symbol` under `name`.
 --   (defstruct name (field type [count]) ...)   a C struct: its System V layout; a field's type is a
 --                                           C type or a struct, `count` makes it an array
 --   "text"                                  a C string: its address
@@ -31,8 +38,9 @@
 --   (cget s.f p [i])  (cput! s.f p [i] v)   field f of struct s at p, element i of an array field;
 --                                           a field that is a struct gives its address
 --   (sizeof type-or-struct)  (offsetof s f)
+--   (kget table i)                          word i of a constant table of the program (hir.SHAPES.ast)
 --   (ccall name sig e ...)                  a C function by its name and signature, "f64,i32>f64"
--- `+` on a table calls the `@add` hook of its metatable: (put! mt '@add (fn vadd)).
+-- `+` on a table calls the `@add` hook of its metatable: (put! mt '@add (code vadd)).
 local alu = require "alu"
 local hir = require "hir"
 
@@ -131,6 +139,31 @@ local function assigns(e, x)
   return false
 end
 
+-- The atoms of `e` outside quotes, into `set`.
+local function atoms(e, set)
+  if type(e) == "string" then set[e] = true
+  elseif is_list(e) and e[1] ~= "quote" then for i = 1, #e do atoms(e[i], set) end end
+  return set
+end
+-- Does a lambda in `e` capture variable `x` (by its Lisp name)?
+local function captured(e, x)
+  if not is_list(e) or e[1] == "quote" then return false end
+  if e[1] == "lambda" then
+    for _, p in ipairs(e[2]) do if p == x then return false end end
+    local seen = {}
+    for i = 3, #e do atoms(e[i], seen) end
+    return seen[x] == true
+  end
+  for i = 1, #e do if captured(e[i], x) then return true end end
+  return false
+end
+-- A variable a lambda captures and someone assigns lives in a box, which the closures share.
+local function boxed_in(forms, x, from)
+  local c, a = false, false
+  for i = from or 1, #forms do c = c or captured(forms[i], x); a = a or assigns(forms[i], x) end
+  return c and a
+end
+
 local function quoted(e)
   assert(is_list(e) and e[1] == "quote" and type(e[2]) == "string", "expected a quoted field name")
   return e[2]
@@ -152,9 +185,15 @@ end
 
 -- The HIR body of one definition. `world` is { defs (each function name -> its parameter count),
 -- externs (C function names -> { cname, sig, arity }), structs (name -> layout) }.
-local function compile_function(params, body, world)
+--
+-- Closures are lassolisp's, not HIR's: a closure is an array, its code (a function reference) in word 0
+-- and the values it captured after it. `(lambda (x) e)` is lifted to a function of its own, (self x),
+-- which reads what it captured from self; `(funcall f a)` calls f's code with f and a. `captures`, for
+-- a lifted lambda: what it captured, { name, boxed } by word.
+local function compile_function(params, body, world, captures)
   local defs = world.defs
   local out, ntemps, nlets, loops = {}, 0, 0, 0
+  local boxed = {}                               -- the variables that hold a box (boxed_in)
   local function temp() ntemps = ntemps + 1; return "'" .. ntemps end
   local function emit(st) out[#out + 1] = st end
   local function nested(f)                       -- the statements `f` emits, as a list of their own
@@ -171,7 +210,13 @@ local function compile_function(params, body, world)
   local function operand(e, env)
     if alu.is(e) then return e end
     if text_of(e) then local t = temp(); emit { "cstr", t, text_of(e) }; return t end
-    if type(e) == "string" then return (assert(env[e], "unbound variable: " .. e)) end
+    if type(e) == "string" then
+      local x = assert(env[e], "unbound variable: " .. e)
+      if not boxed[x] then return x end
+      local t = temp()
+      emit { "aget", t, x, alu.int(0) }
+      return t
+    end
     local t = temp()
     compile(e, env, t, false)
     return t
@@ -233,7 +278,12 @@ local function compile_function(params, body, world)
       assert(is_list(b) and type(b[1]) == "string", "let: a binding is (name value)")
       nlets = nlets + 1
       local name = b[1] .. "'" .. nlets
-      compile(b[2], inner, name, false)
+      if boxed_in(e, b[1], 2) then
+        local v = operand(b[2], inner)
+        emit { "anew", name, alu.int(1) }
+        emit { "aset", name, alu.int(0), v }
+        boxed[name] = true
+      else compile(b[2], inner, name, false) end
       inner[b[1]] = name
     end
     sequence(e, 3, inner, dst, tail)
@@ -241,11 +291,17 @@ local function compile_function(params, body, world)
   -- (promote! x): x's value is part of what code is specialized on, now and whenever it changes
   forms["promote!"] = function(e, env, dst, tail)
     local x = assert(type(e[2]) == "string" and env[e[2]], "promote!: (promote! variable)")
+    assert(not boxed[x], "promote!: a variable a closure assigns")
     emit { "promote", x, x }
     result(x, dst, tail)
   end
   forms["set!"] = function(e, env, dst, tail)
     local x = assert(env[e[2]], "set!: unbound variable")
+    if boxed[x] then
+      local v = operand(e[3], env)
+      emit { "aset", x, alu.int(0), v }
+      return result(v, dst, tail)
+    end
     compile(e[3], env, x, false)
     result(x, dst, tail)
   end
@@ -270,6 +326,7 @@ local function compile_function(params, body, world)
     compile(spec[2], env, i, false)
     compile(spec[3], env, limit, false)
     inner[spec[1]] = i
+    assert(not boxed_in(e, spec[1], 3), "for: a closure assigns the loop's variable")
     loop(inner, function()
       local c = temp()
       emit { "bin", "lt", c, i, limit }
@@ -344,18 +401,53 @@ local function compile_function(params, body, world)
     emit { "tset", t, quoted(e[3]), v }
     result(v, dst, tail)
   end
-  forms.fn = function(e, _, dst, tail)
-    assert(defs[e[2]], "fn: no function " .. tostring(e[2]))
+  -- (code name): the function's reference, the raw one HIR calls (a metatable hook)
+  forms.code = function(e, _, dst, tail)
+    assert(defs[e[2]], "code: no function " .. tostring(e[2]))
     local d = into(dst, tail)
     emit { "fref", d, e[2] }
     done(d, tail)
   end
+  -- A closure of `lifted`, a function (self ...), capturing `names` from env.
+  local function closure(lifted, names, env, dst, tail)
+    local d, f = into(dst, tail), temp()
+    emit { "anew", d, alu.int(1 + #names) }
+    emit { "fref", f, lifted }
+    emit { "aset", d, alu.int(0), f }
+    for k, n in ipairs(names) do emit { "aset", d, alu.int(k), env[n] } end   -- a box, not its value
+    done(d, tail)
+  end
+  forms.lambda = function(e, env, dst, tail)
+    assert(is_list(e[2]), "lambda: (lambda (param ...) body ...)")
+    local own, seen, names, caps = {}, {}, {}, {}
+    for _, p in ipairs(e[2]) do own[p] = true end
+    for i = 3, #e do atoms(e[i], seen) end
+    for n in pairs(seen) do if env[n] and not own[n] then names[#names + 1] = n end end
+    table.sort(names)
+    for k, n in ipairs(names) do caps[k] = { n, boxed[env[n]] } end
+    local body = {}
+    for i = 3, #e do body[#body + 1] = e[i] end
+    closure(world.lift(e[2], body, caps), names, env, dst, tail)
+  end
+  -- (fn name): a closure of a named function, through a lifted (self param ...) that calls it
+  forms.fn = function(e, env, dst, tail)
+    local name, n = e[2], defs[e[2]]
+    assert(n, "fn: no function " .. tostring(name))
+    world.named = world.named or {}
+    if not world.named[name] then
+      local params, call = {}, list { name }
+      for k = 1, n do params[k] = "a" .. k; call[k + 1] = "a" .. k end
+      world.named[name] = world.lift(list(params), { call }, {})
+    end
+    closure(world.named[name], {}, env, dst, tail)
+  end
+  -- (funcall f e ...): f's code, called with f and the arguments
   forms.funcall = function(e, env, dst, tail)
     local a = operands(args_of(e, 2), env)
-    local f = table.remove(a, 1)
-    local d = into(dst, tail)
-    emit { "calli", d, f, a }
-    done(d, tail)
+    local f, code = a[1], temp()
+    emit { "aget", code, f, alu.int(0) }
+    if tail then emit { "taili", code, a }
+    else emit { "calli", into(dst, tail), code, a } end
   end
   forms.ccall = function(e, env, dst, tail)
     assert(type(e[2]) == "string" and type(e[3]) == "string", "ccall: (ccall name sig e ...)")
@@ -403,6 +495,23 @@ local function compile_function(params, body, world)
     end
     emit { "cput", t, p, off, v }
     result(v, dst, tail)
+  end
+  -- (int? x), (float? x): 1 or 0
+  local function kind_test(tag)
+    return function(e, env, dst, tail)
+      local x, t, d = operand(e[2], env), temp(), into(dst, tail)
+      emit { "tag", t, x }
+      emit { "bin", "eq", d, t, alu.int(tag) }
+      done(d, tail)
+    end
+  end
+  forms["int?"], forms["float?"] = kind_test(hir.INT), kind_test(hir.FLOAT)
+  -- (kget table i): word i of a constant table of the program (hir.SHAPES), known to PE wherever i is
+  forms.kget = function(e, env, dst, tail)
+    assert(type(e[2]) == "string" and hir.SHAPES[e[2]], "kget: (kget table i)")
+    local i, d = operand(e[3], env), into(dst, tail)
+    emit { "kget", d, e[2], i }
+    done(d, tail)
   end
   forms.sizeof = function(e, _, dst, tail) result(alu.int((size_of(world, e[2]))), dst, tail) end
   forms.offsetof = function(e, _, dst, tail)
@@ -460,10 +569,24 @@ local function compile_function(params, body, world)
   end
 
   local env, names = {}, {}
-  for i, p in ipairs(params) do
+  if captures then names[1] = "self'" end
+  for _, p in ipairs(params) do
     assert(type(p) == "string", "a parameter is a name")
     env[p] = p .. "'"
-    names[i] = p .. "'"
+    names[#names + 1] = p .. "'"
+  end
+  for k, c in ipairs(captures or {}) do              -- what a lambda captured, from self
+    local x = c[1] .. "'c"
+    emit { "aget", x, "self'", alu.int(k) }
+    env[c[1]], boxed[x] = x, c[2]
+  end
+  for _, p in ipairs(params) do
+    if env[p] == p .. "'" and boxed_in(body, p) then
+      local x = p .. "'b"
+      emit { "anew", x, alu.int(1) }
+      emit { "aset", x, alu.int(0), p .. "'" }
+      env[p], boxed[x] = x, true
+    end
   end
   sequence(body, 1, env, nil, true)
   return { params = names, body = out }
@@ -488,21 +611,57 @@ end
 
 -- The program `src` defines: name -> { params, body } in HIR, and the order of its functions, `main`
 -- first.
-function lisp.program(src)
+-- Where `(include "path")` looks: next to the file including it, next to lisp.lua (its lib/), then
+-- in the current directory.
+local HOME = (debug.getinfo(1, "S").source:match("^@(.*/)") or "./")
+local function slurp(path)
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local s = f:read("*a")
+  f:close()
+  return s
+end
+-- The forms of `src`, its includes in their place, each file once.
+local function forms_of(src, dir, seen, out)
+  for _, f in ipairs(lisp.read(src)) do
+    if is_list(f) and f[1] == "include" then
+      local path = assert(text_of(f[2]), '(include "path")')
+      local found, text
+      for _, d in ipairs { dir, HOME, "" } do
+        text = slurp(d .. path)
+        if text then found = d .. path; break end
+      end
+      assert(text, "include: no file " .. path)
+      if not seen[found] then
+        seen[found] = true
+        forms_of(text, found:match("^(.*/)") or "", seen, out)
+      end
+    else out[#out + 1] = f end
+  end
+  return out
+end
+
+-- `dir`: the directory of the file `src` comes from, where its includes are looked for first. A
+-- `library` has no `main`: its order is its functions'.
+function lisp.program(src, dir, library)
   local world = { defs = {}, externs = {}, structs = {} }
   local defs, order, found = world.defs, {}, {}
-  for _, f in ipairs(lisp.read(src)) do
+  for _, f in ipairs(forms_of(src, dir or "", {}, {})) do
     assert(is_list(f), "a program is a list of definitions")
     if f[1] == "extern" then
       local lib, from = text_of(f[2]), text_of(f[2]) and 3 or 2
       for i = from, #f do
         local d = f[i]
-        assert(is_list(d) and type(d[1]) == "string" and d[#d - 1] == "->", "a C function is (name type ... -> type)")
+        -- (name type ... -> type), or ((name symbol) type ... -> type) for C's `symbol` under that name
+        local name, symbol = d[1], d[1]
+        if is_list(d[1]) then name, symbol = d[1][1], d[1][2] end
+        assert(is_list(d) and type(name) == "string" and type(symbol) == "string" and d[#d - 1] == "->",
+               "a C function is (name type ... -> type), or ((name symbol) type ... -> type)")
         local args = {}
         for j = 2, #d - 2 do hir.ctype(d[j]); args[#args + 1] = d[j] end
         local sig = table.concat(args, ",") .. ">" .. d[#d]
         hir.signature(sig)
-        world.externs[d[1]] = { cname = lib and lib .. ":" .. d[1] or d[1], sig = sig, arity = #args }
+        world.externs[name] = { cname = lib and lib .. ":" .. symbol or symbol, sig = sig, arity = #args }
       end
     elseif f[1] == "defstruct" then
       assert(type(f[2]) == "string", "(defstruct name (field type [count]) ...)")
@@ -516,8 +675,15 @@ function lisp.program(src)
       found[#found + 1] = f
     end
   end
-  assert(defs.main, "no main")
-  local prog = {}
+  assert(defs.main or library, "no main")
+  local prog, lifted = {}, {}
+  -- A lambda's body, as a function (self param ...) of its own, compiled after the definitions: its name.
+  function world.lift(params, body, captures)
+    local name = "lambda#" .. (#lifted + 1)
+    defs[name] = 1 + #params
+    lifted[#lifted + 1] = { name, params, body, captures }
+    return name
+  end
   for _, f in ipairs(found) do
     local params, body = {}, {}
     for i = 2, #f[2] do params[#params + 1] = f[2][i] end
@@ -525,7 +691,14 @@ function lisp.program(src)
     prog[f[2][1]] = compile_function(params, body, world)
     if f[2][1] ~= "main" then order[#order + 1] = f[2][1] end
   end
-  table.insert(order, 1, "main")
+  local i = 1
+  while lifted[i] do                             -- a lambda may lift more
+    local l = lifted[i]
+    prog[l[1]] = compile_function(l[2], l[3], world, l[4])
+    order[#order + 1] = l[1]
+    i = i + 1
+  end
+  if not library then table.insert(order, 1, "main") end
   return prog, order
 end
 

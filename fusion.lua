@@ -33,15 +33,16 @@ local function dispatch(keys, value, hit, miss)
   return from(1)
 end
 
--- The PE state a fused member starts in: its context, its cache `map`, the registers its residual
--- reads by name (`entry`), and where its own operand stack starts above M (`base`).
-local function member_state(ctx, map, entry, base)
-  local S = context.enter(ctx, map)
+-- Residuals read the incoming ring by register name. Only the VM projection
+-- has an operand stack (above the cells named by the composed body).
+local function member_state(ctx, entry, base)
+  local S = context.enter(ctx, base == nil)
   S.stack_base = base or 0
   if base then S.env.M = { base = "M", offset = base } end
   for _, r in ipairs(entry) do
     if S.holder[r] then S.env[r] = { id = S.holder[r] } else pe.bind(S, r) end
   end
+  for j = 1, ctx.cached do S.env["S" .. -j] = nil end
   return S
 end
 
@@ -82,20 +83,14 @@ local function fuse(J, component)
     if i == 1 or into[e] ~= 1 then labels[#labels + 1] = e; index[e] = #labels end
   end
   local exits, destinations, bodies = {}, {}, {}
-  -- A label is entered with its context's cache: the locals are stack cells, and the ring keeps the
-  -- ones nearest the top in registers.
-  local function map_of(e) return vm.ring(e.version.ctx.cached) end
-  -- An exit's target: its frame and the locals live there, its cache and the fresh objects it follows.
-  -- An exit record is a version's exit (ctx), or a transfer to a label (ctx and the label's map).
-  local function target(x)
-    local c = x.ctx
-    return { live = c.ip and live[c.ip] or nil, frame = c.frame, locals = c.ip and J.program.locals[c.ip],
-             map = x.map or vm.ring(c.cached), objects = { refs = c.refs, objects = c.objects } }
-  end
-  -- A version's own exits leave the target's state as its context has it.
-  local function arrival(x)
-    local c = x.ctx
-    return { map = vm.ring(c.cached), refs = c.refs, objects = c.objects }
+  -- Between projections, cells are in memory but virtual objects stay virtual.
+  -- Their register names are ordinary HIR variables read by the exit.
+  local function boundary(id, placing)
+    local c = exits[id].ctx
+    local ring = vm.ring(c.cached)
+    return { live = live[c.ip], frame = c.frame, locals = J.program.locals[c.ip],
+             from = { map = placing and {} or ring, refs = c.refs, objects = c.objects },
+             map = placing and ring or {}, objects = c, program = J.program }
   end
 
   -- The composed body: a residual, its exits rewritten against the region, its cells named from the
@@ -105,7 +100,7 @@ local function fuse(J, component)
   local function transfer(e, dm, df)
     if index[e] then
       local id = #exits + 1
-      exits[id] = { ctx = e.version.ctx, map = map_of(e) }
+      exits[id] = { ctx = e.version.ctx }
       destinations[id] = index[e]
       return { { "exit", id } }
     end
@@ -164,25 +159,18 @@ local function fuse(J, component)
   for i, e in ipairs(labels) do
     local v = e.version
     placed[e] = true
-    -- Placement is decided once, by the PE that produces register code: before it, every exit leaves
-    -- its cells in memory.
-    local in_memory = context.exits(function(id)
-      local t = target(exits[id])
-      return { live = t.live, frame = t.frame, locals = t.locals, map = {}, from = arrival(exits[id]),
-               objects = { refs = {}, objects = {} } }
-    end)
-    -- the registers the label's residual reads by name: its context's cache and object words
+    local in_memory = context.exits(function(id) return boundary(id, false) end)
+    -- The label's incoming registers: stack cache and virtual words.
     local held = {}
-    for _, r in pairs(vm.ring(v.ctx.cached)) do held[#held + 1] = r end
+    for j = 1, v.ctx.cached do held[j] = vm.REGS[j] end
     for _, o in ipairs(v.ctx.objects) do for _, w in pairs(o.words) do if w.reg then held[#held + 1] = w.reg end end end
     table.sort(held)
-    local residual = pe.unit(member_state(v.ctx, vm.ring(v.ctx.cached), held), compose(v, v.residual, 0, 0),
-                             in_memory)
+    local residual = pe.unit(member_state(v.ctx, held), compose(v, v.residual, 0, 0), in_memory)
     -- Relowered, the residual is a program again. Its cells and registers keep their names; its other
     -- variables must not meet INTERP's own. Its operand stack starts above the stack cells it names.
     local names, cells = {}, {}
     local function slot(s)
-      if cell_of(s) or s:match("^r%d+$") then return s end
+      if cell_of(s) or s:match("^r%d+$") or vm.is_freg(s) then return s end
       names[s] = names[s] or hir.temp()
       return names[s]
     end
@@ -190,27 +178,27 @@ local function fuse(J, component)
     local function scan(l)
       for _, x in ipairs(l) do
         if type(x) == "table" then scan(x)
-        elseif cell_of(x) then
-          cells[#cells + 1] = x
+        elseif not cells[x] then
           local b, o = cell_of(x)
-          if b == "S" and o >= base then base = o + 1 end
+          if b then
+            cells[x] = true
+            if b == "S" and o >= base then base = o + 1 end
+          end
         end
       end
     end
     scan(residual)
-    local lir = lower(residual, slot, function() return cells end)
-    local body = vm.INTERP(lir)
-    -- The label's cached cells arrive in their registers. The residual reads its context's cache by
-    -- register name: those registers hold live values until their last read.
-    local read = {}
-    local function reads(l)
-      for _, x in ipairs(l) do if type(x) == "table" then reads(x) elseif type(x) == "string" then read[x] = true end end
+    local function exit_live(id, vars)
+      for s in pairs(cells) do vars[s] = true end
+      for _, o in ipairs(exits[id].ctx.objects) do
+        for _, w in pairs(o.words) do if w.reg then vars[w.reg] = true end end
+      end
     end
-    reads(lir)
+    local lir, inputs = lower(residual, slot, exit_live)
     local cached = {}
-    for _, r in ipairs(held) do if read[r] then cached[#cached + 1] = r end end
-    local to_targets = context.exits(function(id) return target(exits[id]) end)
-    bodies[i] = vm.make_room(pe.unit(member_state(v.ctx, map_of(e), cached, base), body, to_targets))
+    for _, r in ipairs(held) do if inputs[r] then cached[#cached + 1] = r end end
+    local to_targets = context.exits(function(id) return boundary(id, true) end)
+    bodies[i] = vm.make_room(pe.unit(member_state(v.ctx, cached, base), vm.INTERP(lir), to_targets))
   end
   for _, e in ipairs(members) do assert(placed[e], "a member of the region is not in its code") end
   J.stats.fusions = J.stats.fusions + 1
@@ -222,7 +210,7 @@ local function fuse(J, component)
   -- Each label's entry from outside.
   local n = #labels
   for i, e in ipairs(labels) do
-    exits[#exits + 1] = { ctx = e.version.ctx, map = map_of(e) }
+    exits[#exits + 1] = { ctx = e.version.ctx }
     destinations[#exits] = i
     bodies[n + i] = { { "exit", #exits } }
   end

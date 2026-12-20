@@ -17,6 +17,10 @@
 --   lua lassojit.lua build                       build the native backend (the first run does too)
 --   lua lassojit.lua lisp <file> [input ...]     run a lassolisp program (lisp.lua) like the examples:
 --                                                    fusion off and on, checked against the reference
+--   lua lassojit.lua lisp <file> [input ...] --run   run it once, compiled (fusion on), and print its
+--                                                    result: for programs with output (lib/io.lisp)
+--   lua lassojit.lua lua <file> [input ...] [--run]  the same for a Lua program (lua.lua): its chunk
+--                                                    returns a function, which gets the input
 -- --hot N fuses a cycle of versions once it has run N times (default lbbv.HOT); --dump prints the code.
 --
 -- bundle.lua writes all of it as one Lua file, or as an executable taking the same commands.
@@ -35,11 +39,12 @@ local lbbv = require "lbbv"
 local reference = require "reference"
 local programs = require "programs"
 
-local dump, hot, words = false, nil, {}
+local dump, hot, once, words = false, nil, false, {}
 local i = 1
 while arg[i] do
   local a = arg[i]
   if a == "--dump" then dump = true
+  elseif a == "--run" then once = true
   elseif a == "--hot" then i = i + 1; hot = assert(alu.integer(tonumber(arg[i])), "--hot N: a count")
   else words[#words + 1] = a end
   i = i + 1
@@ -67,6 +72,13 @@ local function run(bytes, input, fuse)
   return got, J.stats
 end
 
+-- A program in a source language: its HIR and the order of its functions.
+local function source(language, text, file)
+  if language == "lua" then return require("lua").program(text) end
+  if language == "luai" then return require("lua").interpreted(text) end
+  return require("lisp").program(text, file:match("^(.*/)"))
+end
+
 if command == "build" then
   require("native.build").ensure(require "native.files")
 
@@ -77,13 +89,19 @@ elseif command == "compile" then
   f:write(bytes)
   f:close()
 
-elseif command == "run" then
-  local f = assert(io.open(assert(words[2], "run <file> [input ...]"), "rb"))
+elseif command == "run" or (command == "lisp" or command == "lua" or command == "luai") and once then
+  local file = assert(words[2], command .. " <file> [input ...]")
+  local f = assert(io.open(file, "rb"))
   local bytes = f:read("*a")
   f:close()
+  if command ~= "run" then
+    local prog, order = source(command, bytes, file)
+    bytes = image.encode(image.compile(prog, order), order)
+  end
   local input = {}
   for i = 3, #words do input[#input + 1] = alu.parse(assert(tonumber(words[i]) and words[i], "not a number: " .. words[i])) end
   local got, stats = run(bytes, input, true)
+  io.stdout:flush()                              -- the program's C output first
   print(alu.show(got))
   io.stderr:write(("versions %d  fusions %d  transfers %d  %.3fs\n"):format(
     stats.versions, stats.fusions, stats.transfers, stats.time))
@@ -108,10 +126,10 @@ else
     return ok_all
   end
   local failed = false
-  if command == "lisp" then
-    local file = assert(words[2], "lisp <file> [input ...]")
+  if command == "lisp" or command == "lua" or command == "luai" then
+    local file = assert(words[2], command .. " <file> [input ...]")
     local f = assert(io.open(file, "rb"))
-    local prog, order = require("lisp").program(f:read("*a"))
+    local prog, order = source(command, f:read("*a"), file)
     f:close()
     local input = {}
     for i = 3, #words do input[#input + 1] = alu.parse(assert(tonumber(words[i]) and words[i], "not a number: " .. words[i])) end

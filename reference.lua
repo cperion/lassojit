@@ -90,6 +90,10 @@ function reference.call(prog, name, args)
           local a = {}
           for i, x in ipairs(st[3]) do a[i] = h.read(x) end
           return "tail", { st[2], a }
+        elseif op == "taili" then
+          local a = {}
+          for i, x in ipairs(st[3]) do a[i] = h.read(x) end
+          return "tail", { h.read(st[2]), a }
         else error("reference: " .. op) end
       end
     end

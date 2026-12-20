@@ -1,9 +1,9 @@
--- Emit code to populate `stencils` from an object file (the chunk's first argument),
--- with how many stencils there are and how many lost their trailing jump to NEXT. The second
+-- Append the stencils of one object to the indexed binary store. Return the number
+-- of stencils and how many lost their trailing jump to NEXT. The second
 -- argument is the object's `objdump -d -w -z` listing, if it was made already. Reads the compiler's
 -- ELF64 function sections directly. No instruction scanning for magic constants: operand locations and
 -- control edges are ELF relocations.
-local path, listing_path = ...
+local path, listing_path, index, data_out = ...
 local file = assert(io.open(path, "rb"))
 local obj = file:read("*a"); file:close()
 local ffi = require "ffi"
@@ -156,8 +156,6 @@ local function relayout(name, bytes, holes)
 end
 
 local total, stripped = 0, 0
-local out = {}
-local function put(x) out[#out + 1] = x end
 for i = 1, count-1 do
   local s = sections[i]
   local name = str(strings,s.name):match("^%.text%.st_(%w+)$")
@@ -184,14 +182,11 @@ for i = 1, count-1 do
     end
     assert(seen.NEXT or name == "jump" or name:match("^exit"), "missing tail transfer: "..name)
     assert(not (name == "jump" or name:match("^branch")) or seen.TARGET, name)
-    -- Bound each function's constants independently of JOBS for LuaJIT.
-    if total % 1000 == 0 then put("do local function fill(t)\n") end
-    put(("t[%q]={%q"):format(name,bytes))
-    for _, h in ipairs(keep) do put((",{%d,%q,%d}"):format(h[1],h[2],h[3])) end
-    put("}\n")
-    total = total+1
-    if total % 1000 == 0 then put("end fill(stencils) end\n") end
+    index[name] = #data_out
+    local template = { bytes }
+    for _, h in ipairs(keep) do template[#template + 1] = { h[1], h[2], h[3] } end
+    data_out:encode(template)
+    total = total + 1
   end
 end
-if total % 1000 ~= 0 then put("end fill(stencils) end\n") end
-return table.concat(out), total, stripped
+return total, stripped

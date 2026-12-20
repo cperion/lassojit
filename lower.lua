@@ -35,6 +35,11 @@ local function form(st)
     return { ops = ops, dst = st[2] }
   end
   if op == "tail" then return { ops = st[3], barrier = true } end
+  if op == "taili" then
+    local ops = copy(st[3])
+    ops[#ops + 1] = st[2]                        -- the function is on top
+    return { ops = ops, barrier = true }
+  end
   if op == "promote" then return { ops = { st[3] }, dst = st[2] } end
   if op == "kget" then return { ops = { st[4], st[5] }, dst = st[2] } end
   if op == "fref" then return { ops = {}, dst = st[2] } end
@@ -62,7 +67,7 @@ local function mentions(x, t)
 end
 
 -- Liveness over the structure: after[st] is the set of variables live after `st`, and for an `if`,
--- arms[st] the set its arms read. An exit reads what is live at its target (`exit_live(id)`), without
+-- arms[st] the set its arms read. An exit reads what is live at its target, without
 -- naming it.
 local function liveness(list, live, loops, exit_live, after, arms)
   for j = #list, 1, -1 do
@@ -93,8 +98,8 @@ local function liveness(list, live, loops, exit_live, after, arms)
     elseif op == "cont" then l = copy(loops[#loops - (st[2] or 0)].head)
     elseif op == "exit" then
       l = {}
-      if exit_live then for _, s in ipairs(exit_live(st[2])) do l[s] = true end end
-    elseif op == "halt" or op == "ret" or op == "tail" then l = {}
+      if exit_live then exit_live(st[2], l) end
+    elseif op == "halt" or op == "ret" or op == "tail" or op == "taili" then l = {}
     else
       l = copy(live)
       for _, d in ipairs(hir.defs(st)) do l[d] = nil end
@@ -209,14 +214,14 @@ local function reorder(list, lv)
 end
 
 -- Lower `body` to LIR. `slot(name)` names a variable where the LIR keeps it (a frame cell for a
--- program; for a residual unit, its own cells and registers). `exit_live(id)` lists what exit `id`'s
--- target reads.
+-- program; for a residual unit, its own cells and registers). `exit_live(id, set)` adds
+-- the target's implicit reads. Return the code and the variables live at entry.
 local function lower(body, slot, exit_live)
   local first = { after = {}, arms = {} }
   liveness(body, {}, {}, exit_live, first.after, first.arms)
   body = reorder(body, first)
   local lv = { after = {}, arms = {} }            -- the reordered statements' own liveness
-  liveness(body, {}, {}, exit_live, lv.after, lv.arms)
+  local inputs = liveness(body, {}, {}, exit_live, lv.after, lv.arms)
   local after = lv.after
 
   -- `outside`: how many values stay on the stack below this list
@@ -303,6 +308,7 @@ local function lower(body, slot, exit_live)
       elseif op == "call" then put(op, st[3]).symbol = true
       elseif op == "calli" then put(op, #st[4])          -- its argument count
       elseif op == "tail" then put(op, st[2]).symbol = true
+      elseif op == "taili" then put(op, #st[3])          -- its argument count
       elseif op ~= "const" and op ~= "mov" then ins = put(op) end
       -- An operation whose result goes into a variable writes it there (`to`).
       if f.dst then
@@ -316,7 +322,7 @@ local function lower(body, slot, exit_live)
     assert(#stack == 0)
     return code
   end
-  return schedule(body, 0)
+  return schedule(body, 0), inputs
 end
 
 return lower

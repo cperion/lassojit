@@ -84,10 +84,12 @@ function image.compile(prog, order)
 end
 
 local OPS = { "pushl", "pushi", "pushf", "pushfn", "pop", "perm", "tag", "load", "store", "alloc", "promote",
-  "kget slots", "kget count", "kget successor", "kget ast", "call", "calli", "tail", "taili", "ret", "halt",
+  "kget slots", "kget count", "kget fkind", "kget successor", "kget successor_i", "kget successor_f", "kget successor_g",
+  "kget widen", "kget ast", "call", "calli", "tail", "taili", "ret", "halt",
   "if", "else", "end", "loop", "block", "break", "cont", "frame", "ffi", "ralloc", "rload", "rstore", "addr",
   "smark", "sreset", "cstr", "promotev" }
 for _, p in ipairs(util.sorted_keys(hir.PRIM)) do OPS[#OPS + 1] = "bin " .. p end
+for _, p in ipairs(util.sorted_keys(hir.UN)) do OPS[#OPS + 1] = "un " .. p end
 local OPCODE = {}
 for k, name in ipairs(OPS) do OPCODE[name] = k - 1 end
 assert(#OPS <= 0x40)
@@ -116,7 +118,7 @@ function image.encode(compiled, order)
       if op == "push" then
         if i.symbol then name = "pushfn" elseif type(i[2]) == "string" then name = "pushl"
         elseif alu.kind(i[2]) == "float" then name = "pushf" else name = "pushi" end
-      elseif op == "bin" or op == "kget" then name = op .. " " .. i[2] end
+      elseif op == "bin" or op == "un" or op == "kget" then name = op .. " " .. i[2] end
       byte(assert(OPCODE[name], name) | ((i.last or i.returned or i.to) and 0x40 or 0) | (i.inputs and 0x80 or 0))
       if name == "pushl" or name == "pop" then loc(i[2])
       elseif name == "pushi" then int(i[2])
@@ -197,6 +199,7 @@ function image.load(bytes)
         i = { "perm", uint() }
         for j = 3, 2 + i[2] do i[j] = uint() end
       elseif name:match("^bin ") then i = { "bin", name:sub(5) }
+      elseif name:match("^un ") then i = { "un", name:sub(4) }
       elseif name:match("^kget ") then i = { "kget", name:sub(6) }
       elseif name == "promote" then i = { name, int() }
       elseif name == "frame" or name == "calli" or name == "taili" then i = { name, uint() }

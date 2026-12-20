@@ -47,32 +47,15 @@ static int l_state_gc(lua_State *L) {
     return 0;
 }
 
-// new(fields, code_size, args) -> State userdata
-// Each element of `args` is a Lua integer (INT) or Lua float (FLOAT).
-static int l_new(lua_State *L) {
-    lua_Integer fields = luaL_checkinteger(L, 1);
-    lua_Integer code = luaL_checkinteger(L, 2);
-    luaL_checktype(L, 3, LUA_TTABLE);
-    lua_Integer nargs = luaL_len(L, 3);
-    if (fields < 0 || code <= 0 || nargs < 0)
-        return luaL_error(L, "lassojit: invalid runtime arguments");
-
-    State **ud = (State **)lua_newuserdatauv(L, sizeof(State *), 0);
-    *ud = NULL;
-    luaL_setmetatable(L, STATE_MT);
-
-    State *s = rt_new((size_t)fields);
-    if (!s) return luaL_error(L, "lassojit: cannot start a run");
-    *ud = s;
-
-    if (!rt_code(s, (size_t)code))
-        return luaL_error(L, "lassojit: cannot map the code arena");
-
+static int load_args(lua_State *L, State *s, int idx) {
+    luaL_checktype(L, idx, LUA_TTABLE);
+    lua_Integer nargs = luaL_len(L, idx);
+    if (nargs < 0) return luaL_error(L, "lassojit: invalid argument count");
     Val stack_args[16];
     Val *w = nargs <= 16 ? stack_args : (Val *)malloc((size_t)nargs * sizeof(Val));
     if (!w) return luaL_error(L, "lassojit: out of memory");
     for (lua_Integer i = 0; i < nargs; i++) {
-        lua_rawgeti(L, 3, i + 1);
+        lua_rawgeti(L, idx, i + 1);
         if (lua_isinteger(L, -1)) {
             w[i] = rt_int((int64_t)lua_tointeger(L, -1));
         } else if (lua_isnumber(L, -1)) {
@@ -86,7 +69,37 @@ static int l_new(lua_State *L) {
     int ok = rt_args(s, (int)nargs, w);
     if (w != stack_args) free(w);
     if (!ok) return luaL_error(L, "lassojit: cannot allocate argument frame");
+    return 0;
+}
+
+// new(fields, code_size, args) -> State userdata
+// Each element of `args` is a Lua integer (INT) or Lua float (FLOAT).
+static int l_new(lua_State *L) {
+    lua_Integer fields = luaL_checkinteger(L, 1);
+    lua_Integer code = luaL_checkinteger(L, 2);
+    luaL_checktype(L, 3, LUA_TTABLE);
+    if (fields < 0 || code <= 0)
+        return luaL_error(L, "lassojit: invalid runtime arguments");
+
+    State **ud = (State **)lua_newuserdatauv(L, sizeof(State *), 0);
+    *ud = NULL;
+    luaL_setmetatable(L, STATE_MT);
+
+    State *s = rt_new((size_t)fields);
+    if (!s) return luaL_error(L, "lassojit: cannot start a run");
+    *ud = s;
+
+    if (!rt_code(s, (size_t)code))
+        return luaL_error(L, "lassojit: cannot map the code arena");
+
+    load_args(L, s, 3);
     return 1;
+}
+
+static int l_args(lua_State *L) {
+    State *s = check_state(L, 1);
+    load_args(L, s, 2);
+    return 0;
 }
 
 static int l_gc_config(lua_State *L) {
@@ -437,6 +450,7 @@ static int l_raw_addr(lua_State *L) {
 
 static const luaL_Reg funcs[] = {
     { "new",         l_new },
+    { "args",        l_args },
     { "gc_config",   l_gc_config },
     { "gc_stats",    l_gc_stats },
     { "slot_int",    l_slot_int },

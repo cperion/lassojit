@@ -108,6 +108,7 @@ function context.enter(c)
   local regs = c.regs
   local S = pe.new_state()
   S.env = { fp = { base = "fp", offset = 0 }, fp0 = { base = "fp", offset = 0 }, dest = { const = c.dest or 0 } }
+  S.homes = regs
   local members = {}
   for x, rep in pairs(c.equal) do members[rep] = members[rep] or { rep }; table.insert(members[rep], x) end
   local function val(name)
@@ -272,7 +273,7 @@ function context.leave(S, target, value)
   local live_reg_set
   if regs then
     live_reg_set = {}
-    for r in pairs(regs) do live_reg_set[r] = true end
+    for r in pairs(regs) do if vm.is_reg(r) then live_reg_set[r] = true end end
   elseif target.ret then
     live_reg_set = { t0 = true }
   elseif target.argc then
@@ -326,12 +327,43 @@ function context.leave(S, target, value)
 
   if not regs then
     regs = {}
+    local used_f = {}
+    local function alloc_f()
+      for _, f in ipairs(vm.FREGS) do
+        if not used_f[f] then used_f[f] = true; return f end
+      end
+    end
     for _, r in ipairs(vm.ALL_REGS) do
       if live_reg_set[r] then
         local v = pe.read(S, r)
         if not v.base then
           local kind = pe.kind_of(S, v)
-          regs[r] = vm.home(r, kind and kind.tag)
+          local phys = vm.home(r, kind and kind.tag)
+          regs[r] = phys
+          if vm.is_freg(phys) then used_f[phys] = true end
+        end
+      end
+    end
+    for _, r in ipairs(vm.ALL_REGS) do
+      if regs[r] and not vm.is_freg(regs[r]) then
+        local v = pe.read(S, r)
+        local kind = not v.base and pe.kind_of(S, v)
+        if kind and kind.tag == hir.FLOAT then
+          local f = alloc_f()
+          if f then regs[r] = f end
+        end
+      end
+    end
+    if not target.ret and not target.argc and locals then
+      for p = 0, locals - 1 do
+        if frame_live(p, target_at) then
+          local c = here("S" .. p)
+          local v = S.env[c] and pe.refine(S, S.env[c])
+          local kind = v and not v.base and pe.kind_of(S, v)
+          if kind and kind.tag == hir.FLOAT then
+            local f = alloc_f()
+            if f then regs["S" .. p] = f else break end
+          end
         end
       end
     end
@@ -341,7 +373,7 @@ function context.leave(S, target, value)
   local function in_cell(S, v)
     local first
     for c, x in pairs(S.env) do
-      if (regs[c] or (cell_of(c) and live(c))) and pe.resolve(S, x).id == v.id
+      if (regs[there(c)] or (cell_of(c) and live(c))) and pe.resolve(S, x).id == v.id
          and (not first or before(c, first)) then first = c end
     end
     return first
@@ -398,9 +430,13 @@ function context.leave(S, target, value)
   for _, r in ipairs(vm.ALL_REGS) do
     if regs[r] then slots[#slots + 1] = r end
   end
+  local reg_cells = {}
+  for tc in pairs(regs) do if cell_of(tc) then reg_cells[#reg_cells + 1] = here(tc) end end
+  table.sort(reg_cells)
+  for _, c in ipairs(reg_cells) do slots[#slots + 1] = c end
   local mem_slots = {}
   for c, v in pairs(S.env) do
-    if cell_of(c) and not pe.holds(S, c, v) and live(c)
+    if cell_of(c) and not regs[there(c)] and not pe.holds(S, c, v) and live(c)
        and not (num[v.base] and not escapes[v.base]) then
       mem_slots[#mem_slots + 1] = c
     end
@@ -419,7 +455,7 @@ function context.leave(S, target, value)
       pending[#pending + 1] = { regs_of[id][off], pe.refine(S, S.heap[id].words[off] or { const = 0 }) }
     end
   end
-  for _, s in ipairs(slots) do pending[#pending + 1] = { regs[s] or s, pe.read(S, s) } end
+  for _, s in ipairs(slots) do pending[#pending + 1] = { regs[there(s)] or s, pe.read(S, s) } end
   pe.materialize(S, pending)
   local operand
   if value then

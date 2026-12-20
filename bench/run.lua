@@ -1,47 +1,118 @@
--- The benchmarks: lassojit (fusion on and off) on the programs of lisp/, lassojit on the same programs in Lua
--- (bench/lua/, through lua.lua), and LuaJIT on those, each at two sizes.
+-- Benchmark suite: steady-state native execution time and compile time for lassojit vs PUC Lua and LuaJIT.
 --
---   lua bench/run.lua [program ...]
+--   lua bench/run.lua [program ...] [--full]
 --
--- Each configuration runs 3 times, each in its own process (bench/one.lua); the best time counts. The
--- figure compared is the **slope**: the time the larger input adds over the smaller one. It leaves out
--- what does not grow with the input (starting up, compiling the image, and in lassojit the versions and
--- regions compiled once), so it measures the code that runs.
+-- Runs each benchmark interleaved across PUC Lua, LassoJIT, and LuaJIT (each in its own process with
+-- warmup + steady-state repetitions, taking the best steady-state time) so CPU boost drift doesn't
+-- skew comparisons and compile time is cleanly separated from steady-state native speed.
+-- `--full` also measures `lassojit off` (fusion disabled) and `lua on` (Lua frontend through lassojit).
 local root = arg[0]:match("^(.*/)bench/") or "./"
-local SIZES = {                                  -- program, smaller input, larger input
-  { "sieve", 1000000, 10000000 }, { "sort", 10000, 30000 }, { "mandel", 300, 950 },
-  { "queens", 8, 9 }, { "bodies", 200000, 2000000 }, { "interp", 100000, 1000000 }, { "threaded", 100000, 1000000 },
-  { "fib", 30, 33 },
+local SUITE = {                                  -- program, input n, steady-state reps
+  { "sieve",    10000000, 3 },
+  { "sort",     30000,    3 },
+  { "mandel",   950,      5 },
+  { "queens",   9,        20 },
+  { "bodies",   2000000,  5 },
+  { "fib",      33,       5 },
 }
-local wanted = {}
-for _, a in ipairs(arg) do wanted[a] = true end
 
-local function measure(engine, ...)
-  local host = engine == "luajit" and "luajit" or "lua"
-  local best, line
-  for _ = 1, 3 do
-    local p = io.popen(("%s %sbench/one.lua %s %s 2>&1"):format(host, root, engine, table.concat({ ... }, " ")))
-    local out = p:read("*a")
-    p:close()
-    local t = tonumber(out:match("run=([%d.]+)"))
-    assert(t, out)
-    if not best or t < best then best, line = t, out end
-  end
-  local fields = {}
-  for k, v in line:gmatch("(%w+)=(%S+)") do fields[k] = v end
-  return best, fields
+local full, wanted = false, {}
+for _, a in ipairs(arg) do
+  if a == "--full" then full = true else wanted[a] = true end
 end
 
-print("program  engine         slope   small   large  versions fusions transfers  setup  result")
-for _, s in ipairs(SIZES) do
-  local name, a, b = s[1], s[2], s[3]
+local function run_one(engine, name, n, reps, fuse)
+  local host = engine == "luajit" and "luajit" or "lua"
+  local cmd = ("%s %sbench/one.lua %s %s %d %d %s 2>&1"):format(
+    host, root, engine, name, n, reps, fuse or "")
+  local p = assert(io.popen(cmd))
+  local out = p:read("*a")
+  p:close()
+  local fields = {}
+  for k, v in out:gmatch("(%w+)=(%S+)") do fields[k] = v end
+  assert(fields.steady, cmd .. "\n" .. out)
+  fields.steady  = tonumber(fields.steady)
+  fields.worst   = tonumber(fields.worst or fields.steady)
+  fields.compile = tonumber(fields.compile or "0")
+  fields.setup   = tonumber(fields.setup or "0")
+  return fields
+end
+
+local function fmt_ms(s)
+  local ms = s * 1000
+  if ms >= 100 then return ("%7.1f ms"):format(ms) end
+  if ms >= 10  then return ("%7.2f ms"):format(ms) end
+  return ("%7.3f ms"):format(ms)
+end
+
+local function fmt_ratio(a, b)
+  if b <= 0 then return "      -" end
+  local r = a / b
+  if r < 1 then return ("%5.2fx faster"):format(1 / r) end
+  return ("%5.2fx slower"):format(r)
+end
+
+local function fmt_speedup(base, fast)
+  if fast <= 0 then return "      -" end
+  return ("%6.1fx"):format(base / fast)
+end
+
+print("Steady-state execution (warmup + best/worst of reps, interleaved per benchmark)")
+print()
+print(("%-9s %9s  %10s  %10s  %10s  %7s  %13s  %13s  %9s  %7s"):format(
+  "program", "n", "PUC Lua", "LassoJIT", "LuaJIT", "vs PUC", "best vs LJ", "worst vs LJ", "compile", "ver/fus"))
+print(string.rep("-", 113))
+
+local sum_log_puc, sum_log_lj, sum_log_wlj, count = 0, 0, 0, 0
+local extras = {}
+
+for _, item in ipairs(SUITE) do
+  local name, n, reps = item[1], item[2], item[3]
   if next(wanted) == nil or wanted[name] then
-    for _, e in ipairs { { "lassojit", "on" }, { "lassojit", "off" }, { "lua", "on" }, { "luajit" } } do
-      local ta = measure(e[1], name, a, e[2])
-      local tb, fb = measure(e[1], name, b, e[2])
-      local label = e[2] and (e[1] .. " " .. e[2]) or e[1]
-      print(("%-8s %-13s %6.3f  %6.3f  %6.3f  %8s %7s %9s %6s  %s"):format(name, label, tb - ta, ta, tb,
-        fb.versions or "", fb.fusions or "", fb.transfers or "", fb.setup or "", fb.result or ""))
+    -- Interleave: LassoJIT, LuaJIT, PUC Lua (with smaller reps for slow PUC runs).
+    local lj_r = run_one("lassojit", name, n, reps, "on")
+    local luajit_r = run_one("luajit", name, n, reps)
+    local puc_reps = (name == "sieve" or name == "sort" or name == "bodies") and 1 or math.min(reps, 3)
+    local puc_r = run_one("puc", name, n, puc_reps)
+
+    print(("%-9s %9d  %10s  %10s  %10s  %7s  %13s  %13s  %9s  %3s/%-3s"):format(
+      name, n, fmt_ms(puc_r.steady), fmt_ms(lj_r.steady), fmt_ms(luajit_r.steady),
+      fmt_speedup(puc_r.steady, lj_r.steady), fmt_ratio(lj_r.steady, luajit_r.steady),
+      fmt_ratio(lj_r.worst, luajit_r.worst),
+      fmt_ms(lj_r.compile), lj_r.versions, lj_r.fusions))
+
+    sum_log_puc = sum_log_puc + math.log(puc_r.steady / lj_r.steady)
+    sum_log_lj  = sum_log_lj  + math.log(lj_r.steady / luajit_r.steady)
+    sum_log_wlj = sum_log_wlj + math.log(lj_r.worst / luajit_r.worst)
+    count = count + 1
+
+    if full then
+      local off_r = run_one("lassojit", name, n, math.min(reps, 2), "off")
+      local lua_r = run_one("lua", name, n, math.min(reps, 3), "on")
+      extras[#extras + 1] = { name = name, on = lj_r, off = off_r, lua = lua_r, lj = luajit_r }
     end
+  end
+end
+
+if count > 1 then
+  print(string.rep("-", 113))
+  local gm_puc = math.exp(sum_log_puc / count)
+  local gm_lj  = math.exp(sum_log_lj / count)
+  local gm_wlj = math.exp(sum_log_wlj / count)
+  print(("%-9s %9s  %10s  %10s  %10s  %7s  %13s  %13s"):format(
+    "geomean", "", "", "", "", ("%6.1fx"):format(gm_puc), fmt_ratio(gm_lj, 1), fmt_ratio(gm_wlj, 1)))
+end
+
+if full and #extras > 0 then
+  print()
+  print("Extra: fusion on vs off, and Lua frontend (lua.lua)")
+  print(("%-9s  %10s  %10s  %8s  %10s  %13s"):format(
+    "program", "fuse on", "fuse off", "speedup", "lua.lua", "lua.lua vs LJ"))
+  print(string.rep("-", 72))
+  for _, e in ipairs(extras) do
+    print(("%-9s  %10s  %10s  %8s  %10s  %13s"):format(
+      e.name, fmt_ms(e.on.steady), fmt_ms(e.off.steady),
+      fmt_speedup(e.off.steady, e.on.steady), fmt_ms(e.lua.steady),
+      fmt_ratio(e.lua.steady, e.lj.steady)))
   end
 end

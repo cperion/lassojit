@@ -171,7 +171,9 @@ local function token(v)
   return v.const ~= nil and "k" .. hir.lit(v.const) or v.id and "v" .. v.id or "p" .. v.base .. "+" .. v.offset
 end
 local function key(op, p, a, b)
-  return op == "tag" and "tag " .. token(a) or p .. " " .. token(a) .. " " .. token(b)
+  if op == "tag" then return "tag " .. token(a) end
+  if op == "un" then return "un " .. p .. " " .. token(a) end
+  return p .. " " .. token(a) .. " " .. token(b)
 end
 local function operation(S, op, p, a, b)
   local k = key(op, p, a, b)
@@ -316,7 +318,7 @@ end
 -- (`inputs`), so they hold wherever the residual is composed later.
 local function annotate(S, st)
   if hir.MEANING[st[1]] then
-    local first = st[1] == "bin" and 4 or #hir.defs(st) + 2
+    local first = (st[1] == "bin" or st[1] == "un") and 4 or #hir.defs(st) + 2
     for i = first, #st do
       local id = S.holder[st[i]]
       local f = id and kind_of(S, { id = id })
@@ -385,7 +387,8 @@ function partial.write(S, s, v)
   if v.compute then
     local skip = { [s] = true }
     for _, e in ipairs(S.consumed or {}) do skip[slot_of(S, e)] = true end   -- operands consumed here
-    local h = vm.home(s, v.kind)
+    local h = (v.kind == hir.FLOAT and S.homes and S.env.fp and S.env.fp.offset == 0 and S.homes[s])
+              or vm.home(s, v.kind)
     local st = v.compute(h); annotate(S, st)     -- the operands are read before `h` is overwritten
     clobber(S, h, skip, st)
     if (st[1] == "alloc" or st[1] == "ralloc") and (st[4] or 0) == 0 then st.mask = live_reg_mask(S, skip) end
@@ -448,6 +451,14 @@ function partial.prim(S, p, a, b)
   local x, y = operand(S, a), operand(S, b)
   return result(function(h) return { "bin", p, h, x, y, kind = kind } end, { id = id, kind = kind })
 end
+function partial.un(S, p, a)
+  if a.const ~= nil then return { const = hir.UN[p](a.const) } end
+  local id = operation(S, "un", p, a)
+  local done = available(S, id)
+  if done then return done end
+  local x = operand(S, a)
+  return result(function(h) return { "un", p, h, x, kind = FLOAT } end, { id = id, kind = FLOAT })
+end
 function partial.kget(S, name, i, j)
   if i.const == nil or (j and j.const == nil) then          -- a shape not promoted yet: left for later
     local x, y = operand(S, i), j and operand(S, j)
@@ -500,6 +511,12 @@ function partial.load(S, o, i, op)
     gk = gk and refine(S, gk).const
     if gk == hir.G_U8 or gk == hir.G_I32 or gk == hir.G_F64 then k = hir.RAW end
   end
+  if not k and to == hir.TABLE and type(i.const) == "number" and i.const >= 0 and i.const < hir.INLINE_SLOTS and o.id then
+    local sh = S.places[o.id] and S.places[o.id][SHAPE]
+    sh = sh and refine(S, sh).const
+    local fk = sh and hir.SHAPES.fkind[sh] and hir.SHAPES.fkind[sh][i.const]
+    if fk and fk ~= 0 then k = fk end
+  end
   return result(function(h) return { op or "load", h, x, y } end, {
     id = v and v.id, kind = k, at = o.id and { o.id, off } or nil })
 end
@@ -517,13 +534,19 @@ function partial.green(S, s)
   if S.static then return end
   S.green[slot_of(S, s)] = true
 end
+-- Peek whether a promote statement already has a known constant value in `S`, without mutating `S`.
+function pe.promoted(S, st)
+  local x, off = partial.read(S, st[3]), st[4]
+  local v = off ~= nil and partial.load(S, x, { const = off }) or x
+  if not v.compute and not v.id and v.const ~= nil then return v.const end
+end
 -- An incremental step either executes the statement or requests its missing
 -- input. A promoted word uses ordinary load forwarding, including virtual words.
 function pe.step(S, st, input)
   if st[1] == "promote" then
     local x, off = partial.read(S, st[3]), st[4]
     if input ~= nil then
-      if off == nil then S.learned[x.id] = input
+      if off == nil then if x.id then S.learned[x.id] = input end
       elseif x.base then
         local o = S.heap[x.base]
         if o then o.words[x.offset + off] = { const = input }
@@ -763,7 +786,7 @@ function pe.fork(S)
   end
   return { scope = S.scope, env = copy(S.env), ops = copy(S.ops), learned = copy(S.learned),
            heap = heap, places = copy_rows(S.places), holder = copy(S.holder), locations = copy_rows(S.locations),
-           green = copy(S.green),
+           green = copy(S.green), homes = S.homes,
            out = {}, static = S.static }
 end
 local function same(a, b)

@@ -81,7 +81,7 @@ local function effect(i, arity)
   elseif op == "frame" then return 0, 0
   elseif op == "bin" or op == "load" then return 2, result
   elseif op == "kget" then return (i[2] == "count" or i[2] == "ast") and 1 or 2, result
-  elseif op == "tag" or op == "alloc" or op == "promote" or op == "promotev" then return 1, result
+  elseif op == "tag" or op == "un" or op == "alloc" or op == "promote" or op == "promotev" then return 1, result
   elseif op == "store" then return 3, 0
   elseif op == "call" then return arity[i[2]], 1
   elseif op == "calli" then return i[2] + 1, 1
@@ -237,6 +237,7 @@ function vm.INTERP(code, fn)
       return l
     end,
     bin = function(i) return produce(i, 2, function(d) return { { "bin", i[2], d, at(2), at(1) } } end) end,
+    un = function(i) return produce(i, 1, function(d) return { { "un", i[2], d, at(1) } } end) end,
     tag = function(i) return produce(i, 1, function(d) return { { "tag", d, at(1) } } end) end,
     load = function(i) return produce(i, 2, function(d) return { { "load", d, at(2), at(1) } } end) end,
     store = function()
@@ -366,7 +367,27 @@ function vm.instantiate(image, live)
                  live = live, locals_at = locals_at, bank_at = bank_at, h_at = h_at }
     flatten(vm.INTERP(image.functions[name], fn), nil, {})
   end
-  return { nodes = nodes, address = address, locals = locals_at, bank = bank_at, h = h_at, live = live }
+  local ret_tags, ret_intern, next_ret = {}, {}, -1000000000
+  local function intern_ret(rip, tags)
+    local keys = {}
+    for k in pairs(tags) do keys[#keys + 1] = k end
+    if #keys == 0 then return rip end
+    table.sort(keys)
+    local parts = {}
+    for i, k in ipairs(keys) do parts[i] = k .. ":" .. tags[k] end
+    local key = rip .. "|" .. table.concat(parts, ",")
+    local id = ret_intern[key]
+    if id then return id end
+    id = next_ret
+    next_ret = next_ret - 1
+    ret_intern[key] = id
+    address[id], locals_at[id], bank_at[id], h_at[id], live[id] =
+      address[rip], locals_at[rip], bank_at[rip], h_at[rip], live[rip]
+    ret_tags[id] = tags
+    return id
+  end
+  return { nodes = nodes, address = address, locals = locals_at, bank = bank_at, h = h_at, live = live,
+           ret_tags = ret_tags, intern_ret = intern_ret }
 end
 
 return vm

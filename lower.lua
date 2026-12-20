@@ -23,8 +23,9 @@ local function form(st)
   local op = st[1]
   if op == "const" or op == "mov" then return { ops = { st[3] }, dst = st[2] } end
   if op == "bin" then return { ops = { st[4], st[5] }, dst = st[3] } end
-  if op == "if" then return { ops = { st[2] }, nested = { st[3], st[4] } } end
-  if op == "loop" or op == "block" then return { ops = {}, nested = { st[2] } } end
+  if op == "un" then return { ops = { st[4] }, dst = st[3] } end
+  if op == "if" then return { ops = { st[2] }, nested = { st[3], st[4] }, barrier = true } end
+  if op == "loop" or op == "block" then return { ops = {}, nested = { st[2] }, barrier = true } end
   if op == "break" or op == "cont" then return { ops = {}, barrier = true } end
   if op == "bump" or op == "ensure" then return { ops = {}, barrier = true } end
   if op == "exit" then return { ops = { st[3] }, barrier = true } end
@@ -276,6 +277,7 @@ local function lower(body, slot, params)
         if st[1] == "const" and alu.kind(st[3]) == "float" then is_float[st[2]] = true
         elseif st[1] == "rload" and (st[3] == "f64" or st[3] == "f32") then is_float[st[2]] = true
         elseif st[1] == "bin" and st[2] == "div" then is_float[st[3]] = true
+        elseif st[1] == "un" then is_float[st[3]] = true
         elseif st[1] == "bin" and (st[2] == "add" or st[2] == "sub" or st[2] == "mul") then
           if alu.kind(st[4]) == "float" or alu.kind(st[5]) == "float"
              or is_float[st[4]] or is_float[st[5]] then is_float[st[3]] = true end
@@ -411,7 +413,7 @@ local function lower(body, slot, params)
       elseif op == "break" or op == "cont" then put(op, st[2] or 0).live = st.live
       elseif op == "bump" then put(op, st[2], st[3])
       elseif op == "exit" then put(op, st[2], st[3] ~= nil)
-      elseif op == "bin" then ins = put(op, st[2])
+      elseif op == "bin" or op == "un" then ins = put(op, st[2])
       elseif op == "promote" then ins = st[4] ~= nil and put(op, st[4]) or put("promotev")
       elseif op == "kget" then ins = put(op, st[3])
       elseif op == "ffi" then ins = put(op, st[3], st[4])

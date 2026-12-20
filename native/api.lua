@@ -23,8 +23,7 @@ return function(c)
     raw_addr    = c.raw_addr,
   }
 
-  -- The run and its code arena are freed with the Lua userdata.
-  function native.new(fields, args, code)
+  local function encode_args(args)
     local encoded = {}
     for i, a in ipairs(args) do
       if alu.kind(a) == "int" then encoded[i] = math.tointeger(a)
@@ -33,7 +32,15 @@ return function(c)
         encoded[i] = a.float
       end
     end
-    return c.new(fields, code, encoded)
+    return encoded
+  end
+
+  -- The run and its code arena are freed with the Lua userdata.
+  function native.new(fields, args, code)
+    return c.new(fields, code, encode_args(args))
+  end
+  function native.args(s, args)
+    c.args(s, encode_args(args))
   end
 
   -- A literal or scratch cell: its byte offset from the code arena base.

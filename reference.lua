@@ -71,6 +71,7 @@ function reference.call(prog, name, args)
       cstr = function(text) return alu.int(native().cstr(text)) end,
     }
     h.prim = function(p, a, b) return hir.PRIM[p](a, b) end
+    h.un = function(p, a) return hir.UN[p](a) end
 
     -- Run a list. Returns how it ended: "break"/"cont" with a depth, "ret" with a value, or "tail".
     local function exec(list)

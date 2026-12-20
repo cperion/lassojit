@@ -93,8 +93,9 @@ Value     = a literal, an address (base + offset), or a symbolic identity. PE ca
 Context   = what is known at the entry of a block:
             `ip`; `dest` (0 = heap, 1 = S0, 2 = S1 for destination-passing scope stacks);
             the local count of the running function; `regs` mapping live VM registers
-            (`r0..r7`, `t0..t2`) to their physical homes (`r0..r7`, `t0..t2`, or `f0..f7` for
-            proven FLOATs); which live locations hold exact constants; operations on values whose
+            (`r0..r7`, `t0..t2`) and proven-`FLOAT` current-frame slots (`S<k>`) to their physical
+            homes (`r0..r7`, `t0..t2`, or independent `f0..f7` XMM registers); which live locations
+            hold exact constants; operations on values whose
             results are known (`tag(r0) = int`, `r0 < 2` is true), equalities between live
             locations, the words and raw elements known through pointers they hold; and the fresh
             objects they hold, with their words. Kept for the running frame's live registers and
@@ -126,6 +127,7 @@ use that expansion. Lowering receives the specialized result, not the original L
 |-----------|---------|
 | `const dst c`, `mov dst x` | a literal; a copy |
 | `bin p dst a b` | a primitive of `alu.lua` (`add sub mul div mod`, comparisons, …) |
+| `un p dst a` | a unary float math primitive of `alu.lua` (`sqrt abs floor ceil`) |
 | `tag dst x` | the kind of a value (int, float, array, table) |
 | `alloc dst n [region]` | a fresh traced object of `n` payload words (on heap, `D`, or `T(D)`) |
 | `ralloc dst n [region]`, `rload`, `rstore`, `addr` | untraced raw byte objects (`RAW`), C-typed raw/C memory access, and payload address |
@@ -133,7 +135,7 @@ use that expansion. Lowering receives the specialized result, not the original L
 | `load dst x off`, `store x off v` | read and write a word of an object; header words (`TAG`, `SHAPE`/`KIND`, `META`, `LEN`/`EXT`) sit at negative offsets |
 | `promote dst x off` | Read a word. When versioning cannot determine it, exit with its value and resume at the same operation with the word known. |
 | `promote dst x` | `dst = x`, made known the same way, and `dst` becomes **green**: its value is part of what code is specialized on, and is never generalized (§ Generalization). |
-| `kget dst name i [j]` | a read of a constant shape table (`slots`, `count`, `successor`); folded when the shape is known |
+| `kget dst name i [j]` | a read of a constant shape table (`slots`, `count`, `fkind`, `successor*`, `widen`); folded when the shape is known |
 | `fref dst f` | a function as a value |
 | `call dst f args`, `calli dst f args`, `tail f args` | a call by name; a call through a variable; a tail call |
 | `if`, `loop`, `block`, `break`, `cont`, `ret`, `halt` | Structured control. `ret` returns to the caller; `halt` ends execution with a result or guest error code. |
@@ -146,7 +148,9 @@ The library on top (see also `docs/MEMORY.md`):
   `i32` grow widening to `val` on non-INT; strings (`snew`) are `u8` grows with a trailing zero byte.
 - **Records (tables)** `tnew tmeta tsetmeta tget tset`: 8 inline payload slots (fitting in one 128-byte
   Immix line) plus an `EXT` overflow `val` grow; a table's shape is `promote`d so `slot < 8` folds
-  to a single `field`/`put`.
+  to a single `field`/`fieldf`/`put`/`putf`. Inline slots monotonically track their field kind
+  (`INT`, `FLOAT`, `GROW`, or polymorphic `0` via `widen`), so `pe.lua` infers the loaded field's
+  tag directly from the promoted shape without runtime tag checks.
 - **`+` on a table** calls the `@add` hook of its metatable: promote the metatable's shape, find the
   hook's slot, `load` the function, `calli` it with both operands. Other operands go to the primitive.
 - **`%`** checks that both operands are ints (`ERR_TYPE`) and that the divisor is not zero (`ERR_ZERO`).
@@ -359,13 +363,16 @@ order, so evaluating `b` first in `a - b` need not change the subtraction.
 ### Properties of the VM
 
 - **Calling convention.** Arguments `0..7` arrive in `r0..r7` (excess arguments in `fp[8..]`). A
-  `call` saves the caller's live banked registers into their own frame slots `fp[k]`, stores the
-  return IP at `fp[locals]`, advances `fp` by `locals + 1`, and dispatches. A `ret` leaves its
-  result in `t0`, loads the return IP from `fp[-1]`, and dispatches to the caller's post-call stub
-  (without moving `fp`); the post-call stub restores `fp` by `-(locals + 1)` and reloads the saved
-  registers. A `tail` call reuses `fp` and `fp[-1]` directly with zero `fp` movement. When PE
-  follows a static `call` and `ret`, it forwards every save to its reload and cancels the `fp`
-  shifts completely.
+  `call` saves the caller's live banked registers into their own frame slots `fp[k]`, stores a
+  return continuation IP at `fp[locals]`, advances `fp` by `locals + 1`, and dispatches. Return
+  continuation IPs are versioned (`P.intern_ret`) on the caller's immutable saved-frame tags
+  (`INT`/`FLOAT`/`GROW`/`TABLE`/`RAW`): the callee still sees an opaque negative int (preserving
+  full caller/callee isolation), while `ret` dispatches straight into a post-call version that
+  already knows the caller's saved tags. A `ret` leaves its result in `t0`, loads the return IP
+  from `fp[-1]`, and dispatches to the caller's post-call stub (without moving `fp`); the post-call
+  stub restores `fp` by `-(locals + 1)` and reloads the saved registers. A `tail` call reuses `fp`
+  and `fp[-1]` directly with zero `fp` movement. When PE follows a static `call` and `ret`, it
+  forwards every save to its reload and cancels the `fp` shifts completely.
 - **Handler shape = stencil shape.** `vm.lua` writes every `INTERP` handler directly over `fp`,
   `r0..r7`, and `t0..t2` in HIR — no moving operand-stack pointer and no destination-guessing
   adapter in PE. When PE specializes `INTERP`, the residual HIR already names the exact registers
@@ -379,11 +386,28 @@ order, so evaluating `b` first in `a - b` need not change the subtraction.
 
 - Parameters `0..min(nparams, 8)-1` are pinned to `r0..r7`; overflow parameters stay in `fp[8..]`.
 - Non-parameter locals are prioritized by loop-nesting weight ($10^d$), with a bonus for
-  loop-carried variables and de-weighting ($0.01\times$) for cold guard/hook `if` arms (arms
-  containing `halt` or `calli`) so slow-path temporaries do not steal hot inner-loop registers.
+  loop-carried variables and de-weighting ($0.01\times$) for cold slow-path `if` arms (arms
+  containing `halt`, `calli`, `alloc`, or `ralloc`) so slow-path temporaries do not steal hot
+  inner-loop registers.
 - Float-typed locals prefer `r0..r4` (which map to `f0..f4`); non-floats prefer `r5..r7` first so
   XMM-backed registers remain available for floats.
-- `call` and `calli` are eval-stack barriers, so `t0..t2` are never live across calls.
+- `if`, `loop`, `block`, `call`, and `calli` are eval-stack barriers, so **`t0..t2` are guaranteed
+  empty at every block and function boundary** — `r0..r7` / `f0..f7` form one uniform block
+  parameter interface.
+
+### Post-PE local/region register allocation (`regalloc.lua`)
+
+After Futamura projection (`pe.lua` / `fusion.lua`), dead branches, guard temps, and virtualized
+inlined callee frames leave unused hardware registers alongside frame-spilled locals (`S<k>`) and
+PE temporaries (`tmp<k>`). Before stencil emission, `regalloc.run(body, exit_live)` runs a
+standalone interference-based register allocator over the structured residual HIR:
+
+- Values live at entry, live at external exits (shifted by `fp_delta`), or belonging to a caller
+  frame across `bump fp, +dm` remain pinned.
+- Dead-at-exit `S<k>` slots (including virtualized callee frames) and `tmp<k>` temporaries are
+  colored onto non-interfering `f0..f7` (for proven `FLOAT`s) or `r0..r7` / `t0..t2` (for words,
+  updating heap `alloc`/`ralloc` GC masks where live), spilling to `fp[max_frame + k]` only on
+  overflow, and dropping trivial dead pure copies/constants.
 
 At a version edge, live registers stay in their typed homes (`regs`), unbanked live locals stay in
 `fp[k]`, and virtual objects place their live words in unused `r0..r7` registers.
@@ -489,8 +513,11 @@ VM_CC uintptr_t handler(Val *fp, Val r0, ..., Val r7, Val t0, Val t1, Val t2,
   `State *` for helpers and exits, then the current stack limit. The limit, literal pool and
   scratch cells have direct PC-relative relocations; none requires a load of `State *`.
 - **All eight XMM lanes (`f0..f7`) are VM state.** An exit saves all eight XMM lanes with the
-  eleven word registers. Float stencils (`fadd`, `boxedadd`, `flt`, …) accept XMM, literal, word
-  register, or frame operands directly — Clang owns conversion temporaries, not the VM bank.
+  eleven word registers. Float stencils (`fadd`, `boxedadd`, `fsqrt`/`fabs`/`ffloor`/`fceil`,
+  `flt`, `branchflt`, `fieldf`, `putf`, …) accept XMM, literal, word register, or frame operands
+  directly (`-fno-math-errno -msse4.1` for inline `sqrtsd`/`roundsd`), and `context.lua` assigns
+  free `f0..f7` boundary homes to proven-`FLOAT` frame slots (`S<k>`) as well as `r0..r7`. Clang
+  owns conversion temporaries, not the VM bank.
 - **Frame-slot spills and GC safepoints.** Residual temporaries spill into frame slots
   `fp[max_frame + k]` (covered by `ensurefp`), so the global pool holds immutable literals and the
   FFI staging area only. Heap `alloc`/`ralloc` stencils bump-allocate on the fast path and pass
@@ -791,13 +818,17 @@ compile_region(C):
   there are no intermediate boundary materializations, no intermediate frame spills, no residual
   composition, and no re-lowering pass. Facts, places and register homes flow straight across
   inlined edges.
-- **Shallowest-frame entry on pure cycles.** When an SCC is a pure cycle spanning a `call`/`ret`,
-  picking the member with minimum relative `fp` offset enters the fused region in the caller's
-  frame, so the callee's `call` and `ret` cancel completely inside the PE pass.
+- **Shallowest-frame entry on pure cycles.** When an SCC has `<= 1` label spanning a `call`/`ret`
+  (and removing the shallowest member leaves the rest acyclic), picking the member with minimum
+  relative `fp` offset enters the fused region in the caller's frame, so the callee's `call` and
+  `ret` cancel completely inside the PE pass.
+- **Single-label cycle unrolling (2×).** For small single-label loops (`#labels == 1`, `#members <= 16`,
+  `fp.offset == 0`), `transfer_to` walks the label one more time in the warm PE state `S` before
+  closing the backedge, letting PE forward cross-iteration loads, guards, and stores automatically.
 - **Richer state can fold exits.** If `S` along an inlined path knows more than a member's
-  standalone context, a previously unknown `if`, `promote` or `dispatch` folds statically and
-  continues walking; any new downstream exit falls back to the same default exit builder as
-  `compile_version`.
+  standalone context, a previously unknown `if`, `promote` (`folded_promote`) or `dispatch`
+  (`folded_dispatch`) folds statically and transfers along the SCC's observed edge (stopping at
+  labels); any new downstream exit falls back to the same default exit builder as `compile_version`.
 - **Entered from outside.** A label's stable entry gets the region's code. An inlined member keeps
   its own code for entries from outside the region; its exits lead back into the region through
   their links. External edges and unseen outcomes retain their original exits without replaying

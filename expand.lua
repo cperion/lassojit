@@ -50,11 +50,21 @@ local function tslot_get(dst, t, x)
         { "bin", "sub", "_i", x, INLINE }, { "load", dst, "_b", "_i" } } }
   }
 end
-local function tslot_set(t, x, v)
+local function tslot_set(t, s, x, v)
   return {
     { "bin", "lt", "_c", x, INLINE },
     { "if", "_c",
-      { { "store", t, x, v } },
+      { { "kget", "_fk", "fkind", s, x },
+        { "bin", "eq", "_c", "_fk", 0 },
+        { "if", "_c",
+          { { "store", t, x, v } },
+          { { "tag", "_tv", v },
+            { "bin", "eq", "_c", "_tv", "_fk" },
+            { "if", "_c",
+              { { "store", t, x, v } },
+              { { "kget", "_w", "widen", s, x },
+                { "store", t, x, v },
+                { "store", t, SHAPE, "_w" } } } } } },
       { { "load", "_e", t, EXT }, { "load", "_b", "_e", GROW_BUF },
         { "bin", "sub", "_i", x, INLINE }, { "store", "_b", "_i", v } } }
   }
@@ -361,17 +371,31 @@ local library = {
   tset = function(st)                            -- tset t name v: a new field moves the table to the next shape
     local t, sym, v = st[2], hir.symbol(st[3]), st[4]
     local add_ext = cat(
-      { { "bin", "eq", "_c", "_x", INLINE },
+      { { "kget", "_y", "successor", "_s", sym },
+        { "bin", "eq", "_c", "_x", INLINE },
         { "if", "_c",
           cat({ { "alloc", "_nb", 8 } }, grow_header("_e", G_VAL, 0, 8, "_nb"), { { "store", t, EXT, "_e" } }),
           { { "load", "_e", t, EXT } } } },
       is("_e", GROW, val_grow_push("_e", v)),
       { { "store", t, SHAPE, "_y" } })
+    local add_inline = {
+      { "tag", "_tv", v },
+      { "bin", "eq", "_c", "_tv", hir.INT },
+      { "if", "_c",
+        { { "kget", "_y", "successor_i", "_s", sym }, { "store", t, "_x", v }, { "store", t, SHAPE, "_y" } },
+        { { "bin", "eq", "_c", "_tv", hir.FLOAT },
+          { "if", "_c",
+            { { "kget", "_y", "successor_f", "_s", sym }, { "store", t, "_x", v }, { "store", t, SHAPE, "_y" } },
+            { { "bin", "eq", "_c", "_tv", GROW },
+              { "if", "_c",
+                { { "kget", "_y", "successor_g", "_s", sym }, { "store", t, "_x", v }, { "store", t, SHAPE, "_y" } },
+                { { "kget", "_y", "successor", "_s", sym }, { "store", t, "_x", v }, { "store", t, SHAPE, "_y" } } } } } } }
+    }
     return is(t, hir.TABLE, cat(slot(t, sym), { { "bin", "le", "_c", 0, "_x" },
-      { "if", "_c", tslot_set(t, "_x", v),
-        { { "kget", "_x", "count", "_s" }, { "kget", "_y", "successor", "_s", sym },
+      { "if", "_c", tslot_set(t, "_s", "_x", v),
+        { { "kget", "_x", "count", "_s" },
           { "bin", "lt", "_c", "_x", INLINE },
-          { "if", "_c", { { "store", t, "_x", v }, { "store", t, SHAPE, "_y" } }, add_ext } } } }))
+          { "if", "_c", add_inline, add_ext } } } }))
   end,
 }
 
@@ -384,6 +408,8 @@ function expand.list(list)
       for _, s in ipairs(library[op](st)) do out[#out + 1] = s end
     elseif op == "bin" and prims[st[2]] then
       for _, s in ipairs(prims[st[2]](st)) do out[#out + 1] = s end
+    elseif op == "un" and hir.UN[st[2]] then
+      for _, s in ipairs(numeric(st[4], function() return { copy(st) } end)) do out[#out + 1] = s end
     elseif op == "if" then
       local copy = { op, st[2], expand.list(st[3]), expand.list(st[4]) }
       for k, v in pairs(st) do if type(k) ~= "number" then copy[k] = v end end

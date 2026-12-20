@@ -1,0 +1,22 @@
+; AWFY Sieve: count primes up to 5000 (verifies 669), run `n` inner iterations.
+(define (sieve flags size)
+  (let ((prime-count 0))
+    (for (i 2 (+ size 1))
+      (when (= (aref flags (- i 1)) 1)
+        (set! prime-count (+ prime-count 1))
+        (let ((k (+ i i)))
+          (while (<= k size)
+            (aset! flags (- k 1) 0)
+            (set! k (+ k i))))))
+    prime-count))
+
+(define (run-one size)
+  (let ((flags (array (+ size 1))))
+    (for (i 1 (+ size 1)) (aset! flags i 1))
+    (sieve flags size)))
+
+(define (main n size)
+  (let ((ok 1))
+    (for (i 0 n)
+      (when (not (= (run-one size) 669)) (set! ok 0)))
+    ok))

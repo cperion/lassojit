@@ -16,7 +16,8 @@ lua lassojit.lua run fib.img 0 30 0         # run an image: main(n, f, k)
 lua lassojit.lua lisp lisp/queens.lisp 8    # run a lassolisp program, checked against the reference
 lua lassojit.lua lisp lisp/hello.lisp 5 --run   # run it once, compiled: for programs with output
 lua test.lua                                # regression tests against the reference
-lua bench/run.lua [program ...]             # the benchmarks of § Results, against LuaJIT
+lua bench/run.lua [program ...]             # core steady-state benchmarks vs PUC Lua and LuaJIT
+lua bench/awfy/run.lua [benchmark ...]      # Are We Fast Yet (AWFY) suite vs PUC Lua and LuaJIT
 make -j                                     # build the native backend, the bundle and the executable
 ```
 
@@ -64,6 +65,7 @@ The modules follow the pipeline. Each starts with what it does and the section o
 | `context.lua` | Contexts: entering a block, leaving it at an exit, keys, generalization. |
 | `lbbv.lua` | Versions: lazy basic block versioning over `INTERP`, lazy linking, the run loop. |
 | `fusion.lua` | Shared `INTERP` walker (`fusion.walk`) and immediate SCC fusion over original `INTERP` HIR. |
+| `regalloc.lua` | Post-PE interference-based register allocator over structured residual HIR. |
 | `native/` | The copy-and-patch backend (below). |
 | `util.lua` | Small table helpers. |
 | `test.lua` | Regression tests: small programs checked against `reference.lua`, types included. |
@@ -201,30 +203,47 @@ compared with the reference interpreter, its result's kind included.
 
 | | |
 |---|---|
-| stencils | 52,727, of which 52,465 end by falling through into the next |
-| building the backend | ~20 s wall time over 16 parts in parallel |
+| stencils | 195,937, of which 195,675 end by falling through into the next |
+| building the backend | ~2m 40s wall time over 16 parts in parallel (cached by `stencils.stamp`; `rt.c`/`lua_rt.c` relinks in <1 s) |
 
-### Speed of the generated code, against LuaJIT
+### Steady-state speed vs PUC Lua and LuaJIT
 
-`lua bench/run.lua` runs each program of `lisp/` with lassojit, and the same program in Lua
-(`bench/lua/`) with LuaJIT, at two input sizes, each configuration three times in a process of its own,
-and keeps the best time. The figure compared is the **slope**: the time the larger input adds over the
-smaller one. It leaves out what does not grow with the input (starting, compiling the image, loading the
-backend, and the versions and regions compiled once), so it measures the code that runs. lassojit's
-setup (compiling the image and loading the backend) is 0.06 to 0.13 s per program.
+Both `lua bench/run.lua` and `lua bench/awfy/run.lua` run each benchmark interleaved across PUC Lua
+5.4.8, LassoJIT, and LuaJIT (each in its own process: 1 warmup run to compile versions/fusions or
+traces, then steady-state repetitions reporting both best-of and worst-of ratios against LuaJIT).
 
-| program | what it does | inputs | lassojit | LuaJIT | ratio |
-|---|---|---|---|---|---|
-| `sieve` | array loops | 1M → 10M | 0.133 s | 0.167 s | 0.80× (faster) |
-| `queens` | recursion over an array | 8 → 9 | ~0.000 s | 0.002 s | — (both tiny) |
-| `fib` | calls and returns only | 30 → 33 | 0.023 s | 0.020 s | 1.15× |
-| `interp` | a bytecode interpreter written in lassolisp | 100k → 1M | 0.006 s | 0.057 s | 9.5× faster |
-| `threaded` | the same interpreter threaded: each instruction tail-calls its successor's handler, nothing promoted | 100k → 1M | 0.006 s | 0.147 s | 24.5× faster |
-| `sort` | insertion sort, integer arithmetic | 10k → 30k | 0.440 s | 0.338 s | 1.30× |
-| `mandel` | float arithmetic in nested loops | 300 → 950 | 0.060 s | 0.045 s | 1.33× (`1.07×` off) |
-| `bodies` | floats in table fields, calls | 200k → 2M | 0.061 s | 0.034 s | 1.79× |
+#### Are We Fast Yet (AWFY, `lua bench/awfy/run.lua`)
 
-lassojit with fusion on (immediate SCC fusion on cycle discovery).
+Official AWFY Lua sources (`bench/awfy/lua/`, from `smarr/are-we-fast-yet`) on PUC Lua and LuaJIT
+vs faithful lassolisp ports (`bench/awfy/lisp/`) on LassoJIT:
+
+| benchmark | inner | PUC Lua | LassoJIT | LuaJIT | vs PUC | best vs LJ | worst vs LJ | compile | ver/fus |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `sieve` | 500 | 138.7 ms | 25.57 ms | 19.77 ms | 5.4× | 1.29× slower | 1.30× slower | 162.0 ms | 70/8 |
+| `permute` | 50 | 46.01 ms | 4.198 ms | 6.899 ms | 11.0× | 1.64× faster | 1.52× faster | 153.1 ms | 69/8 |
+| `queens` | 50 | 25.11 ms | 3.857 ms | 3.652 ms | 6.5× | 1.06× slower | 1.29× slower | 441.1 ms | 125/14 |
+| `towers` | 50 | 84.66 ms | 5.086 ms | 9.930 ms | 16.6× | 1.95× faster | 1.95× faster | 201.8 ms | 116/13 |
+| `bounce` | 50 | 27.05 ms | 2.320 ms | 2.610 ms | 11.7× | 1.12× faster | 1.32× faster | 338.6 ms | 101/20 |
+| `list` | 50 | 20.57 ms | 4.883 ms | 6.584 ms | 4.2× | 1.35× faster | 1.45× faster | 295.1 ms | 115/19 |
+| `storage` | 50 | 72.48 ms | 6.166 ms | 28.39 ms | 11.8× | 4.60× faster | 4.81× faster | 172.3 ms | 69/6 |
+| `mandelbrot` | 500 | 348.4 ms | 48.01 ms | 44.59 ms | 7.3× | 1.08× slower | 1.07× slower | 453.7 ms | 185/31 |
+| `nbody` | 250000 | 638.8 ms | 77.32 ms | 41.02 ms | 8.3× | 1.88× slower | 1.89× slower | 322.1 ms | 125/7 |
+| **geomean** | | | | | **8.5×** | **1.26× faster** | **1.26× faster** | | |
+
+#### Core suite (`lua bench/run.lua`)
+
+General-purpose benchmarks (excluding the Futamura interpreter benchmarks `interp` and `threaded`,
+which specialize a guest bytecode program away and run 11–35× faster than LuaJIT):
+
+| program | n | PUC Lua | LassoJIT | LuaJIT | vs PUC | best vs LJ | worst vs LJ | compile | ver/fus |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `sieve` | 10000000 | 700.1 ms | 86.32 ms | 178.1 ms | 8.1× | 2.06× faster | 2.03× faster | 65.86 ms | 36/7 |
+| `sort` | 30000 | 4852.0 ms | 501.0 ms | 384.1 ms | 9.7× | 1.30× slower | 1.31× slower | 74.53 ms | 50/5 |
+| `mandel` | 950 | 703.8 ms | 44.80 ms | 49.00 ms | 15.7× | 1.09× faster | 1.09× faster | 169.5 ms | 92/23 |
+| `queens` | 9 | 11.95 ms | 1.616 ms | 2.288 ms | 7.4× | 1.42× faster | 2.04× faster | 574.6 ms | 83/31 |
+| `bodies` | 2000000 | 629.5 ms | 49.83 ms | 36.47 ms | 12.6× | 1.37× slower | 1.34× slower | 75.50 ms | 37/3 |
+| `fib` | 33 | 202.4 ms | 30.36 ms | 25.64 ms | 6.7× | 1.18× slower | 1.20× slower | 25.09 ms | 15/7 |
+| **geomean** | | | | | **9.6×** | **1.07× faster** | **1.14× faster** | | |
 
 ### What fusion does
 

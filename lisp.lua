@@ -129,6 +129,7 @@ end
 ---------------------------------------------------------------------------------------------------------
 local BIN = { ["+"] = "add", ["-"] = "sub", ["*"] = "mul", ["/"] = "div", mod = "mod",
               ["<"] = "lt", ["<="] = "le", ["="] = "eq", ["!="] = "ne" }
+local UN = { sqrt = "sqrt", abs = "abs", floor = "floor", ceil = "ceil" }
 local SWAPPED = { [">"] = "lt", [">="] = "le" }  -- a > b is b < a
 
 -- Does `e` assign variable `x` (by its Lisp name)?
@@ -561,6 +562,13 @@ local function compile_function(params, body, world, captures)
         assert(#a == 2, head .. ": expects 2 arguments")
         emit { "bin", BIN[head], d, a[1], a[2] }
       end
+      return done(d, tail)
+    end
+    if UN[head] and not world.externs[head] then
+      local a = operands(args_of(e, 2), env)
+      assert(#a == 1, head .. ": expects 1 argument")
+      local d = into(dst, tail)
+      emit { "un", UN[head], d, a[1] }
       return done(d, tail)
     end
     local c = world.externs[head]

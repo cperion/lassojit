@@ -48,7 +48,7 @@ local function generate(op, signature, body, kinds)
                     or loc == "g" and ("G" .. hole .. "[0]") or temps[loc] or ("r" .. loc)
       if kind == "d" then
         -- Two INT operands use word arithmetic, except for division.
-        if i == 2 or suffix:sub(-2, -2) ~= "i" or op:sub(-3) == "div" then
+        if i == 1 or (i == 2 and #signature == 3) or suffix:sub(-2, -2) ~= "i" or op:sub(-3) == "div" then
           operand[i] = "(double)int_value(" .. value .. ")"
           variants(i + 1, suffix .. "i" .. loc)
         end
@@ -153,6 +153,7 @@ step("store", "DAB", function(d,a,b) return "payload(box("..d.."))[int_value("..
 -- Fixed fields, including header words, use a patched byte displacement.
 local function field(o) return "CELL(payload(box("..o..")),ID)" end
 step("field", "DA", function(d,a) return d.."="..field(a)..";" end)
+step("fieldf", "DA", function(d,a) return d.."=double_value("..field(a)..");" end, "fw")
 step("put", "AB", function(a,b) return field(a).."="..b..";" end)
 step("putf", "AB", function(a,b) return field(a).."=mkdouble("..b..");" end, "wf")
 
@@ -183,6 +184,10 @@ for p, o in pairs(cmp) do
       local cond = identity and a..o..b or "int_value("..a..")"..o.."int_value("..b..")"
       return transfer(cond, sense)
     end)
+    generate("branchf"..p..sense, "AB", function(a,b)
+      if p == "lt" and a == b then return end
+      return transfer(a..o..b, sense)
+    end, "dd")
   end
 end
 for p, o in pairs(cmp) do
@@ -213,6 +218,10 @@ end)
 for p, o in pairs(float) do
   step("f"..p, "DAB", function(d,a,b) return ("%s=%s%s%s;"):format(d,a,o,b) end, "fdd")
   step("boxed"..p, "DAB", function(d,a,b) return ("%s=mkdouble(%s%s%s);"):format(d,a,o,b) end, "wdd")
+end
+for p, fn in pairs { sqrt = "__builtin_sqrt", abs = "fast_fabs", floor = "__builtin_floor", ceil = "__builtin_ceil" } do
+  step("f"..p, "DA", function(d,a) return ("%s=%s(%s);"):format(d,fn,a) end, "fd")
+  step("boxed"..p, "DA", function(d,a) return ("%s=mkdouble(%s(%s));"):format(d,fn,a) end, "wd")
 end
 for p, o in pairs(cmp) do
   step("f"..p, "DAB", function(d,a,b) return ("%s=mkint(%s%s%s);"):format(d,a,o,b) end, "wdd")

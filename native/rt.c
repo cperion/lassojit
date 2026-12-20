@@ -612,12 +612,14 @@ int rt_unpack(Val x, int64_t *i, double *d) {
 // The entry block receives its first arguments in r0..r7.
 int rt_args(State *s, int n, const Val *v) {
     if (n > s->mend - s->mbase) {
-        size_t old_n = (size_t)(s->mend - s->mbase);
         Val *p = realloc(s->mbase, (size_t)n * sizeof(Val));
         if (!p) return 0;
-        memset(p + old_n, 0, ((size_t)n - old_n) * sizeof(Val));
         s->mbase = p; s->mend = p + n;
     }
+    memset(s->mbase, 0, (size_t)(s->mend - s->mbase) * sizeof(Val));
+    memset(s->r, 0, sizeof(s->r));
+    memset(s->t, 0, sizeof(s->t));
+    memset(s->f, 0, sizeof(s->f));
     for (int i = 0; i < n; i++) {
         if (i < NREGS) s->r[i] = v[i];
         else s->mbase[i] = v[i];

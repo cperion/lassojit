@@ -32,10 +32,15 @@ function lbbv.new(program, backend, options)
       for _, r in pairs(c.regs) do live[r] = true end
       if c.ip and program.live[c.ip] then
         local locals = program.locals[c.ip] or 0
-        for k in pairs(program.live[c.ip]) do live["S" .. k] = true end
+        local bank = program.bank[c.ip]
+        for k in pairs(program.live[c.ip]) do
+          if not c.regs["S" .. k] and not (bank and bank["L" .. k]) then live["S" .. k] = true end
+        end
         for k = locals, frame_base(c) - 1 do live["S" .. k] = true end
       elseif c.locals then
-        for k = 0, frame_base(c) - 1 do live["S" .. k] = true end
+        for k = 0, frame_base(c) - 1 do
+          if not c.regs["S" .. k] then live["S" .. k] = true end
+        end
       else
         live["*S"] = true
       end
@@ -148,7 +153,10 @@ function lbbv.run(J, entry_ip, args)
   while true do
     J.stats.transfers = J.stats.transfers + 1
     local id, value = J.backend.enter(target.at)
-    if id == 0 then return value end
+    if id == 0 then
+      for _, c in ipairs(stack) do c.position = nil end
+      return value
+    end
     local r = J.exits[id]
     local next_entry, fresh = resolve(J, r, value)
     if J.fuse and fresh then fusion.observe(J, stack, next_entry, r.site ~= nil) end

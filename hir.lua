@@ -67,40 +67,69 @@ function hir.symbol_names()                      -- by symbol number
 end
 hir.SYM_ADD = hir.symbol("@add")                 -- the metatable hook `+` calls
 
--- A shape is the ordered set of a table's field names. Adding a field moves a table to the next
--- shape. Shapes only grow, so the slot of a field in a shape never changes. They are interned lazily
--- into three constant tables, read with `kget`:
---   slots[shape][symbol]      the field's slot, -1 if absent
---   count[shape]              the number of fields
---   successor[shape][symbol]  the shape after adding the field
-hir.SHAPES = { slots = {}, count = {}, successor = {} }
+-- A shape is the ordered set of a table's field names plus per-slot field kinds (INT, FLOAT, or
+-- 0 = ANY for inline slots 0..INLINE-1). Adding a field or widening a slot's kind moves a table
+-- monotonically to the next shape. Shapes are interned lazily into constant tables read with `kget`:
+--   slots[shape][symbol]         the field's slot, -1 if absent
+--   count[shape]                 the number of fields
+--   fkind[shape][slot]           known tag (INT/FLOAT) of inline slot, or 0 if polymorphic
+--   successor[shape][symbol]     next shape adding symbol as ANY
+--   successor_i[shape][symbol]   next shape adding symbol as INT
+--   successor_f[shape][symbol]   next shape adding symbol as FLOAT
+--   widen[shape][slot]           next shape with inline slot widened to ANY (0)
+hir.SHAPES = { slots = {}, count = {}, fkind = {}, successor = {}, successor_i = {}, successor_f = {}, successor_g = {}, widen = {} }
 -- One more constant table: `ast`, the words of a program a frontend gives as data to an interpreter
 -- written in HIR (lib/luai.lisp): read with `kget dst ast i` at a node PE knows, it folds, wherever and
 -- however deep in calls the read is.
 hir.SHAPES.ast = {}
-local next_shape = 0
-local function intern(map, n)
+local next_shape, shape_intern = 0, {}
+local function intern(map, fkinds, n)
+  local parts = {}
+  for f, s in pairs(map) do parts[#parts + 1] = f .. ":" .. s .. ":" .. (fkinds[s] or 0) end
+  table.sort(parts)
+  local key = table.concat(parts, ",")
+  if shape_intern[key] then return shape_intern[key] end
   local id = next_shape
   next_shape = id + 1
+  shape_intern[key] = id
   hir.SHAPES.count[id] = n
   hir.SHAPES.slots[id] = setmetatable(map, { __index = function() return -1 end })
-  hir.SHAPES.successor[id] = setmetatable({}, { __index = function(row, k)
-    local m = {}
+  hir.SHAPES.fkind[id] = setmetatable(fkinds, { __index = function() return 0 end })
+  local function make_succ(kind)
+    return setmetatable({}, { __index = function(row, k)
+      local m, fk = {}, {}
+      for f, s in pairs(map) do m[f] = s end
+      for s, t in pairs(fkinds) do fk[s] = t end
+      m[k] = n
+      if n < hir.INLINE_SLOTS and kind ~= 0 then fk[n] = kind end
+      local next_id = intern(m, fk, n + 1)
+      row[k] = next_id
+      return next_id
+    end })
+  end
+  hir.SHAPES.successor[id]   = make_succ(0)
+  hir.SHAPES.successor_i[id] = make_succ(hir.INT)
+  hir.SHAPES.successor_f[id] = make_succ(hir.FLOAT)
+  hir.SHAPES.successor_g[id] = make_succ(hir.GROW)
+  hir.SHAPES.widen[id] = setmetatable({}, { __index = function(row, slot)
+    local m, fk = {}, {}
     for f, s in pairs(map) do m[f] = s end
-    m[k] = n
-    local next_id = intern(m, n + 1)
-    row[k] = next_id
+    for s, t in pairs(fkinds) do fk[s] = t end
+    fk[slot] = 0
+    local next_id = intern(m, fk, n)
+    row[slot] = next_id
     return next_id
   end })
   return id
 end
-intern({}, 0)                                    -- shape 0: no fields
+intern({}, {}, 0)                                -- shape 0: no fields
 
 ---------------------------------------------------------------------------------------------------------
 -- Operations
 ---------------------------------------------------------------------------------------------------------
 -- The primitives of `bin`. A comparison gives 1 or 0.
 hir.PRIM = alu.prim
+hir.UN = alu.un
 hir.CMP = { lt = true, le = true, eq = true, ne = true }
 
 -- Small HIR fragments that handlers, promotions and guards share.
@@ -114,6 +143,7 @@ hir.MEANING = {
   const = function(h, n) h.write(n[2], h.lit(n[3])) end,
   mov   = function(h, n) h.write(n[2], h.read(n[3])) end,
   bin   = function(h, n) h.write(n[3], h.prim(n[2], h.read(n[4]), h.read(n[5]))) end,
+  un    = function(h, n) h.write(n[3], h.un(n[2], h.read(n[4]))) end,
   tag   = function(h, n) h.write(n[2], h.tag(h.read(n[3]))) end,
   -- memory: allocate n words (optional region R_HEAP/R_D/R_T), read and write word i of an object
   alloc = function(h, n) h.write(n[2], h.alloc(h.read(n[3]), n[4])) end,
@@ -194,7 +224,7 @@ local WRITES_FIRST = { const = true, mov = true, kget = true, call = true, calli
   smark = true, cstr = true, cget = true, gnew = true, glen = true, gget = true, snew = true }
 function hir.defs(st)
   local op = st[1]
-  if op == "bin" then return { st[3] } end
+  if op == "bin" or op == "un" then return { st[3] } end
   if WRITES_FIRST[op] then return { st[2] } end
   return {}
 end

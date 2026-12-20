@@ -26,11 +26,25 @@ function fusion.walk(P, S, node, ip, input, exits, on)
     return { live = live[st.ip], locals = st.locals, bank = st.bank, h = st.h, program = P }
   end
   local id = node
-  if id == vm.HEADER then id = assert(address[ip], "invalid dispatch address") end
+  if id == vm.HEADER then
+    id = assert(address[ip], "invalid dispatch address")
+    local tags = P.ret_tags and P.ret_tags[ip]
+    if tags then
+      local base = S.env.fp.offset - (P.locals[ip] + 1)
+      for slot, tag in pairs(tags) do
+        local v = pe.bind(S, "S" .. (base + slot))
+        if v.id then S.learned[pe.operation(S, "tag", nil, v)] = tag end
+      end
+    end
+  end
   while true do
     local n = nodes[id]
     if n.st.inputs then pe.bind_inputs(S, n.st.inputs) end
     if hir.MEANING[n.op] then
+      if n.op == "promote" and input == nil and on and on.folded_promote then
+        local val = pe.promoted(S, n.st)
+        if val ~= nil and on.folded_promote(S, id, val) then return 0 end
+      end
       local missing = pe.step(S, n.st, input)
       input = nil
       if missing then
@@ -74,6 +88,27 @@ function fusion.walk(P, S, node, ip, input, exits, on)
         return dm
       end
     elseif n.op == "dispatch" then
+      if n.st.argc and P.intern_ret then
+        local dm = S.env.fp.offset
+        local rcell = "S" .. (dm - 1)
+        local rv = S.env[rcell]
+        local rip = rv and pe.refine(S, rv).const
+        if rip and rip < 0 and P.address[rip] and not P.ret_tags[rip] then
+          local L, lv = P.locals[rip], P.live[rip]
+          if L and lv then
+            local tags, base = {}, dm - (L + 1)
+            for k in pairs(lv) do
+              if k >= 0 and k < L then
+                local v = S.env["S" .. (base + k)]
+                local kf = v and pe.kind_of(S, v)
+                if kf and kf.tag then tags[k] = kf.tag end
+              end
+            end
+            local spec = P.intern_ret(rip, tags)
+            if spec ~= rip then S.env[rcell] = { const = spec } end
+          end
+        end
+      end
       local to = pe.read(S, n.st[2])
       if to.const ~= nil then
         if on and on.folded_dispatch and on.folded_dispatch(S, n, to.const) then return 0 end
@@ -197,9 +232,15 @@ local function fuse(J, component)
 
   local walk_entry
   local cur_entry_val, changed_val
+  local can_unroll = #labels == 1 and #members <= 16
 
-  local function transfer_to(S, target_e, resume_input, extra)
+  local function transfer_to(S, target_e, resume_input, extra, unrolled)
     if index[target_e] then
+      local u = unrolled or 0
+      if can_unroll and u < 1 and S.env.fp.offset == 0 then
+        walk_entry(S, target_e, resume_input, u + 1)
+        return
+      end
       if cur_entry_val then
         for r, id in pairs(cur_entry_val) do
           local v = S.env[r]
@@ -212,13 +253,13 @@ local function fuse(J, component)
       leave_to(S, target_e.version.ctx, nil, extra)
       pe.emit(S, { "exit", eid })
     else
-      walk_entry(S, target_e, resume_input)
+      walk_entry(S, target_e, resume_input, unrolled)
     end
   end
 
-  local function leave_exit(S, x, value, extra)
+  local function leave_exit(S, x, value, extra, unrolled)
     if x.link and member[x.link] then
-      transfer_to(S, x.link)
+      transfer_to(S, x.link, nil, nil, unrolled)
       return
     end
     local id = #exits + 1
@@ -227,19 +268,19 @@ local function fuse(J, component)
     pe.emit(S, value ~= nil and { "exit", id, carried } or { "exit", id })
   end
 
-  local function dispatch_dynamic(S, x, val, extra, on_hit)
+  local function dispatch_dynamic(S, x, val, extra, on_hit, unrolled)
     local keys = {}
     for key, target_e in pairs(x.links or {}) do
       if member[target_e] then keys[#keys + 1] = key end
     end
     if #keys == 0 then
-      leave_exit(S, x, val, extra)
+      leave_exit(S, x, val, extra, unrolled)
       return
     end
     table.sort(keys)
     local function test_from(Si, i)
       if i > #keys then
-        leave_exit(Si, x, val, extra)
+        leave_exit(Si, x, val, extra, unrolled)
         return
       end
       local key = keys[i]
@@ -255,9 +296,9 @@ local function fuse(J, component)
     test_from(S, 1)
   end
 
-  walk_entry = function(S, e, resume_input)
+  walk_entry = function(S, e, resume_input, unrolled)
     local v = e.version
-    if v.adapter then leave_exit(S, v.exits[1]); return end
+    if v.adapter then leave_exit(S, v.exits[1], nil, nil, unrolled); return end
     local on = {
       dynamic_fallback = function(S, pre, node_id, ctx, val, extra, fresh_x)
         local ekey = node_id .. "@" .. context.key(ctx)
@@ -279,23 +320,31 @@ local function fuse(J, component)
         S.env, S.holder, S.locations, S.heap, S.places, S.learned, S.ops, S.green =
           pre.env, pre.holder, pre.locations, pre.heap, pre.places, pre.learned, pre.ops, pre.green
         dispatch_dynamic(S, x, val, extra, function(Sk, key, target_e)
-          transfer_to(Sk, target_e, extra == nil and key or nil, extra)
-        end)
+          transfer_to(Sk, target_e, extra == nil and key or nil, extra, unrolled)
+        end, unrolled)
         return true
       end,
       promote = function(S, id, _, missing)
         local x = (v.exits[1] and v.exits[1].node == id) and v.exits[1] or nil
         if not x then return false end
         dispatch_dynamic(S, x, missing, nil, function(Sk, key, target_e)
-          transfer_to(Sk, target_e, key)
-        end)
+          transfer_to(Sk, target_e, key, nil, unrolled)
+        end, unrolled)
+        return true
+      end,
+      folded_promote = function(S, id, val)
+        local x = (v.exits[1] and v.exits[1].node == id) and v.exits[1] or nil
+        if not x then return false end
+        local target_e = x.links and x.links[val]
+        if not (target_e and member[target_e]) then return false end
+        transfer_to(S, target_e, val, nil, unrolled)
         return true
       end,
       folded_if = function(S, n, truth)
         if not (v.exits[1] and v.exits[2] and v.exits[1].node == n.t and v.exits[2].node == n.e) then
           return false
         end
-        leave_exit(S, truth and v.exits[1] or v.exits[2])
+        leave_exit(S, truth and v.exits[1] or v.exits[2], nil, nil, unrolled)
         return true
       end,
       branch = function(S, n, cv)
@@ -307,8 +356,8 @@ local function fuse(J, component)
         local St, Se = pe.fork(S), pe.fork(S)
         pe.learn(St, cv, true)
         pe.learn(Se, cv, false)
-        leave_exit(St, v.exits[1])
-        leave_exit(Se, v.exits[2])
+        leave_exit(St, v.exits[1], nil, nil, unrolled)
+        leave_exit(Se, v.exits[2], nil, nil, unrolled)
         pe.emit(S, { "if", cond, St.out, Se.out, after = {}, inputs = kind and { [cond] = kind } })
         return true
       end,
@@ -317,7 +366,7 @@ local function fuse(J, component)
         if not (x and x.node == vm.HEADER) then return false end
         local target_e = x.links and x.links[to_ip]
         if not (target_e and member[target_e]) then return false end
-        transfer_to(S, target_e)
+        transfer_to(S, target_e, nil, nil, unrolled)
         return true
       end,
       dispatch = function(S, n, to)
@@ -325,8 +374,8 @@ local function fuse(J, component)
         if not x then return false end
         local extra = { argc = n.st.argc, ret = n.st.ret }
         dispatch_dynamic(S, x, to, extra, function(Sk, _, target_e)
-          transfer_to(Sk, target_e, nil, extra)
-        end)
+          transfer_to(Sk, target_e, nil, extra, unrolled)
+        end, unrolled)
         return true
       end,
     }
@@ -486,6 +535,14 @@ local function fuse(J, component)
 
   local compile_bodies, compile_bases = bodies, bases
   if hoisted then
+    local hctx = {}
+    for i, e in ipairs(labels) do
+      local c = copy(e.version.ctx)
+      c.regs = copy(c.regs)
+      for _, h in ipairs(hoisted) do c.regs[h.reg] = h.reg end
+      hctx[i] = c
+    end
+    for eid, dest in pairs(destinations) do exits[eid].ctx = hctx[dest] end
     compile_bodies, compile_bases = {}, {}
     for i = 1, #labels do
       compile_bodies[i] = bodies[i]
@@ -494,7 +551,7 @@ local function fuse(J, component)
     for i, e in ipairs(labels) do
       local pre = {}
       for _, h in ipairs(hoisted) do pre[#pre + 1] = { "load", h.reg, h.base, h.off } end
-      exits[#exits + 1] = { node = e.version.node, ctx = e.version.ctx }
+      exits[#exits + 1] = { node = e.version.node, ctx = hctx[i] }
       destinations[#exits] = i
       pre[#pre + 1] = { "exit", #exits }
       compile_bodies[#labels + i] = pre

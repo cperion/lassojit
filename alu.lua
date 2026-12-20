@@ -135,4 +135,11 @@ alu.prim = {
   ne = compare(function(a, b) return a ~= b end),
 }
 
+alu.un = {
+  sqrt  = function(a) return alu.float(math.sqrt(double(a))) end,
+  abs   = function(a) return alu.float(math.abs(double(a))) end,
+  floor = function(a) return alu.float(math.floor(double(a))) end,
+  ceil  = function(a) return alu.float(math.ceil(double(a))) end,
+}
+
 return alu

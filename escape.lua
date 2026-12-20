@@ -184,6 +184,9 @@ local function analyze_fn(name, body, params, sums)
           else
             tag_of_var[st[3]] = nil
           end
+        elseif op == "un" then
+          set_var(cur, st[3], nil)
+          tag_of_var[st[3]] = nil
         elseif op == "mov" then
           set_var(cur, st[2], type(st[3]) == "string" and cur[st[3]] or nil)
           tag_of_var[st[2]] = nil

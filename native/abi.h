@@ -57,6 +57,14 @@ static inline AI int number_of(Val x, double *d) {
     if (is_int(x)) { *d = int_value(x); return 1; }
     return 0;
 }
+static inline AI double fast_fabs(double x) {
+    uint64_t u;
+    memcpy(&u, &x, sizeof u);
+    __asm__("" : "+r"(u));
+    u &= 0x7fffffffffffffffULL;
+    memcpy(&x, &u, sizeof x);
+    return x;
+}
 // A number as an integer, as C takes it: a double is truncated.
 static inline AI int64_t integer_of(Val x) { return is_int(x) ? int_value(x) : (int64_t)double_value(x); }
 // Base byte pointer of raw memory: payload of a RAW object, or a C address (number).

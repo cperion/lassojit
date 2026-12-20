@@ -13,7 +13,7 @@ local build = {}
 
 local CFLAGS = "-O2 -Wall -Wextra -std=gnu11"
 local STENCIL_FLAGS = "-fno-pic -fno-pie -ffunction-sections -fno-stack-protector -fno-jump-tables -Wno-self-assign -Wno-unused-parameter "
-  .. "-fno-asynchronous-unwind-tables -fcf-protection=none"
+  .. "-fno-asynchronous-unwind-tables -fcf-protection=none -fno-math-errno -msse4.1"
 
 -- A hash of the sources (FNV-1a, 64 bits), as hex.
 function build.key(sources)
@@ -76,47 +76,55 @@ function build.ensure(files)
   write(dir .. "abi.h", src["abi.h"])
   write(dir .. "rt.c", src["rt.c"])
   write(dir .. "lua_rt.c", src["lua_rt.c"])
-  -- The stencils, in as many parts as there are processors: each part is compiled and disassembled by
-  -- its own process, all at once; then each object's stencils are extracted.
-  local header, functions = assert(load(src["generate.lua"], "=generate.lua"))()
-  local jobs = tonumber(os.getenv("JOBS")) or nproc()
-  assert(jobs > 0 and jobs % 1 == 0, "JOBS must be a positive integer")
-  local parts, script = {}, { "set -e", "pids=" }
-  for k = 1, jobs do parts[k] = { header } end
-  for i, f in ipairs(functions) do table.insert(parts[(i - 1) % jobs + 1], f) end
-  for k = 1, jobs do
-    local base = dir .. "stencils" .. k
-    write(base .. ".c", table.concat(parts[k], "\n") .. "\n")
-    script[#script + 1] = ("( %s %s %s -I%s -c %s -o %s && %s -d -w -z %s > %s ) & pids=\"$pids $!\""):format(
-      cc, CFLAGS, STENCIL_FLAGS, quote(dir), quote(base .. ".c"), quote(base .. ".o"),
-      os.getenv("OBJDUMP") or "objdump", quote(base .. ".o"), quote(base .. ".dis"))
+  local stencil_stamp = build.key({
+    ["abi.h"] = src["abi.h"], ["generate.lua"] = src["generate.lua"],
+    ["extract.lua"] = src["extract.lua"], ["stencils.s"] = src["stencils.s"],
+    cc = cc, cflags = CFLAGS, stencils = STENCIL_FLAGS,
+  })
+  if read(dir .. "stencils.stamp") ~= stencil_stamp then
+    -- The stencils, in as many parts as there are processors: each part is compiled and disassembled by
+    -- its own process, all at once; then each object's stencils are extracted.
+    local header, functions = assert(load(src["generate.lua"], "=generate.lua"))()
+    local jobs = tonumber(os.getenv("JOBS")) or nproc()
+    assert(jobs > 0 and jobs % 1 == 0, "JOBS must be a positive integer")
+    local parts, script = {}, { "set -e", "pids=" }
+    for k = 1, jobs do parts[k] = { header } end
+    for i, f in ipairs(functions) do table.insert(parts[(i - 1) % jobs + 1], f) end
+    for k = 1, jobs do
+      local base = dir .. "stencils" .. k
+      write(base .. ".c", table.concat(parts[k], "\n") .. "\n")
+      script[#script + 1] = ("( %s %s %s -I%s -c %s -o %s && %s -d -w -z %s > %s ) & pids=\"$pids $!\""):format(
+        cc, CFLAGS, STENCIL_FLAGS, quote(dir), quote(base .. ".c"), quote(base .. ".o"),
+        os.getenv("OBJDUMP") or "objdump", quote(base .. ".o"), quote(base .. ".dis"))
+    end
+    script[#script + 1] = "for p in $pids; do wait $p; done"
+    write(dir .. "stencils.sh", table.concat(script, "\n") .. "\n")
+    run("sh " .. quote(dir .. "stencils.sh"))
+    local extract = assert(load(src["extract.lua"], "=extract.lua"))
+    local entries, total, stripped = {}, 0, 0
+    for k = 1, jobs do
+      local base = dir .. "stencils" .. k
+      local n, s = extract(base .. ".o", base .. ".dis", entries)
+      total, stripped = total + n, stripped + s
+    end
+    assert(total > 0)
+    io.stderr:write(("%d stencils in %d parts; %d fallthroughs\n"):format(total, jobs, stripped))
+    -- Sort by name so lua_rt.c can binary-search rt_stencils directly in read-only memory.
+    local names = {}
+    for name in pairs(entries) do names[#names + 1] = name end
+    table.sort(names)
+    local header_bin, body, off = { string.pack("<I4", #names) }, {}, 4 + 4 * #names
+    for i, name in ipairs(names) do
+      local rec = entries[name]
+      header_bin[i + 1] = string.pack("<I4", off)
+      body[i] = rec
+      off = off + #rec
+    end
+    write(dir .. "stencils.bin", table.concat(header_bin) .. table.concat(body))
+    write(dir .. "stencils.s", src["stencils.s"])
+    run(("cd %s && %s -c stencils.s -o stencils.o"):format(quote(dir), cc))
+    write(dir .. "stencils.stamp", stencil_stamp)
   end
-  script[#script + 1] = "for p in $pids; do wait $p; done"
-  write(dir .. "stencils.sh", table.concat(script, "\n") .. "\n")
-  run("sh " .. quote(dir .. "stencils.sh"))
-  local extract = assert(load(src["extract.lua"], "=extract.lua"))
-  local entries, total, stripped = {}, 0, 0
-  for k = 1, jobs do
-    local base = dir .. "stencils" .. k
-    local n, s = extract(base .. ".o", base .. ".dis", entries)
-    total, stripped = total + n, stripped + s
-  end
-  assert(total > 0)
-  io.stderr:write(("%d stencils in %d parts; %d fallthroughs\n"):format(total, jobs, stripped))
-  -- Sort by name so lua_rt.c can binary-search rt_stencils directly in read-only memory.
-  local names = {}
-  for name in pairs(entries) do names[#names + 1] = name end
-  table.sort(names)
-  local header, body, off = { string.pack("<I4", #names) }, {}, 4 + 4 * #names
-  for i, name in ipairs(names) do
-    local rec = entries[name]
-    header[i + 1] = string.pack("<I4", off)
-    body[i] = rec
-    off = off + #rec
-  end
-  write(dir .. "stencils.bin", table.concat(header) .. table.concat(body))
-  write(dir .. "stencils.s", src["stencils.s"])
-  run(("cd %s && %s -c stencils.s -o stencils.o"):format(quote(dir), cc))
   run(("%s %s -fPIC -shared $(pkg-config --cflags %s) %s %s %s -ldl -o %s"):format(
     cc, CFLAGS, quote(pkg), quote(dir .. "rt.c"), quote(dir .. "lua_rt.c"),
     quote(dir .. "stencils.o"), quote(dir .. "rt.so")))

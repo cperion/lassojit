@@ -23,6 +23,7 @@ local hir = require "hir"
 local alu = require "alu"
 local vm = require "vm"
 local lower = require "lower"
+local regalloc = require "regalloc"
 local cat = require("util").cat
 
 local NFREGS = vm.NFREGS
@@ -116,131 +117,6 @@ return function(fields, args)
     return slots, used, max_frame + used
   end
 
-  -- Promote dead-at-exit frame spills (`S<k>` and residual temps) into unused registers:
-  -- proven-FLOAT spills go to unused XMM lanes (`f0..f7`); word spills go to unused word
-  -- registers (`r0..r7`, `t0..t2`) when the body has no heap GC safepoint.
-  local FLOAT_ARITH = { add = true, sub = true, mul = true, div = true }
-  local function promote_spills(body, exit_live)
-    local lv = lower.analyze(body, exit_live)
-    local used_reg, blocked, cands, cand_order, all_float = {}, {}, {}, {}, {}
-    local has_heap_alloc = false
-    local function num_tag(st, x)
-      if alu.is(x) then return alu.kind(x) == "float" and hir.FLOAT or hir.INT end
-      if type(x) == "string" and x:match("^f%d$") then return hir.FLOAT end
-      local f = st.inputs and st.inputs[x]
-      return f and (f.tag == hir.INT or f.tag == hir.FLOAT) and f.tag or nil
-    end
-    local function is_float_def(st)
-      local op = st[1]
-      if op == "const" then return alu.kind(st[3]) == "float" end
-      if op == "rload" then return st[3] == "f64" end
-      if op == "bin" and FLOAT_ARITH[st[2]] then
-        local ta, tb = num_tag(st, st[4]), num_tag(st, st[5])
-        return ta ~= nil and tb ~= nil and (st[2] == "div" or ta == hir.FLOAT or tb == hir.FLOAT)
-      end
-      return false
-    end
-    local function touch(x)
-      if type(x) ~= "string" then return end
-      if x:match("^r%d$") or x:match("^f%d$") or temps[x] then used_reg[x] = true end
-    end
-    local function scan(list, delta)
-      for _, st in ipairs(list) do
-        local op = st[1]
-        if (op == "alloc" or op == "ralloc") and (st[4] or 0) == 0 then has_heap_alloc = true end
-        if op == "exit" then
-          if type(st[3]) == "string" then blocked[st[3]] = true end
-          if exit_live then
-            local el = {}
-            exit_live(st[2], el)
-            for k in pairs(el) do
-              used_reg[k] = true
-              local sk = k:match("^S(%-?%d+)$")
-              if sk then blocked["S" .. (tonumber(sk) + delta)] = true else blocked[k] = true end
-            end
-          end
-        elseif op == "halt" then
-          if type(st[2]) == "string" then blocked[st[2]] = true end
-        elseif op == "bump" then
-          if st[3] > 0 then
-            for k = delta, delta + st[3] - 1 do blocked["S" .. k] = true end
-          else
-            blocked["*S"] = true
-          end
-          delta = delta + st[3]
-          for k in pairs(lv.after[st] or {}) do blocked[k] = true end
-        end
-        local f = lower.form(st)
-        if f.dst then
-          touch(f.dst)
-          local d = f.dst
-          if type(d) == "string" and (d:match("^S%d+$") or is_temp_name(d)) then
-            if not cands[d] then cands[d] = true; cand_order[#cand_order + 1] = d; all_float[d] = true end
-            if not is_float_def(st) then all_float[d] = false end
-          end
-        end
-        for _, x in ipairs(f.ops) do touch(x) end
-        if f.nested then for _, sub in ipairs(f.nested) do scan(sub, delta) end end
-      end
-    end
-    scan(body, 0)
-    if #cand_order == 0 then return body end
-    local free_f, free_w = {}, {}
-    for k = 0, NFREGS - 1 do
-      local f = "f" .. k
-      if not used_reg[f] then free_f[#free_f + 1] = f end
-    end
-    if not has_heap_alloc then
-      for _, r in ipairs(vm.ALL_REGS) do
-        if not used_reg[r] then free_w[#free_w + 1] = r end
-      end
-    end
-    local remap, nf, nw = {}, 1, 1
-    for _, s in ipairs(cand_order) do
-      local is_s = s:sub(1, 1) == "S"
-      if not lv.inputs[s] and not blocked[s] and not (is_s and blocked["*S"]) then
-        if all_float[s] and free_f[nf] then
-          remap[s] = free_f[nf]; nf = nf + 1
-        elseif not all_float[s] and free_w[nw] then
-          remap[s] = free_w[nw]; nw = nw + 1
-        end
-      end
-    end
-    if not next(remap) then return body end
-    local function rewrite(list)
-      local out = {}
-      for i, st in ipairs(list) do
-        local c = {}
-        for k, v in pairs(st) do c[k] = v end
-        local op = st[1]
-        if op == "if" then
-          c[2] = remap[st[2]] or st[2]
-          c[3], c[4] = rewrite(st[3]), rewrite(st[4])
-        elseif op == "loop" or op == "block" then
-          c[2] = rewrite(st[2])
-        else
-          for k = 2, #st do
-            local v = st[k]
-            if type(v) == "string" and remap[v]
-               and not ((op == "bin" and k == 2) or (op == "ffi" and (k == 3 or k == 4))
-                     or (op == "rload" and k == 3) or (op == "rstore" and k == 2)
-                     or ((op == "cstr" or op == "kget" or op == "fref") and k == 3)) then
-              c[k] = remap[v]
-            end
-          end
-        end
-        if st.inputs then
-          local inp = {}
-          for k, v in pairs(st.inputs) do inp[remap[k] or k] = v end
-          c.inputs = inp
-        end
-        out[i] = c
-      end
-      return out
-    end
-    return rewrite(body)
-  end
-
   -- `names`: the frame-spill slots and unit of the code being laid out again (backend.flip), else nil.
   local function compile(bodies, destinations, exit_id, site, names, exit_live, bases)
     local placed = site ~= nil and last(site)
@@ -253,7 +129,7 @@ return function(fields, args)
     if not names then
       work_bodies = {}
       for i, body in ipairs(bodies) do
-        work_bodies[i] = promote_spills(body, exit_live)
+        work_bodies[i] = regalloc.run(body, exit_live)
       end
     end
     for i, body in ipairs(work_bodies) do
@@ -388,6 +264,12 @@ return function(fields, args)
         if kd then emit("f" .. p, "xmm" .. kd, fa, fb)
         else emit("boxed" .. p, d, fa, fb) end
       end
+    end
+    local function float_un(st)
+      local p, d, a = st[2], st[3], st[4]
+      local fa, kd = float_arg(st, a), freg(d)
+      if kd then emit("f" .. p, "xmm" .. kd, fa)
+      else emit("boxed" .. p, d, fa) end
     end
     -- A word statement with its float register operands as words; its destination, when a float
     -- register, written through a scratch cell.
@@ -538,16 +420,19 @@ return function(fields, args)
       local c, arm = body[j], body[j + 1]
       if not c or c[1] ~= "bin" or not CMP[c[2]] or not arm or arm[1] ~= "if" or arm[2] ~= c[3] then return end
       local p, d, x, y = c[2], c[3], c[4], c[5]
-      if x == y or not int(c, x) or not int(c, y) then return end
       local test
       if tag then
-        if p ~= "eq" or x ~= tag[2] or freg(tag[3]) then return end
+        if x == y or not int(c, x) or not int(c, y) or p ~= "eq" or x ~= tag[2] or freg(tag[3]) then return end
         if y == hir.INT then test = { "branchint", tag[3] }
         elseif y == hir.FLOAT then test = { "branchfloat", tag[3] }
         elseif y == hir.TABLE then test = { "branchtable", tag[3] }
         else return end
-      elseif p == "le" and x == 0 then test = { "branchnonneg", y }
-      else test = { "branch" .. word_bin(c), x, y } end
+      elseif floaty(c) and not (p == "lt" and x == y) then
+        test = { "branchf" .. p, float_arg(c, x), float_arg(c, y) }
+      elseif x ~= y and int(c, x) and int(c, y) then
+        if p == "le" and x == 0 then test = { "branchnonneg", y }
+        else test = { "branch" .. word_bin(c), x, y } end
+      else return end
       local function is_live(live, v)
         return live[v] or (live["*S"] and type(v) == "string" and v:sub(1, 1) == "S")
       end
@@ -580,8 +465,9 @@ return function(fields, args)
           local kv = freg(st[5])
           if st[2] == "f64st8" and kv then emit("f64st8x", word(st[3]), word(st[4]), "xmm" .. kv)
           else emit(st[2], word(st[3]), word(st[4]), word(st[5])) end
-        elseif op == "load" and displacement(st[4]) and not freg(st[2]) then
-          emit("field", st[2], st[3], nil, displacement(st[4]))
+        elseif op == "load" and displacement(st[4]) then
+          local kd = freg(st[2])
+          emit(kd and "fieldf" or "field", kd and "xmm" .. kd or st[2], st[3], nil, displacement(st[4]))
         elseif op == "store" and displacement(st[3]) then
           local k = freg(st[4])
           emit(k and "putf" or "put", nil, st[2], k and "xmm" .. k or st[4], displacement(st[3]))
@@ -622,6 +508,7 @@ return function(fields, args)
           foreign(w)
           written()
         elseif op == "bin" and floaty(st) then float_op(st)
+        elseif op == "un" then float_un(st)
         elseif op == "mov" or op == "const" then  -- a move: between float registers, into one, out of one
           local d, a = st[2], st[3]
           local kd, ka = freg(d), freg(a)
@@ -761,6 +648,7 @@ return function(fields, args)
     native.patch_jmp(state, from, to)
   end
   function backend.enter(offset) return native.enter(state, offset) end
+  function backend.reset(args) native.args(state, args) end
   function backend.gc_config(audit, stress_every) native.gc_config(state, audit, stress_every) end
   function backend.gc_stats() return native.gc_stats(state) end
   return backend

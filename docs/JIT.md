@@ -19,18 +19,19 @@ There are two representations and **one language that PE evaluates**:
   second evaluator for LIR.
 
 ```text
-source HIR  → expand → static PE → lower → LIR image
-                                              │ known instructions
-                                              ▼
+source HIR  → expand → escape proof → static PE → lower → LIR image
+                                                              │ known instructions
+                                                              ▼
 entry context + VM handlers in HIR → specialize → residual HIR → native code
                                                       │
-                       observed cycle → compose original residuals
-                                     → PE → lower → specialize VM again
+                       observed cycle → re-specialize original INTERP HIR per label
+                                     → residual HIR → native code
 ```
 
 `image.lua` compiles each function. `lbbv.lua` decides which interpreter state to specialize
-next. `fusion.lua` decides when to compose a cycle of versions. **PE does not decide which
-code is hot.** It evaluates the HIR it is given under the facts it is given.
+next. `fusion.lua` provides the shared `INTERP` walker and fuses any cycle of versions as soon as
+it closes. **PE does not decide which code is hot.** It evaluates the HIR it is given under the
+facts it is given.
 
 ## The first Futamura projection
 
@@ -80,23 +81,26 @@ algorithm or native backend. Those are written directly in Lua and C.
 ## Data
 
 ```text
-VM        : a registerized VM (see below); its code is the LIR
-INTERP    : VM handlers expressed in HIR. A known `ip` selects a decoded LIR instruction.
+VM        : a hybrid register-stack VM (see below); its code is the LIR
+INTERP    : VM handlers expressed in HIR directly over `fp`, `r0..r7`, `t0..t2` (matching the
+            copy-and-patch stencil shape). A known `ip` selects a decoded LIR instruction.
 
-Cell      = a word of memory at a place: a base plus an offset. The base is the block's M, a
-            fresh object, or any value PE has (a pointer); the offset is a constant or a value (an
-            index). Stack cells are named by offset (`S-1` = M-1).
+Cell      = a word of memory at a place: a base plus an offset. The base is the block's fixed `fp`,
+            a fresh object, or any value PE has (a pointer); the offset is a constant or a value
+            (an index). Frame cells are named by offset (`S0` = `fp[0]`, `S-1` = return IP).
 Value     = a literal, an address (base + offset), or a symbolic identity. PE can know the exact
             constant of an identity and also know which physical locations hold it.
 Context   = what is known at the entry of a block:
-            `ip`; the depth of the running function's frame; the live cells in the block's
-            register bank and their typed homes;
-            which cells hold exact constants; operations on cell values whose results are known
-            (`tag(S-3) = int`, `S-3 < 2` is true), which cells hold the same value, the words known
-            through the pointers they hold; and the fresh objects they hold, with their words. Kept for
-            the running frame's cells only, never a caller's, so that a function's versions do not
-            depend on where it is called from and the context stays bounded.
-Version   = { node: a HIR block of INTERP, ctx: Context, low: HIR, exits: [Exit] }
+            `ip`; `dest` (0 = heap, 1 = S0, 2 = S1 for destination-passing scope stacks);
+            the local count of the running function; `regs` mapping live VM registers
+            (`r0..r7`, `t0..t2`) to their physical homes (`r0..r7`, `t0..t2`, or `f0..f7` for
+            proven FLOATs); which live locations hold exact constants; operations on values whose
+            results are known (`tag(r0) = int`, `r0 < 2` is true), equalities between live
+            locations, the words and raw elements known through pointers they hold; and the fresh
+            objects they hold, with their words. Kept for the running frame's live registers and
+            frame cells only, never a caller's, so that a function's versions do not depend on
+            where it is called from and the context stays bounded.
+Version   = { node: a HIR block of INTERP, ctx: Context, exits: [Exit], dm: fp delta }
 Entry     = { version: Version, component: SCC, code: executable }
 Exit      = static:  { target: node, ctx: Context, link: Entry | none }
           | dynamic: { target: node, known part of the context, links: value -> Entry }
@@ -123,22 +127,26 @@ use that expansion. Lowering receives the specialized result, not the original L
 | `const dst c`, `mov dst x` | a literal; a copy |
 | `bin p dst a b` | a primitive of `alu.lua` (`add sub mul div mod`, comparisons, …) |
 | `tag dst x` | the kind of a value (int, float, array, table) |
-| `alloc dst n` | a fresh object of `n` payload words |
-| `load dst x off`, `store x off v` | read and write a word of an object; header words (`TAG`, `SHAPE`, `META`, `LEN`) sit at negative offsets |
+| `alloc dst n [region]` | a fresh traced object of `n` payload words (on heap, `D`, or `T(D)`) |
+| `ralloc dst n [region]`, `rload`, `rstore`, `addr` | untraced raw byte objects (`RAW`), C-typed raw/C memory access, and payload address |
+| `smark dst`, `sreset mark` | save and restore the current function's temporary scope stack `T(D)` (`S0` or `S1`) |
+| `load dst x off`, `store x off v` | read and write a word of an object; header words (`TAG`, `SHAPE`/`KIND`, `META`, `LEN`/`EXT`) sit at negative offsets |
 | `promote dst x off` | Read a word. When versioning cannot determine it, exit with its value and resume at the same operation with the word known. |
 | `promote dst x` | `dst = x`, made known the same way, and `dst` becomes **green**: its value is part of what code is specialized on, and is never generalized (§ Generalization). |
 | `kget dst name i [j]` | a read of a constant shape table (`slots`, `count`, `successor`); folded when the shape is known |
 | `fref dst f` | a function as a value |
 | `call dst f args`, `calli dst f args`, `tail f args` | a call by name; a call through a variable; a tail call |
 | `if`, `loop`, `block`, `break`, `cont`, `ret`, `halt` | Structured control. `ret` returns to the caller; `halt` ends execution with a result or guest error code. |
-| `ffi`, `cload`, `cstore`, `cstr` | Call C, access C memory, or obtain a C string address at run time. |
+| `ffi`, `cstr` | Call C or obtain a C string address at run time. |
 
-The library on top:
+The library on top (see also `docs/MEMORY.md`):
 
-- **Arrays** `anew alen aget aset`: a type check (else `halt ERR_TYPE`), a bounds check (else
-  `halt ERR_BOUNDS`), then plain loads and stores.
-- **Tables** `tnew tmeta tsetmeta tget tset`: a table's shape is `promote`d, so a field's slot is a
-  constant after one `kget`; adding a field stores the value and moves the table to the successor shape.
+- **Sequences (grows)** `gnew glen gget gset gpush`, `anew alen aget aset`, `snew`: typed grows
+  (`empty`, `u8`, `i32`, `f64`, `val`) backed by raw or traced buffers; `anew` starts as a packed
+  `i32` grow widening to `val` on non-INT; strings (`snew`) are `u8` grows with a trailing zero byte.
+- **Records (tables)** `tnew tmeta tsetmeta tget tset`: 8 inline payload slots (fitting in one 128-byte
+  Immix line) plus an `EXT` overflow `val` grow; a table's shape is `promote`d so `slot < 8` folds
+  to a single `field`/`put`.
 - **`+` on a table** calls the `@add` hook of its metatable: promote the metatable's shape, find the
   hook's slot, `load` the function, `calli` it with both operands. Other operands go to the primitive.
 - **`%`** checks that both operands are ints (`ERR_TYPE`) and that the divisor is not zero (`ERR_ZERO`).
@@ -329,47 +337,56 @@ call_op call_term branch loop_op block_op scope_op scope_end_op brk_op cont_op r
 
 ## The registerized VM
 
-The data stack holds frames. A frame contains arguments, other locals and then expression
-operands. `M` points just past its top word. The caller's continuation lives immediately below
-the frame. Objects live on the heap. Each block assigns register homes independently
-of the frame offsets of its inputs.
+The VM is a **hybrid register-stack machine** whose state matches the copy-and-patch stencil ABI
+(`native/abi.h`) one-to-one:
+
+- **`fp`** is a **fixed frame base** for the current activation. `fp[0..locals-1]` are the frame's
+  local spill slots; `fp[-1]` holds the caller's return IP; negative offsets below `-1` belong to
+  callers' frames. `fp` never moves during expression evaluation — only across calls and returns.
+- **`r0..r7`** are 8 general-purpose word registers holding parameters, locals and loop-carried values.
+- **`t0..t2`** are 3 evaluation-stack registers, addressed directly by static expression depth `0..2`
+  (calls/FFI with more than 3 arguments spill overflow slots above `fp[locals]`).
+- **`f0..f7`** are 8 XMM float registers (`r0..r4 → f0..f4`, `t0..t2 → f5..f7` for proven FLOATs).
 
 ### Why a stack
 
-`lower.lua` schedules evaluation before assigning architectural registers. A single-use intermediate
-can stay on the operand stack. Values needed across statements can go into locals. For adjacent,
-independent, pure expression subtrees, lowering evaluates the subtree that needs more stack
-space first (Sethi–Ullman). This does not authorize reordering effects. A `perm` restores logical
-operand order, so evaluating `b` first in `a - b` need not change the subtraction.
+`lower.lua` schedules pure expression subtrees onto the 3-slot evaluation stack (`t0..t2`) before
+allocating `r0..r7`. A single-use intermediate stays in `t0..t2` at zero register cost. For adjacent,
+independent, pure expression subtrees, lowering evaluates the subtree that needs more stack space
+first (Sethi–Ullman). This does not authorize reordering effects. A `perm` restores logical operand
+order, so evaluating `b` first in `a - b` need not change the subtraction.
 
 ### Properties of the VM
 
-- **Calling convention.** Arguments become the callee's first locals. A call saves the return
-  IP below local zero. A return replaces that IP with its result and drops the frame. A tail call moves
-  arguments to the frame base and reuses the caller's return address.
-- **Placement.** `vm.lua` expresses stack effects in HIR. PE knows the offset of `M`
-  relative to entry. It can therefore name cells across pushes and pops without emitting a
-  pointer update per instruction. The backend maps register operands to its calling convention.
-- **Checks.** An unresolved type test remains a real run-time operation. A proven kind can
-  select a specialized stencil or remove a later check. A register name alone proves no kind.
+- **Calling convention.** Arguments `0..7` arrive in `r0..r7` (excess arguments in `fp[8..]`). A
+  `call` saves the caller's live banked registers into their own frame slots `fp[k]`, stores the
+  return IP at `fp[locals]`, advances `fp` by `locals + 1`, and dispatches. A `ret` leaves its
+  result in `t0`, loads the return IP from `fp[-1]`, and dispatches to the caller's post-call stub
+  (without moving `fp`); the post-call stub restores `fp` by `-(locals + 1)` and reloads the saved
+  registers. A `tail` call reuses `fp` and `fp[-1]` directly with zero `fp` movement. When PE
+  follows a static `call` and `ret`, it forwards every save to its reload and cancels the `fp`
+  shifts completely.
+- **Handler shape = stencil shape.** `vm.lua` writes every `INTERP` handler directly over `fp`,
+  `r0..r7`, and `t0..t2` in HIR — no moving operand-stack pointer and no destination-guessing
+  adapter in PE. When PE specializes `INTERP`, the residual HIR already names the exact registers
+  and frame slots the stencils expect.
+- **Checks.** An unresolved type test remains a real run-time operation. A proven kind can select a
+  specialized stencil or remove a later check. A register name alone proves no kind.
 
-### Block register allocation
+### Function register allocation
 
-Lowering gives each function, loop and relowered unit a bank. Function parameters take
-`r0..r7` in order, excess arguments stay in the frame. Loop parameters are values live at
-the header and read by the body. A value used only after the loop does not compete with them.
-The allocator records interference between each definition and its live-out set. It assigns
-parameters first, then reuses homes for noninterfering definitions. `frame` and `loop` encode
-these assignments in the image. Frame slots remain stable names, not register numbers.
+`lower.lua` assigns each function one register bank (`r0..r7`), encoded on `frame` in the image:
 
-The operand stack grows from `t0` through `t2`. A multi-use expression can occupy a slot
-above the maximum evaluation depth during its lifetime. Wider argument lists use frame cells.
-For proven floats the VM maps `r0..r4` to `f0..f4` and `t0..t2` to `f5..f7`; `r5..r7`
-remain word homes. PE interprets this rule, never searching for a free register.
+- Parameters `0..min(nparams, 8)-1` are pinned to `r0..r7`; overflow parameters stay in `fp[8..]`.
+- Non-parameter locals are prioritized by loop-nesting weight ($10^d$), with a bonus for
+  loop-carried variables and de-weighting ($0.01\times$) for cold guard/hook `if` arms (arms
+  containing `halt` or `calli`) so slow-path temporaries do not steal hot inner-loop registers.
+- Float-typed locals prefer `r0..r4` (which map to `f0..f4`); non-floats prefer `r5..r7` first so
+  XMM-backed registers remain available for floats.
+- `call` and `calli` are eval-stack barriers, so `t0..t2` are never live across calls.
 
-At a version edge the destination's live bank and reachable virtual words determine the
-parallel moves. Known transfers can disappear during projection. Dynamic calls pass arguments
-in order; dynamic returns pass one result. Unmapped live cells stay in the frame.
+At a version edge, live registers stay in their typed homes (`regs`), unbanked live locals stay in
+`fp[k]`, and virtual objects place their live words in unused `r0..r7` registers.
 
 ### Memory: registers cache cells
 
@@ -468,11 +485,20 @@ VM_CC uintptr_t handler(Val *fp, Val r0, ..., Val r7, Val t0, Val t1, Val t2,
 ```
 
 - **The VM's registers are the C parameters.** Clang's `preserve_none` passes twelve integer
-  arguments and eight doubles. `fp` is the HIR cursor `M`. The arena header holds the run's
+  arguments and eight doubles. `fp` is the HIR frame base. The arena header holds the run's
   `State *` for helpers and exits, then the current stack limit. The limit, literal pool and
   scratch cells have direct PC-relative relocations; none requires a load of `State *`.
-- **All eight XMM lanes are VM state.** An exit saves them with the eleven word registers.
-  Float stencils accept register or memory inputs; conversions do not commandeer `f6` or `f7`.
+- **All eight XMM lanes (`f0..f7`) are VM state.** An exit saves all eight XMM lanes with the
+  eleven word registers. Float stencils (`fadd`, `boxedadd`, `flt`, …) accept XMM, literal, word
+  register, or frame operands directly — Clang owns conversion temporaries, not the VM bank.
+- **Frame-slot spills and GC safepoints.** Residual temporaries spill into frame slots
+  `fp[max_frame + k]` (covered by `ensurefp`), so the global pool holds immutable literals and the
+  FFI staging area only. Heap `alloc`/`ralloc` stencils bump-allocate on the fast path and pass
+  `(extent << 11) | mask` to the Immix collector on the slow path; scope-stack `salloc`/`sralloc`
+  bump-allocate on `S0`/`S1` with no GC safepoint.
+- **Cold side-exits.** When a branch inside a fused region has one `straight` side-exit arm and
+  one hot continuation arm, `native/backend.lua` pushes the side-exit into the `cold` half of the
+  arena so the hot path falls straight through.
 - Transfers to `NEXT` and `TARGET` use `musttail` with the same signature. An exit instead
   saves the VM state and returns an exit ID. The run loop resolves that ID, not a native return
   address on the guest stack.
@@ -529,25 +555,24 @@ justify reusing a result: PE needs a known constant or a surviving physical copy
 
 ### Worked example: learning a constant is not a write
 
-Suppose a version exits with one cached cell. Its successor knows `S-1 = INT 1` and
-`S-2 = INT 7`. The cache says **where** those words arrive: `r0` and memory `M[-2]`.
+Suppose a version enters with `r0 = INT 1` and frame slot `S0 = INT 7` (`fp[0]`).
 The successor creates its own identities; it does not inherit the predecessor's ID numbers.
 
 ```text
 logical binding      knowledge       physical copy
-S-1 → v1             v1 = INT 1      r0    holds v1
-S-2 → v2             v2 = INT 7      M[-2] holds v2
+r0 → v1              v1 = INT 1      r0    holds v1
+S0 → v2              v2 = INT 7      fp[0] holds v2
 ```
 
-Reading `S-1` can fold to `1`. That does not imply `M[-1]` contains `1`. With `M` unchanged,
-consider these independent continuations from the same entry:
+Reading `r0` can fold to `1`. That does not imply `fp[0]` or any other slot contains `1`.
+Consider these independent continuations from the same entry:
 
 | Continuation | Required residual work |
 |---|---|
-| Keep the same layout without changing either cell | None. Both words are already in place. |
-| Assign `S-2 := 7` and keep the layout | None. The destination already holds exactly that word. |
-| Assign `S-2 := 7.0` and keep the layout | Write FLOAT 7.0 to `M[-2]`. Numeric equality is insufficient. |
-| Leave with an empty cache and both cells live | Write INT 1 to `M[-1]` unless separately proven present. Leave `M[-2]` alone. |
+| Keep the same layout without changing either location | None. Both words are already in place. |
+| Assign `S0 := 7` and keep the layout | None. The destination already holds exactly that word. |
+| Assign `S0 := 7.0` and keep the layout | Write FLOAT 7.0 to `fp[0]`. Numeric equality is insufficient. |
+| Copy `r0` into `S1` and leave with `S1` live | Write INT 1 to `fp[1]` unless separately proven present. Leave `fp[0]` alone. |
 | Reuse `r0` for another result, then require the original layout | Restore INT 1 to `r0`. No spill of the old copy is needed. |
 
 After a physical write, record what the destination now holds. A second request for that layout
@@ -640,15 +665,16 @@ entry(node, c) -> Entry =
         if no physical moves are needed: reuse entry(node, g)
         otherwise generate the moves from c to g and exit to entry(node, g)
     record c under its skeleton
-    (low, exits) = compile_version(node, c)
-    v = Version { node = node, ctx = c, low = low, code = backend(low), exits = exits }
+    (residual, exits, dm) = compile_version(node, c)
+    v = Version { node = node, ctx = c, code = backend(residual), exits = exits, dm = dm }
     table[(node, c)] = stable entry for v in a fresh singleton component
     return table[(node, c)]
 
 compile_version(node, c) =
-    PE INTERP from `node` with the context known:
+    walk INTERP from `node` (`fusion.walk`) with the context known:
       - the dispatch reads the LIR code at a known `ip`: it folds to one handler;
-      - `M` is a known offset from the block's entry: every push, pop and local names a cell;
+      - `fp` is fixed within a frame (only shifted across calls/returns); banked locals name
+        `r0..r7`, eval-stack slots name `t0..t2`, and spilled locals name `fp[k]`;
       - known control is followed, through as many VM instructions as it goes, calls and returns
         included when the return address was stored in the block;
     the version ends
@@ -660,10 +686,10 @@ compile_version(node, c) =
       - at a promotion of a value not yet known as a fact:
             leave; emit a dynamic exit carrying the missing input; resume at this operation;
       - at the end of the program.
-    leave = satisfy the target's live register assignments, keep remaining cells in memory,
+    leave = satisfy the target's live register homes (`regs`), keep unbanked live locals in `fp[k]`,
             and carry or escape fresh objects.
-            Materialize only differences, then move M. Express facts in target cell names.
-    -> (the residual HIR, its exits)
+            Materialize only differences, then shift `fp` if needed. Express facts in target names.
+    -> (the residual HIR, its exits, dm)
 ```
 
 ### Generalization
@@ -728,89 +754,66 @@ repeat
         if target.component is absent from stack: push it
         else:
             C = contract suffix starting at target.component
-            if not C.pending: C.pending = true; C.heat = 0
-    C = target.component
-    if C.pending:
-        C.heat += 1
-        if C.heat >= hot: compile_region(C); C.pending = false
-    if exit has a patchable site and not C.pending: link site to target
+            compile_region(C)                    -- fuse immediately on cycle discovery
+    if exit has a patchable site: link site to target
 ```
 
-**Discovery and compilation are separate.** Only fresh edges change the component stack.
-A previously observed edge can still bring a pending component to its heat threshold. The
-counter measures arrivals seen by `lbbv.run`, not every guest instruction or every native
-backedge. The default threshold is 512; `--hot 1` requests fusion on the first pending arrival.
-PE neither counts arrivals nor inspects the version graph.
+Every closed cycle is fused immediately on discovery — there is no heat counter, no pending state
+holding exits on stubs, and no magic threshold. PE neither counts arrivals nor inspects the version
+graph.
 
 ## Fusing a region
 
-A fused component has one residual body per label. Each body goes through two specializations:
-first over composed HIR, then over the VM interpreting the newly lowered body.
+Fusion uses the **exact same `INTERP` walker** (`fusion.walk`) as single-block versioning. Instead
+of composing already-projected residuals and re-lowering them, each label re-specializes the
+original `INTERP` HIR of the SCC's blocks directly in one PE pass:
 
 ```text
 compile_region(C):
-    labels = {first member of C} ∪ {m in C | internal incoming edge count(m) ≠ 1}
+    labels = {m in C | internal incoming edge count(m) ≠ 1}
+    if labels is empty (a pure cycle):
+        labels = {member of C with minimum relative fp offset}
     for each label l:
-        body = l.low, its exits rewritten against C:
-                 an exit to a label           -> a transfer to its label
-                 an exit to any other member  -> that member's low, inlined, its exits rewritten
-                                                 the same way
-                 a dynamic exit               -> a chain of equality tests (below), each leaf one
-                                                 of the above
-                 any other exit               -> kept
-        low[l] = PE(body, l.ctx) -> lower -> PE(INTERP, ·)
-    image = backend(low, transfers as local continuations)
+        S = enter(l.ctx)
+        walk original INTERP HIR from l.node in S:
+          - at an exit to another label     -> leave(S, label.ctx); emit jump to label
+          - at an exit to an inlined member -> keep walking that member's INTERP HIR in S
+          - at a dynamic exit               -> emit equality chain over internal keys;
+                                               each hit transfers or inlines; miss takes the
+                                               original dynamic exit
+          - at an exit leaving C            -> leave(S, exit.ctx); emit exit
+        bodies[l] = S.out
+    image = backend(bodies, transfers as local continuations)
     install image[l] at each label's stable entry
 ```
 
-- **Compose before specializing.** The first PE sees across inlined edges. It can forward a
-  value from one member to the next without reconstructing the intermediate context. A label
-  or external exit still imposes a layout.
-- **Each member contributes its original residual HIR once**, never an earlier fused image: a member
-  with one edge into it is inlined at that edge, a member where control joins keeps its label. A label
-  is a backend continuation, not a new unstructured HIR operation; it is entered with its own context
-  (there is no single head context for a multi-entry SCC).
-- **Inlined residuals are renamed.** A residual names its cells from its own entry (`S-3` is `M - 3`
-  there); inlined after the `bump`s that move `M` on the way to it, its cells are named from
-  the label's entry, and PE follows `M` through the bumps as everywhere.
-- **Entered from outside.** A label's stable entry gets the region's code. An inlined member keeps its
-  own code for entries from outside the region (a cycle is entered at its head, a label); its exits
-  lead back into the region through their links.
-- External edges and unseen outcomes retain their original exits; execution resumes there without
-  replaying effects. Compiling a region neither copies unrelated versions nor needs a global version
-  dispatcher.
-
-The two PE runs have different exit contracts (`fusion.lua`):
-
-1. **Remove intermediate placement decisions.** Interpret the composed residual using the
-   label's entry layout. Give computed results fresh names so that reusing a member register
-   cannot discard an earlier load before the allocator sees its uses. Leave stack cells in
-   memory. Carry virtual graphs in the exit context;
-   their runtime words are ordinary variables live at that exit, not allocations and stores.
-   Lowering uses the same per-exit liveness as placement, with cells named relative to the
-   label's entry. A cell used on one arm need not survive the other.
-2. **Choose the final placement.** Lower the residual and specialize `INTERP` on it. Put its
-   operand stack above the cells it names. At each exit reconstruct the virtual words from
-   their variables and satisfy the destination's bank and object layout. Intermediate
-   register names are ordinary variables for the new allocation. Internal transfers and
-   side exits use the same convention; no fusion-specific entry code is needed.
+- **One PE pass over original HIR.** Because inlined members continue in the same PE state `S`,
+  there are no intermediate boundary materializations, no intermediate frame spills, no residual
+  composition, and no re-lowering pass. Facts, places and register homes flow straight across
+  inlined edges.
+- **Shallowest-frame entry on pure cycles.** When an SCC is a pure cycle spanning a `call`/`ret`,
+  picking the member with minimum relative `fp` offset enters the fused region in the caller's
+  frame, so the callee's `call` and `ret` cancel completely inside the PE pass.
+- **Richer state can fold exits.** If `S` along an inlined path knows more than a member's
+  standalone context, a previously unknown `if`, `promote` or `dispatch` folds statically and
+  continues walking; any new downstream exit falls back to the same default exit builder as
+  `compile_version`.
+- **Entered from outside.** A label's stable entry gets the region's code. An inlined member keeps
+  its own code for entries from outside the region; its exits lead back into the region through
+  their links. External edges and unseen outcomes retain their original exits without replaying
+  effects.
 
 ### Dynamic edges
 
 The dispatch key is a return IP or a promoted integer, such as a table shape. For each observed
 key whose destination is in the region, emit an equality test. A hit transfers to a label or
-an inlined body. A miss takes the original dynamic exit, preserving its identity so the run loop
-can resolve another outcome. The chain takes up to one comparison per internal key.
-
-SCCs share bodies across overlapping cycles; an exit's chain shares its targets' bodies. For
-a fixed finite observed graph the installed representation grows with vertices and edges,
-not visits or recursion depth. This is not a bound on how many contexts a program can create,
-nor on cumulative compilation work as the graph grows.
+inlines the target's `INTERP` HIR directly. A miss takes the original dynamic exit, preserving its
+identity so the run loop can resolve another outcome.
 
 ## Summary
 
 ```text
-program : expand → static PE → lower → encode LIR
+program : expand → static PE → lower (register bank + eval stack) → encode LIR
 version : specialize INTERP under one entry context → residual HIR → backend
-region  : compose per label → PE → lower → specialize INTERP → residual HIR → backend
+region  : re-specialize INTERP across SCC per label → residual HIR → backend
 ```

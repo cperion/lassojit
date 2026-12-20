@@ -23,15 +23,29 @@ local hir = {}
 -- Run-time values
 ---------------------------------------------------------------------------------------------------------
 -- Numbers are the scalars (alu.lua says what they are). An object is a Lua table: its payload words start at 0 and its header
--- words are negative: TAG (its kind), SHAPE (a table's field layout), META (its metatable) and LEN (an
--- array's length).
+-- words are negative: TAG (its kind), SHAPE (a table's field layout) / KIND (a grow's element kind),
+-- META (its metatable) and LEN (a grow's/raw's length) / EXT (a table's overflow val-grow).
 hir.TAG, hir.SHAPE, hir.META, hir.LEN = -1, -2, -3, -4
+hir.KIND, hir.EXT = hir.SHAPE, hir.LEN
+hir.INLINE_SLOTS = 8
+hir.GROW_CAP, hir.GROW_BUF = 0, 1
+hir.G_EMPTY, hir.G_U8, hir.G_I32, hir.G_F64, hir.G_VAL = 0, 1, 2, 3, 4
+-- Allocation regions in source/LIR HIR (relative to current function's destination D)
+-- and concrete destinations in PE/residual HIR (docs/MEMORY.md §3).
+hir.R_HEAP, hir.R_D, hir.R_T = 0, 1, 2
+hir.DEST_HEAP, hir.DEST_S0, hir.DEST_S1 = 0, 1, 2
+function hir.resolve_dest(d, region)
+  if not region or region == 0 then return 0 end
+  if region == 1 then return d or 0 end
+  return (d == 1) and 2 or 1
+end
 
 -- What a program halts with when a check fails (expand.lua, vm.lua).
 hir.ERR_TYPE, hir.ERR_BOUNDS, hir.ERR_ZERO = -1, -2, -3
 
 -- The kinds of values, as tags. abi.h numbers them the same way.
-hir.INT, hir.ARRAY, hir.TABLE, hir.FLOAT = 1, 2, 3, 4
+hir.INT, hir.ARRAY, hir.TABLE, hir.FLOAT, hir.RAW = 1, 2, 3, 4, 5
+hir.GROW = hir.ARRAY
 
 local scalar = { int = hir.INT, float = hir.FLOAT }
 function hir.tag(v) return scalar[alu.kind(v)] or v[hir.TAG] end
@@ -101,8 +115,8 @@ hir.MEANING = {
   mov   = function(h, n) h.write(n[2], h.read(n[3])) end,
   bin   = function(h, n) h.write(n[3], h.prim(n[2], h.read(n[4]), h.read(n[5]))) end,
   tag   = function(h, n) h.write(n[2], h.tag(h.read(n[3]))) end,
-  -- memory: allocate n words, read and write word i of an object
-  alloc = function(h, n) h.write(n[2], h.alloc(h.read(n[3]))) end,
+  -- memory: allocate n words (optional region R_HEAP/R_D/R_T), read and write word i of an object
+  alloc = function(h, n) h.write(n[2], h.alloc(h.read(n[3]), n[4])) end,
   load  = function(h, n) h.write(n[2], h.load(h.read(n[3]), h.read(n[4]))) end,
   store = function(h, n) h.store(h.read(n[2]), h.read(n[3]), h.read(n[4])) end,
   -- promote dst x off: dst = load x off, and the word is made known to what follows. Concretely it is
@@ -130,10 +144,17 @@ hir.MEANING = {
     for i = 5, #n do args[#args + 1] = h.read(n[i]) end
     h.write(n[2], h.ffi(n[3], n[4], args))
   end,
-  -- cload dst type pointer offset, cstore type pointer offset value: a C value of type `type` in C
-  -- memory, at a pointer (an int) plus a constant offset in bytes
-  cload = function(h, n) h.write(n[2], h.cload(n[3], h.read(n[4]), n[5])) end,
-  cstore = function(h, n) h.cstore(n[2], h.read(n[3]), n[4], h.read(n[5])) end,
+  -- raw memory (docs/MEMORY.md §1.3): untraced raw objects and C addresses
+  -- ralloc dst n: raw object with TAG = RAW, LEN = n, and n zeroed bytes
+  -- rload dst type base off, rstore type base off v: C-typed access at raw object or C address + byte off
+  -- addr dst x: raw payload address of raw object x (or C address x) as a number
+  ralloc = function(h, n) h.write(n[2], h.ralloc(h.read(n[3]), n[4])) end,
+  rload  = function(h, n) h.write(n[2], h.rload(n[3], h.read(n[4]), h.read(n[5]))) end,
+  rstore = function(h, n) h.rstore(n[2], h.read(n[3]), h.read(n[4]), h.read(n[5])) end,
+  addr   = function(h, n) h.write(n[2], h.addr(h.read(n[3]))) end,
+  -- scope stacks S0/S1: mark temporary stack T(D), restore T(D) to mark
+  smark  = function(h, n) h.write(n[2], h.smark(n[3])) end,
+  sreset = function(h, n) h.sreset(h.read(n[2]), n[3]) end,
   -- cstr dst text: a pointer to a C string, `text` and a zero byte, that lives as long as the program
   cstr = function(h, n) h.write(n[2], h.cstr(n[3])) end,
 }
@@ -169,7 +190,8 @@ end
 
 -- The variables a statement writes.
 local WRITES_FIRST = { const = true, mov = true, kget = true, call = true, calli = true, alloc = true, load = true,
-  promote = true, tag = true, fref = true, ffi = true, ccall = true, cload = true, cstr = true, cget = true }
+  promote = true, tag = true, fref = true, ffi = true, ccall = true, ralloc = true, rload = true, addr = true,
+  smark = true, cstr = true, cget = true, gnew = true, glen = true, gget = true, snew = true }
 function hir.defs(st)
   local op = st[1]
   if op == "bin" then return { st[3] } end

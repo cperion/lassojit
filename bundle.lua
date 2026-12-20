@@ -1,10 +1,10 @@
 -- Write lassojit as one self-contained Lua file, or as an executable.
 --
---   luajit bundle.lua [output]          default output: build/lassojit.lua
---   luajit bundle.lua --exe [output]    default output: build/lassojit
+--   lua bundle.lua [output]          default output: build/lassojit.lua
+--   lua bundle.lua --exe [output]    default output: build/lassojit
 --
 -- Starting from lassojit.lua, it follows every `require "name"` to the module's source and embeds it as
--- package.preload[name]; lassojit.lua itself runs last. LuaJIT supplies ffi and bit.
+-- package.preload[name]; lassojit.lua itself runs last.
 --
 -- Both carry the native backend's sources (C included) in place of native/files.lua. The Lua file builds
 -- them on its first run with the user's Clang into ~/.cache/lassojit/<hash>/ (see native/build.lua). The
@@ -36,7 +36,7 @@ do -- the native sources, and a build directory in the user's cache keyed by the
   replaced["native.files"] = table.concat(l)
 end
 if exe then
-  replaced["native.runtime"] = 'return require("native.api")(require("ffi").C)'
+  replaced["native.runtime"] = 'return require("native.api")(require("native.rt"))'
 end
 
 -- Modules after the modules they require.

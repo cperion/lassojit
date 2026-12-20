@@ -5,9 +5,6 @@
 --   k         the constants: numbers as Lua numbers ({ int = n } for an integer), strings as
 --             { str = s }, and NIL, FALSE, TRUE
 --   upvalues  { instack, idx } each
-local bit = require "bit"
-local band, rshift = bit.band, bit.rshift
-
 local load = {}
 load.NIL, load.FALSE, load.TRUE = { "nil" }, { "false" }, { "true" }
 
@@ -31,14 +28,14 @@ load.OP = {}                                     -- name -> opcode
 for i, s in ipairs(load.OPS) do load.OP[s:match("^%S+")] = i - 1 end
 
 local function decode(w)
-  local op = band(w, 0x7f)
+  local op = w & 0x7f
   local fmt = load.OPS[op + 1]:match("%S+$")
-  local a, k = band(rshift(w, 7), 0xff), band(rshift(w, 15), 1)
-  local b, c = band(rshift(w, 16), 0xff), band(rshift(w, 24), 0xff)
-  if fmt == "ABx" then b = rshift(w, 15)
-  elseif fmt == "AsBx" then b = rshift(w, 15) - 65535
-  elseif fmt == "Ax" then b = rshift(w, 7)
-  elseif fmt == "sJ" then b = rshift(w, 7) - 16777215
+  local a, k = (w >> 7) & 0xff, (w >> 15) & 1
+  local b, c = (w >> 16) & 0xff, (w >> 24) & 0xff
+  if fmt == "ABx" then b = w >> 15
+  elseif fmt == "AsBx" then b = (w >> 15) - 65535
+  elseif fmt == "Ax" then b = w >> 7
+  elseif fmt == "sJ" then b = (w >> 7) - 16777215
   elseif fmt == "sB" then b = b - 127
   elseif fmt == "sC" then c = c - 127 end
   return { op, a, b, c, k }
@@ -50,21 +47,12 @@ function load.load(s)
   local function bytes(n) pos = pos + n; return s:sub(pos - n, pos - 1) end
   local function size()                          -- MSB first, 7 bits a byte, the last one has 0x80
     local x = 0
-    repeat local b = byte(); x = x * 128 + band(b, 0x7f) until b >= 0x80
+    repeat local b = byte(); x = x * 128 + (b & 0x7f) until b >= 0x80
     return x
   end
-  local function u32() local a, b, c, d = s:byte(pos, pos + 3); pos = pos + 4; return a + b * 256 + c * 65536 + d * 16777216 end
-  local function int64()
-    local lo, hi = u32(), u32()
-    if hi >= 0x80000000 then hi = hi - 0x100000000 end
-    return hi * 4294967296 + lo                  -- exact up to 2^53
-  end
-  local function float64()
-    local ffi = require "ffi"
-    local d = ffi.new("double[1]")
-    ffi.copy(d, bytes(8), 8)
-    return d[0]
-  end
+  local function u32() local v; v, pos = string.unpack("<I4", s, pos); return v end
+  local function int64() local v; v, pos = string.unpack("<i8", s, pos); return v end
+  local function float64() local v; v, pos = string.unpack("<d", s, pos); return v end
   local function str()
     local n = size()
     if n == 0 then return nil end

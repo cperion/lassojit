@@ -29,11 +29,11 @@ local function form(st)
   if op == "bump" or op == "ensure" then return { ops = {}, barrier = true } end
   if op == "exit" then return { ops = { st[3] }, barrier = true } end
   if op == "halt" or op == "ret" then return { ops = { st[2] }, barrier = true } end
-  if op == "call" then return { ops = st[4], dst = st[2] } end
+  if op == "call" then return { ops = st[4], dst = st[2], barrier = true } end
   if op == "calli" then
     local ops = copy(st[4])
     ops[#ops + 1] = st[3]                        -- the function is on top
-    return { ops = ops, dst = st[2] }
+    return { ops = ops, dst = st[2], barrier = true }
   end
   if op == "tail" then return { ops = st[3], barrier = true } end
   if op == "taili" then
@@ -49,8 +49,11 @@ local function form(st)
     for j = 5, #st do ops[#ops + 1] = st[j] end
     return { ops = ops, dst = st[2] }
   end
-  if op == "cload" then return { ops = { st[4] }, dst = st[2] } end              -- nor C types and offsets
-  if op == "cstore" then return { ops = { st[3], st[5] } } end
+  if op == "alloc" or op == "ralloc" or op == "addr" then return { ops = { st[3] }, dst = st[2] } end
+  if op == "rload" then return { ops = { st[4], st[5] }, dst = st[2] } end
+  if op == "rstore" then return { ops = { st[3], st[4], st[5] } } end
+  if op == "smark" then return { ops = {}, dst = st[2] } end
+  if op == "sreset" then return { ops = { st[2] }, barrier = true } end
   if op == "cstr" then return { ops = {}, dst = st[2] } end
   if hir.MEANING[op] then
     local dst, ops = hir.defs(st)[1], {}
@@ -95,6 +98,7 @@ local function liveness(list, live, loops, exit_live, after, arms)
     elseif op == "block" then
       loops[#loops + 1] = { after = live }
       l = liveness(st[2], live, loops, exit_live, after, arms)
+      arms[st] = copy(l)
       loops[#loops] = nil
     elseif op == "break" then l = copy(loops[#loops - (st[2] or 0)].after)
     elseif op == "cont" then l = copy(loops[#loops - (st[2] or 0)].head)
@@ -102,6 +106,13 @@ local function liveness(list, live, loops, exit_live, after, arms)
       l = {}
       if exit_live then exit_live(st[2], l) end
     elseif op == "halt" or op == "ret" or op == "tail" or op == "taili" then l = {}
+    elseif op == "bump" then
+      l = {}
+      local dm = st[3]
+      for s in pairs(live) do
+        local k = s:match("^S(%-?%d+)$")
+        if k then l["S" .. (tonumber(k) + dm)] = true else l[s] = true end
+      end
     else
       l = copy(live)
       for _, d in ipairs(hir.defs(st)) do l[d] = nil end
@@ -115,10 +126,10 @@ end
 
 local function defines(st, t) for _, d in ipairs(hir.defs(st)) do if d == t then return true end end end
 
--- Does statement u, or what it nests, still read t? An `if`'s arms may read it without naming it: an
--- exit reads what its target needs (`lv.arms`).
+-- Does statement u, or what it nests, read t before redefining it? `lv.arms[u]` is the exact
+-- set of variables live at entry to `u`'s nested bodies (including exits inside them).
 local function reads_inside(u, fu, t, lv)
-  return fu.nested ~= nil and (mentions(fu.nested, t) or (lv.arms[u] ~= nil and lv.arms[u][t] == true))
+  return fu.nested ~= nil and lv.arms[u] ~= nil and lv.arms[u][t] == true
 end
 
 -- uses[j] = k: the result of statement j is read once, by statement k of the same list, and is dead
@@ -222,64 +233,102 @@ local function analyze(body, exit_live)
   return lv
 end
 
--- Lower `body` to LIR. `slot(name)` names a variable where the LIR keeps it (a frame cell for a
--- program; for a residual, a frame cell or a fresh variable). `exit_live(id, set)` adds
--- the target's implicit reads. Return the code and the variables live at entry.
-local function lower(body, slot, exit_live, params)
-  body = reorder(body, analyze(body, exit_live))
-  local lv = analyze(body, exit_live)
+-- Lower `body` to LIR. `slot(name)` names each variable by its frame slot ("L<k>").
+-- Returns the LIR code (with `code.bank` mapping locals to `r0..r7`) and the variables live at entry.
+local function lower(body, slot, params)
+  body = reorder(body, analyze(body))
+  local lv = analyze(body)
   local inputs = lv.inputs
   local after = lv.after
 
-  -- Frames, loops and relowered units each get a bank. A name merely live
-  -- through a block doesn't compete with its parameters. Interference is
-  -- recorded at definitions, including definitions inside nested loops.
-  local kept_result, conflicts, pressure, blocks = {}, {}, {}, {}
+  -- Allocate one register bank (`r0..r7`) for the function; excess locals stay in the frame (`fp[k]`).
+  -- Single-use expressions stay on the 3-slot eval stack (`t0..t2`).
+  local kept_result, kept_read, conflicts = {}, {}, {}
   local function interfere(x, y)
     conflicts[x] = conflicts[x] or {}
     conflicts[x][y] = true
   end
   local function allocate(list, entry, args)
-    local order, seen, defs, home, incoming = {}, {}, {}, {}, {}
+    local order, seen, first, weight, home, incoming = {}, {}, {}, {}, {}, {}
+    local nseen = 0
+    local pinned, overflow = {}, {}
     local function add(x)
-      if type(x) == "string" and not seen[x] then
-        seen[x], order[#order + 1] = true, x
+      if type(x) == "string" and not seen[x] and not overflow[x] then
+        nseen = nseen + 1
+        seen[x], first[x], weight[x] = true, nseen, 0
       end
     end
-    for _, s in ipairs(args or {}) do add(s) end
-    local function visit(l)
+    for j, s in ipairs(args or {}) do
+      if j <= vm.NREGS then add(s); pinned[s] = j else overflow[s] = true end
+    end
+    local is_float = {}
+    local function cold_arm(l)
+      for _, st in ipairs(l) do
+        local op = st[1]
+        if op == "halt" or op == "calli" or op == "alloc" or op == "ralloc" then return true end
+      end
+      return false
+    end
+    local function visit(l, depth, scale)
+      local w = (10 ^ math.min(depth, 5)) * scale
       for _, st in ipairs(l) do
         local f = form(st)
-        -- An explicit frame operand of a residual already has a home.
-        -- Reading one on a side exit must not reserve an entry register.
-        for _, x in ipairs(f.ops) do
-          if entry[x] and not (exit_live and memory.of(x)) then add(x) end
+        if st[1] == "const" and alu.kind(st[3]) == "float" then is_float[st[2]] = true
+        elseif st[1] == "rload" and (st[3] == "f64" or st[3] == "f32") then is_float[st[2]] = true
+        elseif st[1] == "bin" and st[2] == "div" then is_float[st[3]] = true
+        elseif st[1] == "bin" and (st[2] == "add" or st[2] == "sub" or st[2] == "mul") then
+          if alu.kind(st[4]) == "float" or alu.kind(st[5]) == "float"
+             or is_float[st[4]] or is_float[st[5]] then is_float[st[3]] = true end
+        elseif st[1] == "mov" and is_float[st[3]] then is_float[st[2]] = true end
+        local function bump_weight(x, delta)
+          add(x)
+          if seen[x] then weight[x] = weight[x] + delta end
         end
-        if f.dst and not kept_result[st] then defs[#defs + 1] = f.dst end
-        if st[1] ~= "loop" then for _, sub in ipairs(f.nested or {}) do visit(sub) end end
+        for _, x in ipairs(f.ops) do
+          if type(x) == "string" and (entry[x] or seen[x]) and not (kept_read[st] and kept_read[st][x]) then
+            bump_weight(x, w)
+          end
+        end
+        if f.dst and not kept_result[st] then bump_weight(f.dst, w) end
+        if st[1] == "loop" then
+          local lw = (10 ^ math.min(depth + 1, 5)) * scale
+          for x in pairs(lv.arms[st] or {}) do
+            if type(x) == "string" then bump_weight(x, 100 * lw) end
+          end
+          visit(st[2], depth + 1, scale)
+        elseif st[1] == "if" then
+          visit(st[3], depth, cold_arm(st[3]) and scale * 0.01 or scale)
+          visit(st[4], depth, cold_arm(st[4]) and scale * 0.01 or scale)
+        else
+          for _, sub in ipairs(f.nested or {}) do visit(sub, depth, scale) end
+        end
       end
     end
-    visit(list)
-    for _, x in ipairs(defs) do add(x) end
+    visit(list, 0, 1)
+    -- Assign pinned ABI parameters first, then all other variables in descending loop-depth weight
+    -- so hot inner-loop variables get registers ahead of cold outer/slow-path variables.
+    -- Floats prefer r0..r4 (XMM homes f0..f4); non-floats prefer r5..r7 first so they leave XMM lanes open.
+    local rest = {}
+    for x in pairs(seen) do
+      if pinned[x] then order[#order + 1] = x else rest[#rest + 1] = x end
+    end
+    table.sort(order, function(a, b) return pinned[a] < pinned[b] end)
+    table.sort(rest, function(a, b)
+      if weight[a] ~= weight[b] then return weight[a] > weight[b] end
+      return first[a] < first[b]
+    end)
+    for _, x in ipairs(rest) do order[#order + 1] = x end
+    local FLOAT_ORDER = { 1, 2, 3, 4, 5, 6, 7, 8 }
+    local WORD_ORDER  = { 6, 7, 8, 1, 2, 3, 4, 5 }
     local bank = {}
-    for j, x in ipairs(order) do
+    for _, x in ipairs(order) do
       local busy = {}
       for y in pairs(conflicts[x] or {}) do if home[y] then busy[home[y]] = true end end
-      local r
-      if args and j <= #args then
-        if j <= vm.NREGS then r = j end
-      else
-        -- The operand stack grows from t0. Multi-use subexpressions can
-        -- stay above its maximum depth over their entire lifetime.
-        if not entry[x] then
-          for k = vm.NTEMPS, (pressure[x] or 0) + 1, -1 do
-            if not busy[vm.NREGS + k] then r = vm.NREGS + k; break end
-          end
-        end
-        if not r then
-          for k = 1, vm.NREGS do
-            if not busy[k] and not (entry[x] and incoming[k]) then r = k; break end
-          end
+      local r = pinned[x]
+      if not r then
+        local pref = is_float[x] and FLOAT_ORDER or WORD_ORDER
+        for _, k in ipairs(pref) do
+          if not busy[k] and not (entry[x] and incoming[k]) then r = k; break end
         end
       end
       if r then
@@ -321,6 +370,7 @@ local function lower(body, slot, exit_live, params)
       local op, f, start = st[1], forms[i], #code + 1
       local kept, n = {}, 0
       for j, k in pairs(keep) do if k == i then kept[forms[j].dst] = true; n = n + 1 end end
+      if n > 0 then kept_read[st] = kept end
       local inputs
       if st.inputs then
         inputs = {}
@@ -351,13 +401,12 @@ local function lower(body, slot, exit_live, params)
           if y == x and not taken[q] then taken[q] = true; perm[m + 2] = q; moved = moved or q ~= m; break end
         end
       end
-      if moved then put(unpack(perm)) end
+      if moved then put(table.unpack(perm)) end
 
       local ins
       if op == "if" then put(op, schedule(st[3], outside + #stack), schedule(st[4], outside + #stack)).after = st.after
       elseif op == "loop" or op == "block" then
         local loop = put(op, schedule(st[2], outside + #stack))
-        if op == "loop" then blocks[loop] = st end
         loop.live, loop.after = st.live, st.after
       elseif op == "break" or op == "cont" then put(op, st[2] or 0).live = st.live
       elseif op == "bump" then put(op, st[2], st[3])
@@ -366,13 +415,16 @@ local function lower(body, slot, exit_live, params)
       elseif op == "promote" then ins = st[4] ~= nil and put(op, st[4]) or put("promotev")
       elseif op == "kget" then ins = put(op, st[3])
       elseif op == "ffi" then ins = put(op, st[3], st[4])
-      elseif op == "cload" then ins = put(op, st[3], st[5])
-      elseif op == "cstore" then put(op, st[2], st[4])
+      elseif op == "alloc" or op == "ralloc" then ins = put(op, st[4] or 0)
+      elseif op == "addr" or op == "smark" then ins = put(op)
+      elseif op == "sreset" then put(op)
+      elseif op == "rload" then ins = put(op, st[3])
+      elseif op == "rstore" then put(op, st[2])
       elseif op == "cstr" then ins = put(op, st[3])
       elseif op == "fref" then put("push", st[3]).symbol = true
-      elseif op == "call" then put(op, st[3]).symbol = true
+      elseif op == "call" then ins = put(op, st[3]); ins.symbol = true; ins.dest = st.dest; ins = nil
       elseif op == "calli" then put(op, #st[4])          -- its argument count
-      elseif op == "tail" then put(op, st[2]).symbol = true
+      elseif op == "tail" then local ti = put(op, st[2]); ti.symbol = true; ti.dest = st.dest
       elseif op == "taili" then put(op, #st[3])          -- its argument count
       elseif op ~= "const" and op ~= "mov" then ins = put(op) end
       -- An operation whose result goes into a variable writes it there (`to`).
@@ -383,18 +435,8 @@ local function lower(body, slot, exit_live, params)
         else put("pop", slot(f.dst)) end
       end
       if keep[i] then kept_result[st] = true end
-      local depth = outside + #stack
-      -- A branch leaves after popping its condition. A promotion can leave
-      -- before consuming its operand, including a last read of a local.
-      if op == "if" then
-        for x in pairs(lv.arms[st]) do pressure[x] = math.max(pressure[x] or 0, depth) end
-      elseif op == "promote" then
-        depth = depth + #layout - (keep[i] and 1 or 0)
-        for _, x in ipairs(f.ops) do pressure[x] = math.max(pressure[x] or 0, depth) end
-      end
       for x in pairs(after[st]) do
         if f.dst and f.dst ~= x then interfere(x, f.dst); interfere(f.dst, x) end
-        pressure[x] = math.max(pressure[x] or 0, depth)
       end
       if inputs and code[start] then code[start].inputs = inputs end
     end
@@ -402,7 +444,6 @@ local function lower(body, slot, exit_live, params)
     return code
   end
   local code = schedule(body, 0)
-  for loop, st in pairs(blocks) do loop.bank = allocate(st[2], lv.arms[st]) end
   code.bank = allocate(body, inputs, params)
   return code, inputs
 end

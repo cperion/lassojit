@@ -1,6 +1,6 @@
 # lassojit's memory layer: design
 
-Status: design, not implemented. Ideas taken from QuartzVM (`docs/architecture/GC.md`, `SPEC.md` §10,
+Status: implemented (Immix heap, raw memory, inline-8 records, typed grows, S0/S1 scope stacks, HIR escape proof). Ideas taken from QuartzVM (`docs/architecture/GC.md`, `SPEC.md` §10,
 `vm/rt/gc.qz`, the language's tables and grows), not its code.
 
 Today lassojit has no memory management: every object is `calloc`ed into a list freed at the end of the
@@ -41,18 +41,15 @@ The layout says whether the payload is words to trace (`Val`s) or raw bytes (nev
 
 ### 1.1 Records (tables)
 
-- Header words: `TAG = TABLE`, `SHAPE`, `META`, and what reaches the fields (below).
-- Storage: open (below). A record can gain fields after it is allocated, and objects do not move, so a
-  record cannot grow in place: something is indirect. Two answers:
-  - **A shape plus a sequence**: the record's fields are a `val` grow, at the index the shape gives;
-    adding a field is a `push`, which may move the buffer but never the record. No constant, nothing new:
-    the grow already covers storage, growth and scope allocation. One load more per access, to reach the
-    buffer, which PE forwards within a unit.
-  - **Inline slots and an extension** (QuartzVM: 8 inline slots): saves that load for the first fields,
-    at the price of a constant with nothing to derive it from.
-- `tget`/`tset` promote the shape as today; with the slot a constant, the access is a `load`/`store` at
-  a known place.
-- This replaces "a slot for every symbol of the program" with records of their own size.
+- Header words: `TAG = TABLE`, `SHAPE`, `META`, and `EXT` (the overflow extension `val` grow, or `0`
+  while unused).
+- Storage: **8 inline payload slots plus a `val`-grow extension**. With a 16-byte physical header and
+  32-byte HIR header, 8 inline slots (`112 B`) is the largest power-of-two slot count that fits a
+  whole record inside a single 128-byte Immix line.
+- `tget`/`tset` promote the shape as today; with `slot = kget slots shape sym` constant, PE folds
+  `slot < 8` completely: slots `0..7` compile to a single `field` load/store with zero indirection,
+  and slots `>= 8` index `EXT` at `slot - 8` (growing `EXT` on demand via the existing `grow` library).
+- This replaces "a slot for every symbol of the program" with one-line records that grow without moving.
 
 ### 1.2 Sequences (grows)
 
@@ -71,7 +68,9 @@ The layout says whether the payload is words to trace (`Val`s) or raw bytes (nev
     allocates a bigger one and copies.
 - Strings are `u8` grows with the `string` metatable; C strings (`cstr`) become their buffers, with a
   zero byte past `LEN`.
-- Arrays (`anew aget aset alen`) become `val` grows; the language keeps both spellings or keeps grows only.
+- Arrays (`anew aget aset alen`) expand to `grow` operations: `anew n` starts as a length-`n` `i32`
+  grow (since all elements start as `INT 0`) and widens to `val` on any non-INT store, so integer-only
+  arrays (`sieve`, `sort`, `queens`) stay packed `int32_t[]` with proven `INT` loads and no type checks.
 
 ### 1.3 Word memory and raw memory
 
@@ -103,7 +102,7 @@ owns. Four primitives, one meaning each:
 - What `rload` gives is of the kind its C type says: an `f64` element is a FLOAT, with no test.
 - An address from `addr` stays valid while its object is reachable (the collector does not move
   objects); C must not keep it past the call it was given to.
-- In the reference, a raw object is an object holding an FFI byte buffer; `rload`/`rstore` go through the
+- In the reference, a raw object is an object holding a GC-managed byte buffer (`native().raw_alloc`); `rload`/`rstore` go through the
   runtime's typed access, and `addr` is the buffer's address.
 
 A grow's buffer is a raw object for the scalar kinds, and a word object for `val`.
@@ -128,23 +127,27 @@ In `native/rt.c`, one heap per run.
 
 All precise:
 
-- the data stack, from its base to `M`: every word with `PTR_TAG` is a root;
+- the frame stack, from `mbase` to `fp + extent` (`fp` is the fixed base of the current frame, and
+  `extent` covers the current frame's locals plus any spilled temporaries): every word with `PTR_TAG`
+  is a root;
 - the registers live at the safepoint (§2.2);
-- the backend's PC-relative scratch cells, which may hold pointers;
 - the live parts of the scope stacks (§3).
 
-Saved return IPs in frames and shape numbers in objects are tagged integers, not pointers.
+Residual temporaries (`tmp<n>`) spill into frame slots `fp[max_frame + k]` rather than a global
+scratch pool, so the global pool holds immutable literals only and needs no GC scanning. Saved return
+IPs in frames and shape numbers in objects are tagged integers, not pointers.
 
 ### 2.2 Safepoint and the live-register mask
 
-Only allocation collects, and allocation is a call of the runtime from a stencil (`alloc`). At that
-call, only some of `r0 .. r7` and `t0 .. t2` are live; a dead register may hold a stale pointer into
-memory swept since, so the registers cannot all be roots.
+Only allocation collects, and allocation is a stencil (`alloc` / `ralloc`). On the fast bump-pointer
+path (`cur + bytes <= limit`) it does not spill registers or call C. Only when a hole runs out does the
+slow path save `r0 .. r7` and `t0 .. t2` into `State` and pass `(fp, extent, mask)` to the runtime,
+which scans `mbase .. fp + extent - 1` and the word registers named by the 11-bit `mask` (`f0 .. f7`
+never hold pointers).
 
-PE knows, at every statement it emits, which locations hold values still needed. The `alloc` statement
-records the registers live across it (like `inputs`, an annotation); the backend passes it as an
-immediate, the stencil saves the registers into the state, and the collector scans those named by the
-mask.
+Because both single-block LBBV and SCC fusion emit `alloc` through the single `fusion.walk` PE pass
+(`pe.lua`), `pe.lua` computes the 11-bit `mask` directly from `S.holder[r]` and `needed(S, id)` right
+when it emits `alloc`. The backend supplies `extent` (`max_frame + used_temps`) as an immediate.
 
 ### 2.3 Write barriers
 
@@ -183,15 +186,13 @@ Goose-style destination-passing regions, as in QuartzVM.
 
 ## 5. Order of work
 
-1. The object model and the Immix heap in `rt.c`, with the live-register mask at `alloc`.
-2. Raw memory (§1.3): `ralloc`, `rload`, `rstore`, `addr`, replacing `cload`/`cstore`. Records with
-   inline slots and an extension; sequences (grows) with element kinds; strings as `u8` grows.
-3. The scope stacks: their primitives, the destination in contexts, the proof.
+1. Frame-slot spills (`fp[max_frame + k]`), the Immix heap in `native/rt.c`, and `alloc` safepoints
+   (`extent`, 11-bit `mask`) with audit/stress GC tests.
+2. Raw memory (§1.3): `ralloc`, `rload`, `rstore`, `addr`, replacing `cload`/`cstore`. Inline-8
+   records with `val`-grow extension; typed grows (`u8`, `i32`, `f64`, `val`, `empty`); `anew` as
+   `i32` grow; strings as `u8` grows.
+3. The scope stacks (`S0`, `S1`): their primitives, the destination in contexts, the escape proof.
 
 ## Open questions
 
-- How a record stores its fields (§1.1): a shape plus a sequence, or inline slots and an extension.
-- Whether arrays stay as a spelling of `val` grows.
-- Where exactly the live-register mask is computed: in the PE that emits register code (the projection
-  through `INTERP`), since that is where registers are decided.
-- The heap limit's growth policy.
+- The heap limit's growth policy (e.g. 2× surviving bytes with a minimum floor of 1–2 MiB).

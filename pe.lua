@@ -28,8 +28,8 @@ local pe = {}
 -- Values and their locations
 ---------------------------------------------------------------------------------------------------------
 function pe.new_state(static)
-  return { static = static, stack_base = 0, out = {},
-           scope = { next_id = 0, next_object = 0, defs = {}, sizes = {} },
+  return { static = static, out = {},
+           scope = { next_id = 0, next_object = 0, defs = {}, sizes = {}, regions = {} },
            env = {}, ops = {}, learned = {}, heap = {}, places = {}, holder = {}, locations = {}, green = {} }
 end
 
@@ -67,11 +67,11 @@ local function new_value(S, loc)
   if loc then hold(S, loc, id) end
   return id
 end
-function pe.new_object(S, size)
+function pe.new_object(S, size, region)
   local scope = S.scope
   scope.next_object = scope.next_object + 1
   local id = "O" .. scope.next_object
-  scope.sizes[id], S.heap[id] = size, { words = {} }
+  scope.sizes[id], scope.regions[id], S.heap[id] = size, region or 0, { words = {} }
   return id
 end
 
@@ -103,7 +103,22 @@ local function needed(S, id, skip)
   for k, v in pairs(S.env) do
     if not (skip and skip[k]) and uses(v) then return true end
   end
+  if S.escaping then
+    for _, words in ipairs(S.escaping) do
+      for _, w in pairs(words) do if uses(w) then return true end end
+    end
+  end
   return false
+end
+-- 11-bit live word-register mask (bits 0..7 = r0..r7, bits 8..10 = t0..t2) for GC at `alloc`.
+local function live_reg_mask(S, skip)
+  local mask, bitval = 0, 1
+  for _, r in ipairs(vm.ALL_REGS) do
+    local id = S.holder[r]
+    if id and needed(S, id, skip) then mask = mask + bitval end
+    bitval = bitval * 2
+  end
+  return mask
 end
 -- Can `loc` be overwritten without losing a value?
 local function free(S, loc, skip)
@@ -245,7 +260,7 @@ local function fits(S, p, a, b)
   return l >= INT_MIN and h <= INT_MAX
 end
 
-local KINDS = { hir.INT, hir.ARRAY, hir.TABLE, hir.FLOAT }
+local KINDS = { hir.INT, hir.ARRAY, hir.TABLE, hir.FLOAT, hir.RAW }
 local function kind_of(S, v)
   local t = tag_of(S, v)
   if t then return { tag = t } end
@@ -321,9 +336,12 @@ escape = function(S, v)
   local o = assert(S.heap[v.base], "a frame or stack address escapes")
   if o.real then return operand(S, o.real) end
   local t, words = hir.temp(), o.words
-  S.out[#S.out + 1] = { "alloc", t, S.scope.sizes[v.base] }
+  local region = S.scope.regions[v.base] or 0
+  S.out[#S.out + 1] = { "alloc", t, S.scope.sizes[v.base], region, mask = region == 0 and live_reg_mask(S) or nil }
   local ptr = { id = new_value(S, t) }
   o.real, o.words = ptr, nil
+  S.escaping = S.escaping or {}
+  S.escaping[#S.escaping + 1] = words
   for _, off in ipairs(util.sorted_keys(words)) do
     local x = refine(S, words[off])
     if x.const ~= 0 then
@@ -333,6 +351,7 @@ escape = function(S, v)
     remember(S, ptr.id, off, resolve(S, x))
     if off == TAG and x.const then set_tag(S, ptr, x.const) end
   end
+  S.escaping[#S.escaping] = nil
   return t
 end
 pe.operand, pe.emit = operand, emit
@@ -366,9 +385,10 @@ function partial.write(S, s, v)
   if v.compute then
     local skip = { [s] = true }
     for _, e in ipairs(S.consumed or {}) do skip[slot_of(S, e)] = true end   -- operands consumed here
-    local h = vm.home(S.home, v.kind) or s
+    local h = vm.home(s, v.kind)
     local st = v.compute(h); annotate(S, st)     -- the operands are read before `h` is overwritten
     clobber(S, h, skip, st)
+    if (st[1] == "alloc" or st[1] == "ralloc") and (st[4] or 0) == 0 then st.mask = live_reg_mask(S, skip) end
     S.out[#S.out + 1] = st
     -- an operation PE only knew of is now computed: its value is the one PE knew of
     local id = v.id or new_value(S)
@@ -376,9 +396,15 @@ function partial.write(S, s, v)
     local value = { id = id }
     if v.kind then set_tag(S, value, v.kind) end
     if v.at then remember(S, v.at[1], v.at[2], value) end
+    if v.distinct_raw then
+      for _, other_id in ipairs(v.distinct_raw) do
+        S.learned[operation(S, "bin", "eq", value, { id = other_id })] = 0
+      end
+    end
     v = value
   end
   S.env[s] = v
+  S.green[s] = S.copy_green and true or nil
 end
 function partial.tag(S, v)
   if v.base then return refine(S, S.heap[v.base].words[TAG] or { const = 0 }) end
@@ -431,10 +457,16 @@ function partial.kget(S, name, i, j)
   return { const = j and row[j.const] or row }
 end
 -- An allocation of known size is an object PE follows; it only exists in memory if it escapes.
-function partial.alloc(S, n)
-  if n.const ~= nil and not S.static then return { base = pe.new_object(S, n.const), offset = 0 } end
+local function concrete_region(S, region)
+  if S.static then return region or 0 end
+  local d = S.env.dest and refine(S, S.env.dest).const or 0
+  return hir.resolve_dest(d, region or 0)
+end
+function partial.alloc(S, n, region)
+  local r = concrete_region(S, region)
+  if n.const ~= nil and not S.static then return { base = pe.new_object(S, n.const, r), offset = 0 } end
   local x = operand(S, n)
-  return result(function(h) return { "alloc", h, x } end)
+  return result(function(h) return { "alloc", h, x, r } end)
 end
 -- A word at a known offset, or at an index PE has a value for, is a place, whatever the base.
 -- A place can retain its identity and proofs after its last physical copy
@@ -452,15 +484,24 @@ function partial.load(S, o, i, op)
   end
   o = pointer(S, o)
   local off = i.const or "@" .. i.id
-  local words = S.places[o.id]
+  local words = o.id and S.places[o.id]
   local v = words and words[off]
   if v then
     v = refine(S, v)
     if v.const ~= nil or where(S, v.id) then return v end
   end
   local x, y = operand(S, o), operand(S, i)
+  local to = tag_of(S, o)
+  local k = (i.const == SHAPE
+             or (i.const == LEN and to ~= hir.TABLE)
+             or (i.const == hir.GROW_CAP and to == hir.GROW)) and INT or nil
+  if not k and i.const == hir.GROW_BUF and to == hir.GROW and o.id then
+    local gk = S.places[o.id] and S.places[o.id][hir.KIND]
+    gk = gk and refine(S, gk).const
+    if gk == hir.G_U8 or gk == hir.G_I32 or gk == hir.G_F64 then k = hir.RAW end
+  end
   return result(function(h) return { op or "load", h, x, y } end, {
-    id = v and v.id, kind = (i.const == SHAPE or i.const == LEN) and INT or nil, at = { o.id, off } })
+    id = v and v.id, kind = k, at = o.id and { o.id, off } or nil })
 end
 -- Where nothing is promoted, a promotion is the load.
 -- Promoting a value: at run time, the value itself (lbbv.lua has made it known); compiled ahead of
@@ -471,11 +512,10 @@ function partial.promote(S, o, i)
   local x = operand(S, o)
   return result(function(h) return { "promote", h, x } end, { kind = tag_of(S, o) })
 end
--- A variable made green: its cell, from now on (context.lua carries it across boundaries).
+-- A variable made green: its register or frame cell, from now on (context.lua carries it across boundaries).
 function partial.green(S, s)
   if S.static then return end
-  local name = slot_of(S, s)
-  if cell_of(name) == "S" then S.green[name] = true end
+  S.green[slot_of(S, s)] = true
 end
 -- An incremental step either executes the statement or requests its missing
 -- input. A promoted word uses ordinary load forwarding, including virtual words.
@@ -484,7 +524,10 @@ function pe.step(S, st, input)
     local x, off = partial.read(S, st[3]), st[4]
     if input ~= nil then
       if off == nil then S.learned[x.id] = input
-      elseif x.base then S.heap[x.base].words[x.offset + off] = { const = input }
+      elseif x.base then
+        local o = S.heap[x.base]
+        if o then o.words[x.offset + off] = { const = input }
+        else S.env[cell(x.base, x.offset + off)] = { const = input } end
       else remember(S, x.id, off, { const = input }) end
     else
       local v = off ~= nil and partial.load(S, x, { const = off }) or x
@@ -501,11 +544,27 @@ end
 -- A store through a pointer PE did not allocate is written through. Another such pointer may be the
 -- same object, and two offsets that are not both numbers may be the same word: what PE knows of such
 -- words no longer holds. An index known not to be negative is not a header word.
+local function is_raw_key(k) return type(k) == "string" and k:sub(1, 2) == "r:" end
+local function clear_raw_places(S)
+  for _, words in pairs(S.places) do
+    for k in pairs(words) do if is_raw_key(k) then words[k] = nil end end
+  end
+end
 local function disjoint(S, a, b)
+  if is_raw_key(a) or is_raw_key(b) then return is_raw_key(a) ~= is_raw_key(b) end
   if type(a) ~= "number" then a, b = b, a end
   if type(a) ~= "number" then return false end
   if type(b) == "number" then return a ~= b end
   return a < 0 and fact(S, "bin", "le", { const = 0 }, { id = tonumber(b:sub(2)) }) == 1
+end
+local function raw_disjoint(off1, sz1, k)
+  if not is_raw_key(k) then return true end
+  if type(off1) ~= "number" then return false end
+  local t2, rest = k:match("^r:([^:]+):(.+)$")
+  local off2 = tonumber(rest)
+  if not off2 then return false end
+  local sz2 = hir.ctype(t2).size
+  return off1 + sz1 <= off2 or off2 + sz2 <= off1
 end
 function partial.store(S, o, i, v)
   if o.base and i.const ~= nil then
@@ -521,8 +580,10 @@ function partial.store(S, o, i, v)
   for _, words in pairs(S.places) do
     for k in pairs(words) do if not disjoint(S, off, k) then words[k] = nil end end
   end
-  remember(S, o.id, off, resolve(S, v))
-  if off == TAG then set_tag(S, o, v.const) end
+  if o.id then
+    remember(S, o.id, off, resolve(S, v))
+    if off == TAG then set_tag(S, o, v.const) end
+  end
 end
 function partial.fref(_, name) return result(function(h) return { "fref", h, name } end) end
 -- C is residual: it acts on the world, and keeps its place among the rest. What a C call or a load
@@ -539,14 +600,79 @@ function partial.ffi(S, name, sig, args)
   local _, r = hir.signature(sig)
   local ops = {}
   for i, v in ipairs(args) do ops[i] = operand(S, v) end
-  return result(function(h) return { "ffi", h, name, sig, unpack(ops) } end, { kind = c_kind(r) })
+  clear_raw_places(S)
+  return result(function(h) return { "ffi", h, name, sig, table.unpack(ops) } end, { kind = c_kind(r) })
 end
-function partial.cload(S, t, p, off)
-  local x = operand(S, p)
-  return result(function(h) return { "cload", h, t, x, off } end, { kind = c_kind(t) })
+function partial.ralloc(S, n, region)
+  local x, r = operand(S, n), concrete_region(S, region)
+  local prev
+  if not S.static then
+    prev = {}
+    for id, words in pairs(S.places) do
+      for k in pairs(words) do if is_raw_key(k) then prev[#prev + 1] = id; break end end
+    end
+  end
+  return result(function(h) return { "ralloc", h, x, r } end, { kind = hir.RAW, distinct_raw = prev })
 end
-function partial.cstore(S, t, p, off, v)
-  emit(S, { "cstore", t, operand(S, p), off, operand(S, v) })
+function partial.rload(S, t, base, off)
+  base, off = resolve(S, base), refine(S, off)
+  local raw_id = (not S.static and base.id and tag_of(S, base) == hir.RAW) and base.id or nil
+  local rkey
+  if raw_id and (off.const ~= nil or off.id) then
+    rkey = "r:" .. t .. ":" .. (off.const ~= nil and off.const or ("@" .. off.id))
+    local words = S.places[raw_id]
+    local v = words and words[rkey]
+    if v then
+      v = refine(S, v)
+      if v.const ~= nil or where(S, v.id) then return v end
+    end
+  end
+  local x, y = operand(S, base), operand(S, off)
+  local prev = raw_id and rkey and S.places[raw_id] and S.places[raw_id][rkey]
+  return result(function(h) return { "rload", h, t, x, y } end, {
+    id = prev and prev.id, kind = c_kind(t), at = raw_id and rkey and { raw_id, rkey } or nil })
+end
+function partial.rstore(S, t, base, off, v)
+  base, off = resolve(S, base), refine(S, off)
+  emit(S, { "rstore", t, operand(S, base), operand(S, off), operand(S, v) })
+  if S.static then return end
+  if base.id and tag_of(S, base) == hir.RAW then
+    local sz = hir.ctype(t).size
+    local off_c = off.const
+    for id, words in pairs(S.places) do
+      if id == base.id or (fact(S, "bin", "eq", base, { id = id }) ~= 0 and fact(S, "bin", "eq", { id = id }, base) ~= 0) then
+        for k in pairs(words) do if not raw_disjoint(off_c, sz, k) then words[k] = nil end end
+      end
+    end
+    if off_c ~= nil or off.id then
+      local rv = refine(S, v)
+      local exact = (t == "i32" and tag_of(S, rv) == INT)
+                 or (t == "f64" and tag_of(S, rv) == FLOAT)
+                 or (t == "u8" and alu.kind(rv.const) == "int" and rv.const >= 0 and rv.const <= 255)
+      if exact then
+        local rkey = "r:" .. t .. ":" .. (off_c ~= nil and off_c or ("@" .. off.id))
+        remember(S, base.id, rkey, resolve(S, rv))
+      end
+    end
+  else
+    clear_raw_places(S)
+  end
+end
+function partial.addr(S, x)
+  local y = operand(S, x)
+  return result(function(h) return { "addr", h, y } end)
+end
+function partial.smark(S, sidx)
+  if S.static then return result(function(h) return { "smark", h } end) end
+  local d = S.env.dest and refine(S, S.env.dest).const or 0
+  local idx = sidx ~= nil and sidx or (d == 1 and 1 or 0)
+  return result(function(h) return { "smark", h, idx } end)
+end
+function partial.sreset(S, mark, sidx)
+  if S.static then emit(S, { "sreset", operand(S, mark) }); return end
+  local d = S.env.dest and refine(S, S.env.dest).const or 0
+  local idx = sidx ~= nil and sidx or (d == 1 and 1 or 0)
+  emit(S, { "sreset", operand(S, mark), idx })
 end
 -- a C string's address is only known where the program runs: the backend asks the runtime for it
 function partial.cstr(_, text) return result(function(h) return { "cstr", h, text } end, { kind = INT }) end
@@ -562,19 +688,24 @@ local function binding(S)
 end
 -- Run one data statement.
 function pe.data(S, st)
-  S.consumed, S.home = st.ends, st.home
-  hir.MEANING[st[1]](binding(S), st)
-  S.consumed, S.home = nil, nil
+  local op = st[1]
+  local copy_green = false
+  if op == "mov" and not alu.is(st[3]) then
+    copy_green = S.green[slot_of(S, st[3])] == true
+  elseif op == "load" and type(st[3]) == "string" and S.env[st[3]] and S.env[st[3]].base == "fp" and type(st[4]) == "number" then
+    copy_green = S.green[cell("fp", S.env[st[3]].offset + st[4])] == true
+  elseif op == "store" and type(st[2]) == "string" and S.env[st[2]] and S.env[st[2]].base == "fp" and type(st[3]) == "number" then
+    local dst_cell = cell("fp", S.env[st[2]].offset + st[3])
+    S.green[dst_cell] = (not alu.is(st[4]) and S.green[slot_of(S, st[4])]) and true or nil
+  end
+  S.consumed, S.copy_green = st.ends, copy_green
+  hir.MEANING[op](binding(S), st)
+  S.consumed, S.copy_green = nil, nil
 end
 
--- Know again the operand kinds a residual statement recorded. "@j" is the j-th value from the top of
--- the operand stack; a key may also be a place { pointer variable, offset } (a local, vm.lua).
+-- Know again the operand kinds a residual statement recorded.
 function pe.bind_inputs(S, inputs)
-  for s, kind in pairs(inputs) do
-    local j = type(s) == "string" and tonumber(s:match("^@(%d+)$"))
-    if j then local sp = S.env.M; s = cell(sp.base, sp.offset - j) end
-    teach(S, partial.read(S, s), kind)
-  end
+  for s, kind in pairs(inputs) do teach(S, partial.read(S, s), kind) end
 end
 
 ---------------------------------------------------------------------------------------------------------
@@ -598,7 +729,7 @@ function pe.materialize(S, moves)
     local ready
     for q, p in ipairs(pend) do if not waiting(p[1]) then ready = q; break end end
     if ready then
-      local dst, v = unpack(table.remove(pend, ready))
+      local dst, v = table.unpack(table.remove(pend, ready))
       if v.const ~= nil then
         S.out[#S.out + 1] = { "const", dst, v.const }
         S.learned[new_value(S, dst)] = v.const
@@ -633,7 +764,7 @@ function pe.fork(S)
   return { scope = S.scope, env = copy(S.env), ops = copy(S.ops), learned = copy(S.learned),
            heap = heap, places = copy_rows(S.places), holder = copy(S.holder), locations = copy_rows(S.locations),
            green = copy(S.green),
-           out = {}, stack_base = S.stack_base, static = S.static }
+           out = {}, static = S.static }
 end
 local function same(a, b)
   return (a.const ~= nil and a.const == b.const) or (a.id ~= nil and a.id == b.id)
@@ -770,24 +901,24 @@ local function join(S, paths, live)
 end
 
 local run
-local function branch(S, st, loops, exits)
+local function branch(S, st, loops)
   local c = partial.read(S, st[2])
   if c.const ~= nil or c.base then
-    return run(S, (c.base or alu.truth(c.const)) and st[3] or st[4], loops, exits)
+    return run(S, (c.base or alu.truth(c.const)) and st[3] or st[4], loops)
   end
   local cond, kind = operand(S, c), kind_of(S, c)
   local arms, paths = {}, {}
   for i = 3, 4 do
     local arm = pe.fork(S)
     pe.learn(arm, c, i == 3)
-    if not run(arm, st[i], loops, exits) then paths[#paths + 1] = arm end
+    if not run(arm, st[i], loops) then paths[#paths + 1] = arm end
     arms[i] = arm.out
   end
   emit(S, { "if", cond, arms[3], arms[4], after = st.after, inputs = kind and { [cond] = kind } })
   return join(S, paths, st.after)
 end
 
-local function structured(S, st, loops, exits)
+local function structured(S, st, loops)
   local loop = st[1] == "loop"
   local assigned = hir.assigned(st[2])
   local names = util.sorted_keys(assigned)
@@ -802,7 +933,7 @@ local function structured(S, st, loops, exits)
   end
   local body = pe.fork(S)
   loops[#loops + 1] = L
-  if not run(body, st[2], loops, exits) then
+  if not run(body, st[2], loops) then
     if loop then put(body, L.head) else L.paths[#L.paths + 1] = body end
   end
   loops[#loops] = nil
@@ -813,15 +944,15 @@ local function structured(S, st, loops, exits)
 end
 
 -- True means there is no fallthrough from this list.
-run = function(S, list, loops, exits)
+run = function(S, list, loops)
   for _, st in ipairs(list) do
     local op = st[1]
     if st.inputs then pe.bind_inputs(S, st.inputs) end
     if hir.MEANING[op] then pe.data(S, st)
     elseif op == "if" then
-      if branch(S, st, loops, exits) then return true end
+      if branch(S, st, loops) then return true end
     elseif op == "loop" or op == "block" then
-      if structured(S, st, loops, exits) then return true end
+      if structured(S, st, loops) then return true end
     elseif op == "break" or op == "cont" then
       local L = loops[#loops - (st[2] or 0)]
       local transfer = { op, st[2] or 0, live = st.live }
@@ -834,22 +965,17 @@ run = function(S, list, loops, exits)
         L.paths[#L.paths + 1] = S
       end
       return true
-    elseif op == "exit" then
-      local moves, value = exits.leave(S, st[2], st[3] and partial.read(S, st[3]))
-      for _, m in ipairs(moves) do S.out[#S.out + 1] = m end
-      emit(S, { "exit", st[2], value })
-      return true
     elseif op == "halt" or op == "ret" then emit(S, { op, operand(S, partial.read(S, st[2])) }); return true
     elseif op == "call" or op == "calli" then
       local a = {}
       for i, x in ipairs(st[4]) do a[i] = operand(S, partial.read(S, x)) end
       local f = op == "calli" and operand(S, partial.read(S, st[3])) or st[3]
       S.places = {}  -- the callee may store anywhere
-      partial.write(S, st[2], result(function(h) return { op, h, f, a } end))
+      partial.write(S, st[2], result(function(h) return { op, h, f, a, dest = st.dest } end))
     elseif op == "tail" then
       local a = {}
       for i, x in ipairs(st[3]) do a[i] = operand(S, partial.read(S, x)) end
-      emit(S, { "tail", st[2], a })
+      emit(S, { "tail", st[2], a, dest = st.dest })
       return true
     elseif op == "taili" then
       local a = {}
@@ -862,8 +988,8 @@ run = function(S, list, loops, exits)
 end
 
 -- PE a structured list under state S. Returns the residual list.
-function pe.unit(S, list, exits)
-  run(S, list, {}, exits)
+function pe.unit(S, list)
+  run(S, list, {})
   return S.out
 end
 

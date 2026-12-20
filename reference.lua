@@ -50,8 +50,24 @@ function reference.call(prog, name, args)
         for j, x in ipairs(args) do values[j] = c_in(types[j], x) end
         return c_out(result, native().ccall(assert(native().symbol(name), "no C function " .. name), types, result, values))
       end,
-      cload = function(t, p, off) return c_out(t, native().cload(t, integer(p) + off)) end,
-      cstore = function(t, p, off, v) native().cstore(t, integer(p) + off, c_in(t, v)) end,
+      ralloc = function(n)
+        assert(alu.kind(n) == "int" and n >= 0, "negative or non-integer raw allocation")
+        return { [hir.TAG] = hir.RAW, [hir.LEN] = n, _raw = native().raw_alloc(n) }
+      end,
+      rload = function(t, base, off)
+        local p = type(base) == "table" and base._raw and native().raw_addr(base._raw) or integer(base)
+        return c_out(t, native().cload(t, p + off))
+      end,
+      rstore = function(t, base, off, v)
+        local p = type(base) == "table" and base._raw and native().raw_addr(base._raw) or integer(base)
+        native().cstore(t, p + off, c_in(t, v))
+      end,
+      addr = function(x)
+        local p = type(x) == "table" and x._raw and native().raw_addr(x._raw) or integer(x)
+        return alu.int(p)
+      end,
+      smark = function() return 0 end,
+      sreset = function() end,
       cstr = function(text) return alu.int(native().cstr(text)) end,
     }
     h.prim = function(p, a, b) return hir.PRIM[p](a, b) end

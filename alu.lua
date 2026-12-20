@@ -19,27 +19,20 @@
 -- An INT is a plain Lua number (integral, within signed 32 bits); a FLOAT is an interned
 -- `{ float = x }`. Equal numbers are the same Lua value, so `==` on them is identity, and 0.0, -0.0
 -- and each NaN are different constants.
-local ffi = require "ffi"
 local alu = {}
 
 -- The image and the intern pool both use little-endian IEEE double bytes.
-local buf = ffi.new("double[1]")
-local le = ffi.abi("le")
-function alu.pack(x)
-  buf[0] = x
-  local s = ffi.string(buf, 8)
-  return le and s or s:reverse()
-end
+function alu.pack(x) return string.pack("<d", x) end
 function alu.unpack(s)
   assert(#s == 8, "truncated double")
-  ffi.copy(buf, le and s or s:reverse(), 8)
-  return buf[0]
+  return (string.unpack("<d", s))
 end
 
 local floats = {}                                -- interned, by the double's bytes
 
 -- The FLOAT x.
 function alu.float(x)
+  if math.type(x) == "integer" then x = x + 0.0 end
   local key = alu.pack(x)
   local f = floats[key]
   if not f then f = { float = x }; floats[key] = f end
@@ -48,17 +41,14 @@ end
 
 -- The number an integer is: an INT if it is one, else the nearest FLOAT.
 local function number(i)
-  if i == 0 then return 0 end                     -- integer multiplication can produce -0 on LuaJIT
-  if i >= -0x80000000 and i <= 0x7fffffff then return i end
-  return alu.float(i)
+  if i == 0 then return 0 end
+  if i >= -0x80000000 and i <= 0x7fffffff then return math.tointeger(i) end
+  return alu.float(i + 0.0)
 end
 
--- Like math.tointeger for numbers: return an integral Lua number in signed 64-bit range,
--- or nil. The upper bound is exclusive: 2^63 - 1 rounds to 2^63 as a double.
+-- Return an integral Lua integer in signed 64-bit range, or nil.
 function alu.integer(n)
-  if type(n) == "number" and n >= -2^63 and n < 2^63 and n == math.floor(n) then
-    return n == 0 and 0 or n
-  end
+  if type(n) == "number" then return math.tointeger(n) end
 end
 
 function alu.int(n) return number(alu.integer(n) or error("not an integer: " .. tostring(n))) end
@@ -85,7 +75,7 @@ end
 
 -- Exact text of a number, by kind: "12", "0x1.8p+1"; and back.
 function alu.lit(v)
-  if type(v) ~= "table" then return ("%d"):format(v) end
+  if type(v) ~= "table" then return ("%d"):format(math.tointeger(v)) end
   local x = v.float
   if x ~= x then return "nan" elseif x == math.huge then return "inf" elseif x == -math.huge then return "-inf" end
   return ("%a"):format(x)

@@ -4,37 +4,38 @@ A small, complete implementation of [`docs/JIT.md`](docs/JIT.md): one
 partial evaluator, lazy basic block versioning over the interpreter's blocks, fusion of version cycles,
 and copy-and-patch native code.
 
-Linux x86-64, Clang (for `preserve_none`), objdump, LuaJIT 2.1 with `string.buffer`
-(and its development files, with pkg-config, for the executable).
+Linux x86-64, Clang (for `preserve_none`), objdump, and PUC Lua 5.4 or 5.5
+(with its development headers and `pkg-config`).
 
 ```sh
-luajit lassojit.lua                         # every example, fusion off and on, checked against the reference
-luajit lassojit.lua fib sum                 # only these examples
-luajit lassojit.lua fib --dump              # also print each native unit: stencils, offsets and operands
-luajit lassojit.lua compile fib fib.img     # write an example's image
-luajit lassojit.lua run fib.img 0 30 0      # run an image: main(n, f, k)
-luajit lassojit.lua lisp lisp/queens.lisp 8 # run a lassolisp program, checked against the reference
-luajit lassojit.lua lisp lisp/hello.lisp 5 --run   # run it once, compiled: for programs with output
-luajit test.lua                             # regression tests against the reference
-luajit bench/run.lua [program ...]          # the benchmarks of § Results, against LuaJIT
+lua lassojit.lua                            # every example, fusion off and on, checked against the reference
+lua lassojit.lua fib sum                    # only these examples
+lua lassojit.lua fib --dump                 # also print each native unit: stencils, offsets and operands
+lua lassojit.lua compile fib fib.img        # write an example's image
+lua lassojit.lua run fib.img 0 30 0         # run an image: main(n, f, k)
+lua lassojit.lua lisp lisp/queens.lisp 8    # run a lassolisp program, checked against the reference
+lua lassojit.lua lisp lisp/hello.lisp 5 --run   # run it once, compiled: for programs with output
+lua test.lua                                # regression tests against the reference
+lua bench/run.lua [program ...]             # the benchmarks of § Results, against LuaJIT
 make -j                                     # build the native backend, the bundle and the executable
 ```
 
 The first run builds the native backend with your Clang (`native/build.lua`) into `build/`, and
-rebuilds it only when its sources change. `CC` and `OBJDUMP` choose the tools. The C runtime (`native/rt.c`)
-is a shared library bound through LuaJIT's FFI (`native/api.lua`): there is no Lua C module.
+rebuilds it only when its sources change. `CC`, `OBJDUMP`, and `LUA_PC` choose the tools and Lua
+pkg-config package. The C runtime (`native/rt.c`) and its Lua C binding (`native/lua_rt.c`) are
+compiled together with the stencil data into `rt.so` (loaded by `native/runtime.lua`).
 
 
 ### Two ways to ship
 
 `bundle.lua` (run by `make`) writes lassojit in one piece, two ways. Both take the same commands.
 
-- `build/lassojit.lua` (`luajit bundle.lua [output]`): every module and the C sources in one
-  Lua file. Copy it anywhere with LuaJIT; its first run builds the native backend with the user's Clang
+- `build/lassojit.lua` (`lua bundle.lua [output]`): every module and the C sources in one
+  Lua file. Copy it anywhere with Lua 5.4/5.5; its first run builds the native backend with the user's Clang
   into `~/.cache/lassojit/<hash>/`.
-- `build/lassojit` (`luajit bundle.lua --exe [output]`): an executable. LuaJIT, the native
-  runtime (`native/main.c`, `native/rt.c`) and the stencils are built in; it only needs the LuaJIT
-  shared library.
+- `build/lassojit` (`lua bundle.lua --exe [output]`): an executable. Lua, the native
+  runtime (`native/main.c`, `native/rt.c`, `native/lua_rt.c`) and the stencils are built in; it only needs
+  the Lua shared library.
 
 ```sh
 build/lassojit compile all all.img
@@ -51,17 +52,18 @@ The modules follow the pipeline. Each starts with what it does and the section o
 | `programs.lua` | The example programs, written in HIR. |
 | `lisp.lua` | lassolisp: a small Lisp read and compiled to HIR, closures included (lassolisp's own: an array of code and captured values; HIR only has function references); programs in `lisp/`, its library in `lib/`. |
 | `hir.lua` | The HIR: a minimal set of statements, one meaning per operation, run-time values, shapes. |
-| `expand.lua` | The library: arrays, tables, `+` with its metatable hook and `%` with its guards, written once in HIR over the primitives. |
+| `expand.lua` | The library: inline-8 records, typed grows (`u8`/`i32`/`f64`/`val`), arrays, strings, `+` hook and `%` guards, written once in HIR over the primitives. |
+| `escape.lua` | HIR escape proof over call-graph SCCs: assigns allocations to `T(D)`, `D`, or the Immix heap and inserts `smark`/`sreset` scopes. |
 | `memory.lua` | The names of the memory cells PE tracks (frame stack, fresh object words, places). |
 | `alu.lua` | The guest's numbers: 32-bit ints, doubles, and what each primitive does with them. |
 | `reference.lua` | The concrete binding: a plain interpreter. Every result is checked against it. |
-| `vm.lua` | The registerized VM: block banks, evaluation stack and `INTERP` written in HIR. |
+| `vm.lua` | The hybrid register-stack VM (`fp`, `r0..r7`, `t0..t2`, `f0..f7`) and `INTERP` written in HIR matching the stencil shape. |
 | `pe.lua` | The partial evaluator: values and locations, knowledge, memory, materialization. |
-| `lower.lua` | HIR to LIR: liveness, evaluation order and block register allocation. |
+| `lower.lua` | HIR to LIR: liveness, Sethi–Ullman eval-stack scheduling (`t0..t2`), and loop-depth-weighted register allocation (`r0..r7`). |
 | `image.lua` | Compiling a program into its bytecode image, and loading it back. |
 | `context.lua` | Contexts: entering a block, leaving it at an exit, keys, generalization. |
-| `lbbv.lua` | Versions: PE of `INTERP`'s blocks under contexts, lazy linking, the run loop. |
-| `fusion.lua` | Cycles of versions: the component stack, dispatch on dynamic exits, fused regions. |
+| `lbbv.lua` | Versions: lazy basic block versioning over `INTERP`, lazy linking, the run loop. |
+| `fusion.lua` | Shared `INTERP` walker (`fusion.walk`) and immediate SCC fusion over original `INTERP` HIR. |
 | `native/` | The copy-and-patch backend (below). |
 | `util.lua` | Small table helpers. |
 | `test.lua` | Regression tests: small programs checked against `reference.lua`, types included. |
@@ -121,7 +123,8 @@ checks the kinds of what they are given, which PE folds when it knows them:
 
 - `ffi dst name sig args...` calls a C function: `name` is `"symbol"` or `"library:symbol"` (the
   library is loaded the first time), `sig` its signature, `"f64,i32>f64"`.
-- `cload dst type ptr off` and `cstore type ptr off v` read and write C memory, at a constant offset.
+- `rload dst type base off` and `rstore type base off v` read and write C or raw-object memory, at a byte offset (`cget`/`cput` expand to them).
+- `ralloc dst n` and `addr dst x` allocate an untraced raw byte object and obtain its payload address for C.
 - `cstr dst text` is the address of a C string, which the runtime keeps for as long as the program runs.
 
 C acts on the world: PE keeps each in its place, and never follows C memory, which is not the VM's (C
@@ -183,28 +186,27 @@ operation on 63 edge values independently, and `test.lua` checks both the ALU an
 
 ## Results
 
-Measured on 2026-12-17 on the tree described above, unless a line says otherwise: an AMD Ryzen 7 PRO
-8840HS (8 cores, 16 threads), Linux 7.2.8, LuaJIT 2.1.1785763465, clang 22.1.8.
+Measured on 2026-12-20 on the tree described above, unless a line says otherwise: an AMD Ryzen 7 PRO
+8840HS (8 cores, 16 threads), Linux 7.2.8, Lua 5.4.8, clang 22.1.8.
 
 ### Correctness
 
-`luajit test.lua`: 35,721 ALU results, 100 programs and 35,910 JIT results, 0 failures. Every program
-runs with fusion off and on and is compared with the reference interpreter, its result's kind included.
-`luajit lassojit.lua`: the 12 examples, 24 runs, all equal to the reference.
+`lua test.lua`: 35,721 ALU results, 206 programs and 35,910 JIT results, 0 failures — including
+Immix audit + stress-GC (`stress = 1`, `0xde` poisoning of swept lines and popped scope slices)
+and zero-GC scope-stack (`S0`/`S1`) verification. Every program runs with fusion off and on and is
+compared with the reference interpreter, its result's kind included.
+`lua lassojit.lua`: the 12 examples, 24 runs, all equal to the reference.
 
 ### Size and build
 
 | | |
 |---|---|
-| source | 6,047 lines of Lua and C, tests and the Lisp frontend included |
-| stencils | 27,541, of which 27,483 end by falling through into the next |
-| building the backend | 6.6 s wall time (70.6 s of CPU over 16 parts in parallel) |
-| stencil table | 2.5 MB of Lua, loaded in 0.06 s |
-| executable | 2.7 MB, LuaJIT and the runtime linked in |
+| stencils | 52,727, of which 52,465 end by falling through into the next |
+| building the backend | ~20 s wall time over 16 parts in parallel |
 
 ### Speed of the generated code, against LuaJIT
 
-`luajit bench/run.lua` runs each program of `lisp/` with lassojit, and the same program in Lua
+`lua bench/run.lua` runs each program of `lisp/` with lassojit, and the same program in Lua
 (`bench/lua/`) with LuaJIT, at two input sizes, each configuration three times in a process of its own,
 and keeps the best time. The figure compared is the **slope**: the time the larger input adds over the
 smaller one. It leaves out what does not grow with the input (starting, compiling the image, loading the
@@ -213,31 +215,31 @@ setup (compiling the image and loading the backend) is 0.06 to 0.13 s per progra
 
 | program | what it does | inputs | lassojit | LuaJIT | ratio |
 |---|---|---|---|---|---|
-| `sieve` | array loops | 1M → 10M | 0.182 s | 0.168 s | 1.1× |
-| `queens` | recursion over an array | 8 → 9 | 0.003 s | 0.002 s | 1.5× (both tiny) |
-| `fib` | calls and returns only | 30 → 33 | 0.050 s | 0.021 s | 2.4× |
-| `interp` | a bytecode interpreter written in lassolisp | 100k → 1M | 0.004 s | 0.058 s | 14× faster |
-| `threaded` | the same interpreter threaded: each instruction tail-calls its successor's handler, nothing promoted | 100k → 1M | 0.003 s | 0.150 s | 50× faster |
-| `sort` | insertion sort, integer arithmetic | 10k → 30k | 0.989 s | 0.344 s | 2.9× |
-| `mandel` | float arithmetic in nested loops | 300 → 950 | 0.139 s | 0.045 s | 3.1× |
-| `bodies` | floats in table fields, calls | 200k → 2M | 0.169 s | 0.033 s | 5.1× |
+| `sieve` | array loops | 1M → 10M | 0.133 s | 0.167 s | 0.80× (faster) |
+| `queens` | recursion over an array | 8 → 9 | ~0.000 s | 0.002 s | — (both tiny) |
+| `fib` | calls and returns only | 30 → 33 | 0.023 s | 0.020 s | 1.15× |
+| `interp` | a bytecode interpreter written in lassolisp | 100k → 1M | 0.006 s | 0.057 s | 9.5× faster |
+| `threaded` | the same interpreter threaded: each instruction tail-calls its successor's handler, nothing promoted | 100k → 1M | 0.006 s | 0.147 s | 24.5× faster |
+| `sort` | insertion sort, integer arithmetic | 10k → 30k | 0.440 s | 0.338 s | 1.30× |
+| `mandel` | float arithmetic in nested loops | 300 → 950 | 0.060 s | 0.045 s | 1.33× (`1.07×` off) |
+| `bodies` | floats in table fields, calls | 200k → 2M | 0.061 s | 0.034 s | 1.79× |
 
-lassojit with fusion on, its default (`lbbv.HOT` = 512).
+lassojit with fusion on (immediate SCC fusion on cycle discovery).
 
 ### What fusion does
 
 The same programs, fusion off and on. "Returns to Lua" counts the transfers to the run loop over the
-larger run: a stub taken, a dynamic exit, a pending cycle counted.
+larger run: a stub taken or a dynamic exit.
 
 | program | slope, off | slope, on | speedup | returns to Lua, off → on |
 |---|---|---|---|---|
-| `fib` | 4.065 s | 0.050 s | 81× | 11,405,786 → 558 |
-| `bodies` | 6.923 s | 0.169 s | 41× | 16,000,060 → 582 |
-| `queens` | 0.032 s | 0.003 s | 10× | 80,854 → 1,110 |
-| `sort` | 1.544 s | 0.989 s | 1.6× | 30,079 → 1,612 |
-| `interp` | 0.011 s | 0.004 s | 2.8× | 36 → 1,569 |
-| `sieve` | 0.208 s | 0.182 s | 1.1× | 62 → 3,639 |
-| `mandel` | 0.106 s | 0.139 s | 0.8× | 133 → 4,323 |
+| `fib` | 3.797 s | 0.023 s | 165× | 11,405,786 → 20 |
+| `bodies` | 6.370 s | 0.061 s | 104× | 16,000,047 → 58 |
+| `queens` | 0.031 s | ~0.000 s | — | 80,846 → 92 |
+| `sort` | 0.700 s | 0.440 s | 1.6× | 30,083 → 86 |
+| `interp` | 0.007 s | 0.006 s | 1.2× | 1,895 → 36 |
+| `sieve` | 0.150 s | 0.133 s | 1.1× | 50 → 50 |
+| `mandel` | 0.048 s | 0.060 s | 0.8× | 113 → 115 |
 
 Without fusion, linked versions run natively from one to the next, so a loop never comes back to Lua;
 what does come back is every return, a dynamic exit whose address is only known at run time. Fusion

@@ -40,4 +40,4 @@
               (else (set! result acc)))))
     result))
 
-(define (main n) (run (program n)))
+(define (main n) (if (int? n) (run (program n)) -1))

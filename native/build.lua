@@ -5,11 +5,10 @@
 --                   per processor ($JOBS, default nproc)
 --   stencils<k>.o   compiled with $CC (default clang; the handlers need Clang's preserve_none, abi.h),
 --                   and disassembled by $OBJDUMP (default objdump), all parts at once
---   stencils.bin    name -> byte offset, followed by independently encoded stencil records
---   rt.so           rt.c and the read-only stencil data, loaded through LuaJIT FFI
--- and, for the executable (build.executable): main.c, rt.c and the bundle, linked with LuaJIT.
+--   stencils.bin    binary stencil table (index + records), read directly by lua_rt.c
+--   rt.so           rt.c, lua_rt.c and the read-only stencil data, loaded as a Lua C module
+-- and, for the executable (build.executable): main.c, rt.c, lua_rt.c and the bundle, linked with Lua.
 -- A stamp records what was built; a build whose sources and settings did not change is not redone.
-local bit = require "bit"
 local build = {}
 
 local CFLAGS = "-O2 -Wall -Wextra -std=gnu11"
@@ -18,21 +17,21 @@ local STENCIL_FLAGS = "-fno-pic -fno-pie -ffunction-sections -fno-stack-protecto
 
 -- A hash of the sources (FNV-1a, 64 bits), as hex.
 function build.key(sources)
-  local h = 0xcbf29ce484222325ULL
+  local h = 0xcbf29ce484222325
   local names = {}
   for name in pairs(sources) do names[#names + 1] = name end
   table.sort(names)
   for _, name in ipairs(names) do
     for _, s in ipairs { name, "\0", sources[name], "\0" } do
-      for i = 1, #s do h = bit.bxor(h, s:byte(i)) * 0x100000001b3ULL end
+      for i = 1, #s do h = (h ~ s:byte(i)) * 0x100000001b3 end
     end
   end
-  return bit.tohex(h)
+  return ("%016x"):format(h)
 end
 
 local function quote(s) return "'" .. s:gsub("'", "'\\''") .. "'" end
 local function run(cmd)
-  if os.execute(cmd) ~= 0 then error("lassojit: build step failed: " .. cmd, 0) end
+  if not os.execute(cmd) then error("lassojit: build step failed: " .. cmd, 0) end
 end
 local function read(path)
   local f = io.open(path, "rb")
@@ -53,16 +52,30 @@ local function nproc()
   return n or 1
 end
 
+-- Find the pkg-config package name matching the running Lua version (5.4 or 5.5).
+local function lua_pkg()
+  local env = os.getenv("LUA_PC")
+  if env and env ~= "" then return env end
+  local ver = _VERSION:match("(%d+%.%d+)") or "5.4"
+  local candidates = { "lua" .. ver, "lua-" .. ver, "lua", "lua5.5", "lua-5.5", "lua5.4", "lua-5.4" }
+  for _, pkg in ipairs(candidates) do
+    if os.execute("pkg-config --exists " .. quote(pkg) .. " 2>/dev/null") then return pkg end
+  end
+  error("lassojit: cannot find Lua development files via pkg-config (set LUA_PC)", 0)
+end
+
 -- Build `files` ({ sources, dir }) unless its directory already holds this build. Returns the directory.
 function build.ensure(files)
   local dir, src = files.dir, files.sources
   local cc = os.getenv("CC") or "clang"
-  local stamp = build.key(src) .. " " .. cc .. " " .. build.key({ cflags = CFLAGS, stencils = STENCIL_FLAGS })
+  local pkg = lua_pkg()
+  local stamp = build.key(src) .. " " .. cc .. " " .. pkg .. " " .. build.key({ cflags = CFLAGS, stencils = STENCIL_FLAGS })
   if read(dir .. "stamp") == stamp then return dir end
   io.stderr:write("lassojit: building the native backend in " .. dir .. "\n")
   run("mkdir -p " .. quote(dir))
   write(dir .. "abi.h", src["abi.h"])
   write(dir .. "rt.c", src["rt.c"])
+  write(dir .. "lua_rt.c", src["lua_rt.c"])
   -- The stencils, in as many parts as there are processors: each part is compiled and disassembled by
   -- its own process, all at once; then each object's stencils are extracted.
   local header, functions = assert(load(src["generate.lua"], "=generate.lua"))()
@@ -82,20 +95,31 @@ function build.ensure(files)
   write(dir .. "stencils.sh", table.concat(script, "\n") .. "\n")
   run("sh " .. quote(dir .. "stencils.sh"))
   local extract = assert(load(src["extract.lua"], "=extract.lua"))
-  local buffer = require "string.buffer"
-  local index, records, total, stripped = {}, buffer.new(), 0, 0
+  local entries, total, stripped = {}, 0, 0
   for k = 1, jobs do
     local base = dir .. "stencils" .. k
-    local n, s = extract(base .. ".o", base .. ".dis", index, records)
+    local n, s = extract(base .. ".o", base .. ".dis", entries)
     total, stripped = total + n, stripped + s
   end
   assert(total > 0)
   io.stderr:write(("%d stencils in %d parts; %d fallthroughs\n"):format(total, jobs, stripped))
-  write(dir .. "stencils.bin", buffer.encode(index) .. tostring(records))
+  -- Sort by name so lua_rt.c can binary-search rt_stencils directly in read-only memory.
+  local names = {}
+  for name in pairs(entries) do names[#names + 1] = name end
+  table.sort(names)
+  local header, body, off = { string.pack("<I4", #names) }, {}, 4 + 4 * #names
+  for i, name in ipairs(names) do
+    local rec = entries[name]
+    header[i + 1] = string.pack("<I4", off)
+    body[i] = rec
+    off = off + #rec
+  end
+  write(dir .. "stencils.bin", table.concat(header) .. table.concat(body))
   write(dir .. "stencils.s", src["stencils.s"])
   run(("cd %s && %s -c stencils.s -o stencils.o"):format(quote(dir), cc))
-  run(("%s %s -fPIC -shared %s %s -ldl -o %s"):format(
-    cc, CFLAGS, quote(dir .. "rt.c"), quote(dir .. "stencils.o"), quote(dir .. "rt.so")))
+  run(("%s %s -fPIC -shared $(pkg-config --cflags %s) %s %s %s -ldl -o %s"):format(
+    cc, CFLAGS, quote(pkg), quote(dir .. "rt.c"), quote(dir .. "lua_rt.c"),
+    quote(dir .. "stencils.o"), quote(dir .. "rt.so")))
   write(dir .. "stamp", stamp)
   return dir
 end
@@ -104,6 +128,7 @@ end
 function build.executable(files, bundle, out)
   local dir, src = build.ensure(files), files.sources
   local cc = os.getenv("CC") or "clang"
+  local pkg = lua_pkg()
   write(dir .. "main.c", src["main.c"])
   local c = { "#include <stddef.h>\nconst unsigned char lassojit_bundle[] = {\n" }
   for i = 1, #bundle, 24 do
@@ -111,9 +136,9 @@ function build.executable(files, bundle, out)
   end
   c[#c + 1] = ("};\nconst size_t lassojit_bundle_size = %d;\n"):format(#bundle)
   write(dir .. "bundle.c", table.concat(c))
-  run(("%s %s -I%s %s %s %s %s -Wl,--export-dynamic -ldl $(pkg-config --cflags --libs luajit) -o %s"):format(
-    cc, CFLAGS, quote(dir), quote(dir .. "main.c"), quote(dir .. "rt.c"), quote(dir .. "stencils.o"),
-    quote(dir .. "bundle.c"), quote(out)))
+  run(("%s %s -I%s %s %s %s %s %s -Wl,--export-dynamic -ldl -lm $(pkg-config --cflags --libs %s) -o %s"):format(
+    cc, CFLAGS, quote(dir), quote(dir .. "main.c"), quote(dir .. "rt.c"), quote(dir .. "lua_rt.c"),
+    quote(dir .. "stencils.o"), quote(dir .. "bundle.c"), quote(pkg), quote(out)))
 end
 
 return build

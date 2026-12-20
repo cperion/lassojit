@@ -25,10 +25,10 @@
       (if (= (aref keys i) k) (begin (set! found i) (set! i n)) (set! i (+ i 1))))
     found))
 (define (lua-hget L t k)
-  (let ((i (lua-hfind t k))) (if (< i 0) (aref L 0) (aref (get t '@hv) i))))
+  (let ((i (lua-hfind t k))) (if (< i 0) (get L 'nil) (aref (get t '@hv) i))))
 
 (define (lua-set L t k v)                        ; t[k] = v
-  (when (= k (aref L 0)) (error -1))             ; a nil key
+  (when (= k (get L 'nil)) (error -1))           ; a nil key
   (let ((a (get t '@a)) (cap (if (= a 0) 0 (len a))))
     (cond ((and (int? k) (>= k 0) (< k cap)) (aset! a k v))
           ((and (int? k) (>= k 0) (< k (+ 4 (* 2 cap)))) (aset! (lua-grow L t a cap k) k v))
@@ -39,7 +39,7 @@
 (define (lua-grow L t a cap k)
   (let ((n (if (< cap 2) 4 (* 2 cap))))
     (while (<= n k) (set! n (* 2 n)))
-    (let ((new (array n)) (nil (aref L 0)) (keys (get t '@hk)))
+    (let ((new (array n)) (nil (get L 'nil)) (keys (get t '@hk)))
       (for (i 0 cap) (aset! new i (aref a i)))
       (for (i cap n) (aset! new i nil))
       (for (i 0 (get t '@hn))
@@ -62,7 +62,7 @@
 ; #t: a border, n with t[n] ~= nil (or n = 0) and t[n+1] == nil. When the array part ends with nil
 ; there is one in it, found by bisection; otherwise past it.
 (define (lua-len L t)
-  (let ((nil (aref L 0)) (a (get t '@a)) (cap (if (= a 0) 0 (len a))))
+  (let ((nil (get L 'nil)) (a (get t '@a)) (cap (if (= a 0) 0 (len a))))
     (if (and (> cap 1) (= (aref a (- cap 1)) nil))
         (let ((lo 0) (hi (- cap 1)))             ; a[hi] is nil; lo is 0 or a[lo] is not
           (while (> (- hi lo) 1)

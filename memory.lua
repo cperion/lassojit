@@ -3,12 +3,12 @@
 local memory = {}
 
 ---------------------------------------------------------------------------------------------------------
--- A cell is a word at a base plus an offset, named:
---   S<j>          data stack cell j: M + j, M as it was at the unit's entry (S-1 is the top). Arguments,
---                 locals and operands all live on the data stack.
---                 The caller's continuation is the word just below local zero.
-local CELL = { M = "S" }
-memory.BASE = { S = "M0" }
+-- A cell is a word in the frame at `fp` plus an offset, named:
+--   S<j>          frame cell j: fp + j, fp as it was at the unit's entry.
+--                 fp[0..locals-1] are the current frame's local slots; fp[-1] is the return IP;
+--                 negative offsets below -1 belong to callers' frames.
+local CELL = { fp = "S" }
+memory.BASE = { S = "fp0" }
 
 function memory.name(base, off) return CELL[base] .. off end
 function memory.of(name)

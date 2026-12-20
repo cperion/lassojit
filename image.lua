@@ -16,8 +16,6 @@
 --   0x80        what is known of its operands' kinds follows
 -- Operands are varints, zigzag for signed immediates, 8 bytes for a float. An instruction's address
 -- (`ip`) is its position in the image.
-local bit = require "bit"
-local band, bor = bit.band, bit.bor
 local hir = require "hir"
 local vm = require "vm"
 local pe = require "pe"
@@ -25,6 +23,7 @@ local lower = require "lower"
 local util = require "util"
 local alu = require "alu"
 local expand = require "expand"
+local escape = require "escape"
 local memory = require "memory"
 
 local image = {}
@@ -60,17 +59,23 @@ function image.compile(prog, order)
     end
     return out
   end
+  local expanded = {}
+  for _, name in ipairs(order) do
+    local b = expand.list(prog[name].body)
+    if name == "main" then b = calls(b) end
+    expanded[name] = b
+  end
+  escape.analyze(expanded, prog, order)
   for _, name in ipairs(order) do
     local f, loc, n = prog[name], {}, 0
-    local body = pe.unit(pe.new_state(true), expand.list(f.body))
-    if name == "main" then body = calls(body) end
+    local body = pe.unit(pe.new_state(true), expanded[name])
     local function slot(s)
       if not loc[s] then loc[s] = "L" .. n; n = n + 1 end
       return loc[s]
     end
     -- the arguments are the first locals; the others start as zeros
     for _, p in ipairs(f.params) do slot(p) end
-    local list = lower.code(body, slot, nil, f.params)
+    local list = lower.code(body, slot, f.params)
     table.insert(list, 1, { "frame", n - #f.params, bank = list.bank })
     if name == "main" then halts(list) end
     functions[name], params[name], locals[name] = list, #f.params, n
@@ -80,7 +85,8 @@ end
 
 local OPS = { "pushl", "pushi", "pushf", "pushfn", "pop", "perm", "tag", "load", "store", "alloc", "promote",
   "kget slots", "kget count", "kget successor", "kget ast", "call", "calli", "tail", "taili", "ret", "halt",
-  "if", "else", "end", "loop", "block", "break", "cont", "frame", "ffi", "cload", "cstore", "cstr", "promotev" }
+  "if", "else", "end", "loop", "block", "break", "cont", "frame", "ffi", "ralloc", "rload", "rstore", "addr",
+  "smark", "sreset", "cstr", "promotev" }
 for _, p in ipairs(util.sorted_keys(hir.PRIM)) do OPS[#OPS + 1] = "bin " .. p end
 local OPCODE = {}
 for k, name in ipairs(OPS) do OPCODE[name] = k - 1 end
@@ -90,9 +96,8 @@ assert(#OPS <= 0x40)
 function image.encode(compiled, order)
   local out = {}
   local function byte(b) out[#out + 1] = string.char(b) end
-  -- Zigzag spans the full unsigned 32-bit range; keep it in Lua numbers, not signed bit results.
   local function uint(n)
-    while n >= 128 do byte(n % 128 + 128); n = math.floor(n / 128) end
+    while n >= 128 do byte((n & 127) | 128); n = n >> 7 end
     byte(n)
   end
   local function int(n) uint(n < 0 and -2 * n - 1 or 2 * n) end
@@ -112,20 +117,22 @@ function image.encode(compiled, order)
         if i.symbol then name = "pushfn" elseif type(i[2]) == "string" then name = "pushl"
         elseif alu.kind(i[2]) == "float" then name = "pushf" else name = "pushi" end
       elseif op == "bin" or op == "kget" then name = op .. " " .. i[2] end
-      byte(bor(assert(OPCODE[name], name), (i.last or i.returned or i.to) and 0x40 or 0, i.inputs and 0x80 or 0))
+      byte(assert(OPCODE[name], name) | ((i.last or i.returned or i.to) and 0x40 or 0) | (i.inputs and 0x80 or 0))
       if name == "pushl" or name == "pop" then loc(i[2])
       elseif name == "pushi" then int(i[2])
       elseif name == "pushf" then out[#out + 1] = alu.pack(i[2].float)
-      elseif name == "pushfn" or op == "call" or op == "tail" then uint(fnum[i[2]])
+      elseif name == "pushfn" then uint(fnum[i[2]])
+      elseif op == "call" or op == "tail" then uint(fnum[i[2]]); byte(i.dest or 0)
+      elseif op == "alloc" or op == "ralloc" then byte(i[2] or 0)
       elseif op == "perm" then for j = 2, 2 + i[2] do uint(i[j]) end
       elseif op == "promote" then int(i[2])
       elseif op == "frame" or op == "calli" or op == "taili" then uint(i[2])
       elseif op == "ffi" then str(i[2]); str(i[3])          -- C names, types and strings: as text
-      elseif op == "cload" or op == "cstore" then str(i[2]); int(i[3])
+      elseif op == "rload" or op == "rstore" then str(i[2])
       elseif op == "cstr" then str(i[2])
       elseif op == "break" or op == "cont" then uint(i[2]) end
       if i.to then loc(i.to) end
-      if op == "frame" or op == "loop" then
+      if op == "frame" then
         local names = util.sorted_keys(i.bank)
         uint(#names)
         for _, s in ipairs(names) do loc(s); byte(i.bank[s]) end
@@ -158,10 +165,10 @@ function image.load(bytes)
   local function byte() local b = bytes:byte(pos); pos = pos + 1; return b end
   local function uint()
     local n, scale, b = 0, 1, nil
-    repeat b = byte(); n = n + band(b, 127) * scale; scale = scale * 128 until b < 128
+    repeat b = byte(); n = n + (b & 127) * scale; scale = scale * 128 until b < 128
     return n
   end
-  local function int() local z = uint(); return z % 2 == 0 and z / 2 or -(z + 1) / 2 end
+  local function int() local z = uint(); return z % 2 == 0 and z // 2 or -(z + 1) // 2 end
   local function str() local n = uint(); local s = bytes:sub(pos, pos + n - 1); pos = pos + n; return s end
   local function loc() return "L" .. uint() end
   local syms, names, params, locals = {}, {}, {}, {}
@@ -178,9 +185,9 @@ function image.load(bytes)
     local l = {}
     while true do
       local ip, b = pos, byte()
-      local name = assert(OPS[band(b, 0x3f) + 1], "bad opcode")
+      local name = assert(OPS[(b & 0x3f) + 1], "bad opcode")
       if name == "else" or name == "end" then return l, name end
-      local flag, i = band(b, 0x40) ~= 0, nil
+      local flag, i = (b & 0x40) ~= 0, nil
       if name == "pushl" then i = { "push", loc() }; i.last = flag or nil
       elseif name == "pushi" then i = { "push", int() }
       elseif name == "pushf" then i = { "push", alu.float(alu.unpack(bytes:sub(pos, pos + 7))) }; pos = pos + 8
@@ -194,24 +201,25 @@ function image.load(bytes)
       elseif name == "promote" then i = { name, int() }
       elseif name == "frame" or name == "calli" or name == "taili" then i = { name, uint() }
       elseif name == "ffi" then i = { name, str(), str() }
-      elseif name == "cload" or name == "cstore" then i = { name, str(), int() }
+      elseif name == "rload" or name == "rstore" then i = { name, str() }
       elseif name == "cstr" then i = { name, str() }
-      elseif name == "call" or name == "tail" then i = { name, uint() }; i.symbol = true
+      elseif name == "call" or name == "tail" then i = { name, uint() }; i.symbol = true; i.dest = byte()
+      elseif name == "alloc" or name == "ralloc" then i = { name, byte() }
       elseif name == "break" or name == "cont" then i = { name, uint() }
       else i = { name } end
       if flag and name ~= "pushl" and name ~= "pop" then i.to = loc() end
-      if name == "frame" or name == "loop" then
+      if name == "frame" then
         i.bank = {}
         for _ = 1, uint() do local s = loc(); i.bank[s] = byte() end
       end
-      if band(b, 0x80) ~= 0 then
+      if (b & 0x80) ~= 0 then
         i.inputs = {}
         for _ = 1, uint() do
           local k = uint()
-          local s = (k % 2 == 1 and "@" or "L") .. math.floor(k / 2)
+          local s = (k % 2 == 1 and "@" or "L") .. (k // 2)
           local f = uint()
-          if f % 2 == 0 then i.inputs[s] = { tag = f / 2 }
-          else local no = {}; for q = 1, math.floor(f / 2) do no[q] = uint() end; i.inputs[s] = { not_tags = no } end
+          if f % 2 == 0 then i.inputs[s] = { tag = f // 2 }
+          else local no = {}; for q = 1, f // 2 do no[q] = uint() end; i.inputs[s] = { not_tags = no } end
         end
       end
       if name == "if" then i[2] = body("else"); i[3] = body("end")
@@ -246,7 +254,8 @@ function image.load(bytes)
     return next_ip
   end
   for _, name in ipairs(names) do link(functions[name], nil, {}) end
-  return { code = code, entry = entry, functions = functions, params = params, locals = locals, order = names }
+  return { code = code, entry = entry, functions = functions, params = params, locals = locals,
+           order = names, live = image.liveness(code) }
 end
 
 -- The program's liveness: ip -> the set of locals (by slot) live there.

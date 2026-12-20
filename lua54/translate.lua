@@ -9,7 +9,7 @@ local load = require "lua54.load"
 
 local src = assert(arg[1], "translate.lua <file.lua> [out.lisp]")
 local tmp = os.tmpname()
-assert(os.execute(("luac -o %q %q"):format(tmp, src)) == 0, "luac failed")
+assert(os.execute(("luac -o %q %q"):format(tmp, src)), "luac failed")
 local f = assert(io.open(tmp, "rb"))
 local main = load.load(f:read("*a"))
 f:close()

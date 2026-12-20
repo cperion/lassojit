@@ -21,15 +21,11 @@
 --                                                    result: for programs with output (lib/io.lisp)
 --   lua lassojit.lua lua <file> [input ...] [--run]  the same for a Lua program (lua.lua): its chunk
 --                                                    returns a function, which gets the input
--- --hot N fuses a cycle of versions once it has run N times (default lbbv.HOT); --dump prints the code.
+-- --dump prints the generated native code.
 --
 -- bundle.lua writes all of it as one Lua file, or as an executable taking the same commands.
 local root = arg and arg[0] and arg[0]:match("^(.*[/])") or "./"
 package.path = root .. "?.lua;" .. package.path
-
--- LuaJIT runs lassojit's compiler (PE, contexts, fusion) as interpreted Lua: its JIT traces that code
--- badly and makes it about twice as slow. The code lassojit generates is native, and not affected.
-jit.off()
 
 local alu = require "alu"
 local hir = require "hir"
@@ -39,13 +35,12 @@ local lbbv = require "lbbv"
 local reference = require "reference"
 local programs = require "programs"
 
-local dump, hot, once, words = false, nil, false, {}
+local dump, once, words = false, false, {}
 local i = 1
 while arg[i] do
   local a = arg[i]
   if a == "--dump" then dump = true
   elseif a == "--run" then once = true
-  elseif a == "--hot" then i = i + 1; hot = assert(alu.integer(tonumber(arg[i])), "--hot N: a count")
   else words[#words + 1] = a end
   i = i + 1
 end
@@ -63,9 +58,8 @@ local function run(bytes, input, fuse)
   local loaded = image.load(bytes)
   assert(#input == loaded.params.main, ("main takes %d inputs, got %d"):format(loaded.params.main, #input))
   local program = vm.instantiate(loaded)
-  program.live = image.liveness(loaded.code)
   local new_backend = require "native.backend" (dump)
-  local J = lbbv.new(program, new_backend(#hir.symbol_names(), input), { fuse = fuse, dump = dump, hot = hot })
+  local J = lbbv.new(program, new_backend(#hir.symbol_names(), input), { fuse = fuse, dump = dump })
   local t0 = os.clock()
   local got = lbbv.run(J, loaded.entry.main, input)
   J.stats.time = os.clock() - t0

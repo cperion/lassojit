@@ -1,7 +1,7 @@
 -- The benchmarks: lassojit (fusion on and off) on the programs of lisp/, lassojit on the same programs in Lua
 -- (bench/lua/, through lua.lua), and LuaJIT on those, each at two sizes.
 --
---   luajit bench/run.lua [program ...]
+--   lua bench/run.lua [program ...]
 --
 -- Each configuration runs 3 times, each in its own process (bench/one.lua); the best time counts. The
 -- figure compared is the **slope**: the time the larger input adds over the smaller one. It leaves out
@@ -16,10 +16,11 @@ local SIZES = {                                  -- program, smaller input, larg
 local wanted = {}
 for _, a in ipairs(arg) do wanted[a] = true end
 
-local function measure(...)
+local function measure(engine, ...)
+  local host = engine == "luajit" and "luajit" or "lua"
   local best, line
   for _ = 1, 3 do
-    local p = io.popen(("luajit %sbench/one.lua %s 2>&1"):format(root, table.concat({ ... }, " ")))
+    local p = io.popen(("%s %sbench/one.lua %s %s 2>&1"):format(host, root, engine, table.concat({ ... }, " ")))
     local out = p:read("*a")
     p:close()
     local t = tonumber(out:match("run=([%d.]+)"))

@@ -1,8 +1,8 @@
 -- One measurement, in a process of its own:
 --
---   luajit bench/one.lua lassojit <program> <n> <fuse: on|off>
---   luajit bench/one.lua luajit   <program> <n>
---   luajit bench/one.lua lua      <program> <n> <fuse: on|off>
+--   lua bench/one.lua lassojit <program> <n> <fuse: on|off>
+--   luajit bench/one.lua luajit <program> <n>
+--   lua bench/one.lua lua      <program> <n> <fuse: on|off>
 --
 -- lassojit runs lisp/<program>.lisp on n; LuaJIT runs bench/lua/<program>.lua, the same program in Lua;
 -- `lua` is lassojit running that Lua program (lua.lua).
@@ -21,7 +21,6 @@ if engine == "luajit" then
   return
 end
 
-jit.off()                                        -- as lassojit.lua: its compiler runs interpreted
 local hir, vm, image, lbbv, alu = require "hir", require "vm", require "image", require "lbbv", require "alu"
 local t0 = os.clock()
 local prog, order
@@ -36,7 +35,6 @@ else
 end
 local loaded = image.load(image.encode(image.compile(prog, order), order))
 local program = vm.instantiate(loaded)
-program.live = image.liveness(loaded.code)
 local input = { alu.int(n) }
 local J = lbbv.new(program, (require "native.backend" (false))(#hir.symbol_names(), input),
                    { fuse = arg[4] ~= "off" })

@@ -8,10 +8,6 @@
 local root = arg[0]:match("^(.*[/])") or "./"
 package.path = root .. "?.lua;" .. package.path
 
--- LuaJIT runs lassojit's compiler (PE, contexts, fusion) as interpreted Lua: its JIT traces that code
--- badly and makes it about twice as slow. The code lassojit generates is native, and not affected.
-jit.off()
-
 local alu = require "alu"
 local hir = require "hir"
 local vm = require "vm"
@@ -22,14 +18,19 @@ local lisp = require "lisp"
 local backend = require "native.backend" (false)
 local F = alu.float
 
-local function jit(prog, input, fuse, order)
+local function jit(prog, input, fuse, order, gc)
   order = order or { "main" }
   local loaded = image.load(image.encode(image.compile(prog, order), order))
   local program = vm.instantiate(loaded)
-  program.live = image.liveness(loaded.code)
-  -- a cycle is fused at once, so that small inputs exercise fusion too
-  local J = lbbv.new(program, backend(#hir.symbol_names(), input), { fuse = fuse, hot = 1 })
-  return lbbv.run(J, loaded.entry.main, input)
+  local b = backend(#hir.symbol_names(), input)
+  if gc then b.gc_config(gc.audit, gc.stress) end
+  local J = lbbv.new(program, b, { fuse = fuse })
+  local r = lbbv.run(J, loaded.entry.main, input)
+  if gc then
+    local col, used = b.gc_stats()
+    return r, col, used
+  end
+  return r
 end
 
 -- The same number: same kind, same bits; any NaN is any NaN.
@@ -197,35 +198,33 @@ local alu_runs = runs
 -- Architectural and expression homes share no XMM lanes.
 do
   local args = vm.arguments(10)
-  assert(args["S-10"] == "r0" and args["S-3"] == "r7" and not args["S-2"])
+  assert(args.r0 and args.r7 and not args.r8)
   assert(vm.home("r4", hir.FLOAT) == "f4" and vm.home("r5", hir.FLOAT) == "r5")
-  assert(vm.home("t0", hir.FLOAT) == "f5" and vm.home("t2", hir.FLOAT) == "f7")
+  assert(vm.home("t0", hir.FLOAT) == "f5" and vm.home("t1", hir.FLOAT) == "f6" and vm.home("t2", hir.FLOAT) == "f7")
   local params, values = {}, {}
   for i = 1, 10 do params[i], values[i] = "a" .. i, i end
   local body = { { "bin", "add", "x", "a8", "a10" }, { "ret", "x" } }
   assert(jit({ main = { params = params, body = body } }, values, true) == 18)
 end
 
--- Only the counter is a loop parameter. The other argument survives the
--- loop but is read only by its continuation.
+-- Function register allocation assigns parameters in order and keeps loop variables in the bank.
 do
   local lower = require "lower"
   local body = { { "loop", { { "bin", "sub", "i", "i", 1 },
                              { "if", "i", { { "cont", 0 } }, { { "break", 0 } } } } },
                  { "ret", "outer" } }
-  local code = lower.code(body, function(s) return s end, nil, { "outer", "i" })
+  local code = lower.code(body, function(s) return s end, { "outer", "i" })
   assert(code.bank.outer == 1 and code.bank.i == 2)
-  assert(code[1].bank.i == 1 and not code[1].bank.outer)
 end
 
 -- Losing a word's alias does not change the virtual graph.
 do
   local function ctx(w)
-    return { ip = 1, map = vm.arguments(1), known = {}, places = {}, consts = {}, equal = {},
-             refs = { ["S-2"] = 1 }, objects = { { size = 1, words = { [0] = w } } } }
+    return { ip = 1, regs = { r0 = "r0" }, known = {}, places = {}, consts = {}, equal = {},
+             refs = { r2 = 1 }, objects = { { size = 1, words = { [0] = w } } } }
   end
-  local g = require("context").generalize(ctx({ cell = "S-1" }), ctx({ reg = "r1" }))
-  assert(g.refs["S-2"] == 1 and g.objects[1].words[0].reg == "r1")
+  local g = require("context").generalize(ctx({ cell = "S0" }), ctx({ reg = "r1" }))
+  assert(g.refs.r2 == 1 and g.objects[1].words[0].reg == "r2")
 end
 
 -- A direct type branch still owes both the tag and Boolean to an exit
@@ -246,11 +245,11 @@ end
 -- An incoming constant is already in its home. Only changes of representation need writes.
 do
   local context, pe = require "context", require "pe"
-  local c = { map = vm.arguments(1), equal = {}, refs = {}, objects = {}, places = {}, known = {},
-              consts = { ["S-1"] = 0, ["S-2"] = 0 } }
+  local c = { regs = { r0 = "r0" }, equal = {}, refs = {}, objects = {}, places = {}, known = {},
+              consts = { r0 = 0, S0 = 0 } }
   local S = context.enter(c)
   for _, k in ipairs { 0, F(0.0), F(0.0), F(-0.0) } do
-    pe.materialize(S, { { "r0", { const = k } }, { "S-2", { const = 0 } } })
+    pe.materialize(S, { { "r0", { const = k } }, { "S0", { const = 0 } } })
   end
   assert(#S.out == 2 and S.out[1][3] == F(0.0) and S.out[2][3] == F(-0.0))
 end
@@ -261,18 +260,18 @@ do
   local context, pe = require "context", require "pe"
   local function at(index)
     local S = pe.new_state()
-    S.env.M = { base = "M", offset = 0 }
-    pe.data(S, { "load", "x", "S-1", index })
+    S.env.fp = { base = "fp", offset = 0 }
+    pe.data(S, { "load", "x", "S0", index })
     pe.bind_inputs(S, { x = { tag = hir.INT } })
-    local _, _, facts = context.leave(S, { frame = 2, locals = 0 })
+    local _, _, facts = context.leave(S, { locals = 2 })
     return facts(S, 1)
   end
   local c, d = at(0), at(1)
   assert(context.key(c) ~= context.key(d) and context.skeleton(1, c) == context.skeleton(1, d))
   for off = 0, 1 do
     local S = context.enter(c)
-    pe.data(S, { "store", "S-2", off, 1 })
-    pe.data(S, { "load", "x", "S-1", 0 })
+    pe.data(S, { "store", "S1", off, 1 })
+    pe.data(S, { "load", "x", "S0", 0 })
     assert(S.out[2][1] == "load")
     pe.data(S, { "tag", "t", "x" })
     assert((S.env.t.const == hir.INT) == (off == 1))
@@ -292,7 +291,7 @@ end
 
 -- 2. programs
 for _, t in ipairs(tests) do
-  local name, input, body = unpack(t)
+  local name, input, body = table.unpack(t)
   local prog = { main = { params = { "n", "f", "k" }, body = body } }
   local ok0, expect = pcall(reference.call, prog, "main", input)
   for _, fuse in ipairs { false, true } do
@@ -391,7 +390,7 @@ local lisp_tests = {
           t))]], 4 },
 }
 for _, t in ipairs(lisp_tests) do
-  local name, src, n = unpack(t)
+  local name, src, n = table.unpack(t)
   if src:match("%.lisp$") then
     local f = assert(io.open(root .. "lisp/" .. src, "rb"))
     src = f:read("*a")
@@ -497,13 +496,13 @@ local lua_tests = {
 }
 local lua = require "lua"
 for _, t in ipairs(lua_tests) do
-  local name, src, n = unpack(t)
+  local name, src, n = table.unpack(t)
   if src:match("%.lua$") then
     local f = assert(io.open(root .. "bench/lua/" .. src, "rb"))
     src = f:read("*a")
     f:close()
   end
-  local truth = assert(loadstring(src))()(n)       -- LuaJIT's answer
+  local truth = assert(load(src))()(n)             -- Lua's answer
   local okp, prog, order = pcall(lua.program, src)
   local input = { n }
   local ok0, expect = false, prog
@@ -523,6 +522,190 @@ for _, t in ipairs(lua_tests) do
 end
 local program_runs = runs - alu_runs
 
+-- 2b. Immix GC: audit + stress mode (collect on every allocation, poison swept lines & freed large objects).
+local gc_tests = {
+  -- small, medium (overflow block), and large (> 8 KiB) churn with live roots in regs, frames, tables & arrays
+  { "gc churn small/medium/large", [[
+      (define (id x) x)
+      (define (make-pair a b)
+        (let ((t (table)))
+          (put! t 'a a)
+          (put! t 'b b)
+          t))
+      (define (main n)
+        (let ((f (fn id))
+              (keep (funcall f (array (+ 4 (mod n 2)))))
+              (ring (funcall f (array (+ 4 (mod n 2)))))
+              (s 0))
+          (aset! keep 0 (make-pair 1 2))
+          (aset! keep 1 (funcall f (array (+ 40 (mod n 2)))))     ; medium (overflow block: > 128 B)
+          (aset! keep 2 (funcall f (array (+ 1200 (mod n 2)))))   ; large (> 8 KiB)
+          (aset! (aref keep 1) 39 77)
+          (aset! (aref keep 2) 1199 88)
+          (for (i 0 n)
+            (let ((tmp1 (funcall f (make-pair i (+ i 1))))
+                  (tmp2 (funcall f (array (+ 30 (mod i 2)))))
+                  (tmp3 (funcall f (array (+ 1100 (mod i 2))))))
+              (aset! ring (mod i 4) tmp1)
+              (aset! tmp2 5 (get (aref ring (mod i 4)) 'a))
+              (aset! tmp3 500 (get tmp1 'b))
+              (set! s (+ s (aref tmp2 5) (aref tmp3 500)))))
+          (+ s (get (aref keep 0) 'a) (get (aref keep 0) 'b)
+               (aref (aref keep 1) 39) (aref (aref keep 2) 1199))))]], 30, 1 },
+  -- metatable pointers in header word META must be traced
+  { "gc metatable root", [[
+      (define (vadd a b) (+ (get a 'v) (get b 'v)))
+      (define (mk x)
+        (let ((mt (table)) (o (table)))
+          (put! mt '@add (code vadd))
+          (put! o 'v x)
+          (setmeta! o mt)
+          o))
+      (define (main n)
+        (let ((a (mk 10)) (ring (array (+ 2 (mod n 2)))) (s 0))
+          (aset! ring 0 a)
+          (for (i 0 n)
+            (let ((b (mk i)))
+              (aset! ring 1 b)
+              (set! s (+ s (+ (aref ring 0) (aref ring 1))))))
+          s))]], 25, 1 },
+  -- natural collection threshold (> 1 MiB of heap garbage reclaimed, heap stays bounded)
+  -- (indirect call escapes `a` to the heap so escape analysis keeps it on the Immix heap)
+  { "gc threshold reclaim", [[
+      (define (id x) x)
+      (define (main n)
+        (let ((s 0) (f (fn id)))
+          (for (i 0 n)
+            (let ((a (funcall f (array (+ 64 (mod i 2))))))
+              (aset! a 0 i)
+              (set! s (+ s (aref a 0)))))
+          s))]], 5000, 0 },
+  -- Step 2: inline-8 records overflowing into EXT (> 16 fields, forcing EXT grow)
+  { "record inline-8 and overflow ext", [[
+      (define (main n)
+        (let ((t (table)) (keep (array (+ 1 (mod n 2)))) (s 0))
+          (aset! keep 0 t)
+          (put! t 'f0 1) (put! t 'f1 2) (put! t 'f2 3) (put! t 'f3 4)
+          (put! t 'f4 5) (put! t 'f5 6) (put! t 'f6 7) (put! t 'f7 8)
+          (put! t 'f8 9) (put! t 'f9 10) (put! t 'f10 11) (put! t 'f11 12)
+          (put! t 'f12 13) (put! t 'f13 14) (put! t 'f14 15) (put! t 'f15 16)
+          (put! t 'f16 17) (put! t 'f17 18)
+          (for (i 0 n)
+            (let ((r (aref keep 0)))
+              (put! r 'f0 (+ (get r 'f0) 1))
+              (put! r 'f8 (+ (get r 'f8) 2))
+              (put! r 'f17 (+ (get r 'f17) 3))
+              (set! s (+ s (get r 'f0) (get r 'f7) (get r 'f8) (get r 'f16) (get r 'f17)))))
+          s))]], 20, 1 },
+  -- Step 2: typed grows (empty->i32->val, f64 with growth, u8 strings with metatable)
+  { "typed grows and widening", [[
+      (define (main n)
+        (let ((gi (grow))
+              (gf (grow 'f64))
+              (st (str "hello"))
+              (mt (table))
+              (s 0.0))
+          (put! mt 'tag 99)
+          (setmeta! st mt)
+          (for (i 0 n)
+            (push! gi i)
+            (push! gf (* i 0.5)))
+          ; widen gi from i32 to val by pushing a float and a table
+          (let ((p (table)))
+            (put! p 'v 42)
+            (push! gi 1.5)
+            (push! gi p))
+          ; widen anew (i32) to val via aset!
+          (let ((a (array (+ 4 (mod n 2)))))
+            (aset! a 0 10)
+            (aset! a 1 2.25)
+            (set! s (+ s (aref a 0) (aref a 1))))
+          (for (i 0 n)
+            (set! s (+ s (aref gi i) (aref gf i))))
+          (+ s (aref gi n) (get (aref gi (+ n 1)) 'v)
+               (len st) (aref st 0) (aref st 4) (get (meta st) 'tag))))]], 20, 1, true },
+  -- Step 3: scope stacks S0/S1 — zero heap allocations, audit-poisoned every iteration
+  { "scope loop zero-gc", [[
+      (define (main n)
+        (let ((s 0))
+          (for (i 0 n)
+            (let ((a (array (+ 64 (mod i 2)))))
+              (aset! a 0 i)
+              (set! s (+ s (aref a 0)))))
+          s))]], 2000, 1, true },
+  -- Step 3: destination-passing across calls (caller T=S0, callee D=S0 & T=S1), zero heap allocs
+  { "scope dest-passing S0/S1", [[
+      (define (make-pair a b)
+        (let ((scratch (array (+ 16 (mod a 2))))
+              (t (table)))
+          (aset! scratch 0 (+ a b))
+          (put! t 'sum (aref scratch 0))
+          (put! t 'arr (array (+ 8 (mod b 2))))
+          (aset! (get t 'arr) 0 a)
+          t))
+      (define (main n)
+        (let ((s 0))
+          (for (i 0 n)
+            (let ((p (make-pair i (+ i 1))))
+              (set! s (+ s (get p 'sum) (aref (get p 'arr) 0)))))
+          s))]], 500, 1, true },
+  -- Step 3: scope object on S0 holding a heap object as root during stress=1 GC + audit poisoning
+  { "scope root traces heap", [[
+      (define (id x) x)
+      (define (main n)
+        (let ((f (fn id)) (s 0))
+          (for (i 0 n)
+            (let ((heap-obj (funcall f (array (+ 8 (mod i 2)))))
+                  (scoped (table)))
+              (aset! heap-obj 0 (+ i 7))
+              (put! scoped 'h heap-obj)
+              ; force a heap allocation & stress=1 GC while `heap-obj` is only referenced via `scoped` on S0
+              (let ((churn (funcall f (array (+ 32 (mod i 2))))))
+                (aset! churn 0 i)
+                (set! s (+ s (aref (get scoped 'h) 0) (aref churn 0))))))
+          s))]], 40, 1 },
+}
+for _, t in ipairs(gc_tests) do
+  local name, src, n, stress, expect_zero_gc = table.unpack(t)
+  local prog, order = lisp.program(src)
+  local input = { n }
+  local ok0, expect = pcall(reference.call, prog, "main", input)
+  for _, fuse in ipairs { false, true } do
+    local ok, got, col, used = pcall(jit, prog, input, fuse, order, { audit = true, stress = stress })
+    runs = runs + 1
+    if not (ok0 and ok and same(got, expect)) then
+      fail(("FAIL %s (fusion %s): expected %s, got %s"):format(name, fuse and "on" or "off",
+        ok0 and show(expect) or expect, ok and show(got) or got))
+    elseif expect_zero_gc then
+      if col ~= 0 or used ~= 0 then
+        fail(("FAIL %s (fusion %s): expected 0 heap/GC (scope-allocated), got col=%d used=%d"):format(
+          name, fuse and "on" or "off", col, used))
+      end
+    elseif col == 0 then
+      fail(("FAIL %s (fusion %s): expected GC collections > 0, got 0"):format(name, fuse and "on" or "off"))
+    elseif stress == 0 and used > 2 * 1024 * 1024 then
+      fail(("FAIL %s (fusion %s): heap did not reclaim garbage (used=%d)"):format(name, fuse and "on" or "off", used))
+    end
+  end
+end
+-- Run allocating lisp & lua programs under audit + stress=1 (GC every allocation).
+for _, name in ipairs { "bodies", "sort", "queens", "sieve", "interp" } do
+  local f = assert(io.open(root .. "lisp/" .. name .. ".lisp", "rb"))
+  local src = f:read("*a"); f:close()
+  local prog, order = lisp.program(src)
+  local input = { name == "queens" and 5 or 10 }
+  local ok0, expect = pcall(reference.call, prog, "main", input)
+  for _, fuse in ipairs { false, true } do
+    local ok, got = pcall(jit, prog, input, fuse, order, { audit = true, stress = 1 })
+    runs = runs + 1
+    if not (ok0 and ok and same(got, expect)) then
+      fail(("FAIL gc stress lisp %s (fusion %s): expected %s, got %s"):format(name, fuse and "on" or "off",
+        ok0 and show(expect) or expect, ok and show(got) or got))
+    end
+  end
+end
+program_runs = runs - alu_runs
+
 -- 3. the JIT on the same pairs: stencils for what is inline, the helpers for the rest
 for _, op in ipairs(OPS) do
   local prog = { main = { params = { "n", "f", "k" }, body = { { "bin", op, "r", "n", "f" }, { "ret", "r" } } } }
@@ -535,7 +718,6 @@ for _, op in ipairs(OPS) do
       local ok, got = pcall(function()
         local loaded = image.load(bytes)
         local program = vm.instantiate(loaded)
-        program.live = image.liveness(loaded.code)
         local J = lbbv.new(program, backend(#hir.symbol_names(), input), { fuse = false })
         return lbbv.run(J, loaded.entry.main, input)
       end)

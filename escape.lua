@@ -1,0 +1,535 @@
+-- HIR escape proof for Goose-style destination-passing scope stacks S0/S1 (docs/MEMORY.md §3).
+--
+-- Runs over expanded HIR before compile-time PE, so every frontend gets it.
+-- Computes flow-sensitive points-to & containment graphs over call-graph SCCs to a fixed point:
+--   LOCAL (0) -> allocate on temporary stack T(D) (`hir.R_T`), freed on scope exit
+--   RET   (1) -> allocate on destination D (`hir.R_D`), survives to caller
+--   HEAP  (2) -> allocate on the Immix heap (`hir.R_HEAP`)
+-- Without the proof, everything defaults to HEAP; the proof only ever moves provably-scoped
+-- allocations onto T(D) or D and inserts `smark`/`sreset` around function and loop scopes.
+local hir = require "hir"
+local lower = require "lower"
+
+local escape = {}
+
+local LOCAL, RET, HEAP = 0, 1, 2
+local R_HEAP, R_D, R_T = hir.R_HEAP, hir.R_D, hir.R_T
+local LIFE_TO_REGION = { [LOCAL] = R_T, [RET] = R_D, [HEAP] = R_HEAP }
+
+-- Tarjan's SCCs over the call graph, returned in reverse topological order (callees first).
+local function call_graph_sccs(bodies, order)
+  local adj = {}
+  for _, name in ipairs(order) do
+    local edges = {}
+    local function walk(list)
+      for _, st in ipairs(list) do
+        local op = st[1]
+        if op == "call" and bodies[st[3]] then edges[st[3]] = true
+        elseif op == "tail" and bodies[st[2]] then edges[st[2]] = true
+        elseif op == "if" then walk(st[3]); walk(st[4])
+        elseif op == "loop" or op == "block" then walk(st[2]) end
+      end
+    end
+    walk(bodies[name])
+    adj[name] = edges
+  end
+
+  local idx, low, on, stack, sccs, n = {}, {}, {}, {}, {}, 0
+  local function visit(u)
+    n = n + 1; idx[u], low[u] = n, n
+    stack[#stack + 1] = u; on[u] = true
+    for v in pairs(adj[u]) do
+      if not idx[v] then
+        visit(v)
+        if low[v] < low[u] then low[u] = low[v] end
+      elseif on[v] and idx[v] < low[u] then
+        low[u] = idx[v]
+      end
+    end
+    if low[u] == idx[u] then
+      local comp = {}
+      while true do
+        local w = table.remove(stack); on[w] = false
+        comp[#comp + 1] = w
+        if w == u then break end
+      end
+      sccs[#sccs + 1] = comp
+    end
+  end
+  for _, name in ipairs(order) do if not idx[name] then visit(name) end end
+  return sccs
+end
+
+local function copy_env(env)
+  local out = {}
+  for v, set in pairs(env) do
+    local s = {}
+    for n in pairs(set) do s[n] = true end
+    out[v] = s
+  end
+  return out
+end
+
+local function merge_env(dst, src)
+  local ch = false
+  for v, set in pairs(src) do
+    local d = dst[v]
+    if not d then d = {}; dst[v] = d end
+    for n in pairs(set) do
+      if not d[n] then d[n] = true; ch = true end
+    end
+  end
+  return ch
+end
+
+-- Analyze one function `name` given current summaries `sums`.
+local function analyze_fn(name, body, params, sums)
+  local contains = {}         -- node -> { [child_node] = true }
+  local ext_of = {}           -- node -> { [ext_child] = true } (EXT = -4)
+  local buf_of = {}           -- node -> { [buf_child] = true } (GROW_BUF = 1)
+  local life = {}             -- node -> LOCAL | RET | HEAP
+  local is_param = {}         -- param_node -> param index (1..#params)
+  local is_call = {}          -- call_node -> true
+  local sites = {}            -- list of alloc/ralloc statements
+  local calls = {}            -- list of call statements
+  local tails = {}            -- list of tail statements
+  local all_pts = {}          -- merged points-to per var (for loop-escape checking)
+  local HEAP_NODE = "HEAP"
+  life[HEAP_NODE] = HEAP
+
+  local function add_edge(a, b, tbl)
+    tbl = tbl or contains
+    local row = tbl[a]
+    if not row then row = {}; tbl[a] = row end
+    if row[b] then return false end
+    row[b] = true
+    return true
+  end
+  local function raise(node, lv)
+    if (life[node] or LOCAL) < lv then life[node] = lv; return true end
+    return false
+  end
+  local function raise_set(set, lv)
+    if not set then return false end
+    local ch = false
+    for node in pairs(set) do if raise(node, lv) then ch = true end end
+    return ch
+  end
+  local function set_var(env, dst, set)
+    if type(dst) ~= "string" then return end
+    if set and next(set) then
+      local s = {}
+      for n in pairs(set) do s[n] = true end
+      env[dst] = s
+      local ap = all_pts[dst]
+      if not ap then ap = {}; all_pts[dst] = ap end
+      for n in pairs(set) do ap[n] = true end
+    else
+      env[dst] = nil
+    end
+  end
+
+  local param_nodes = {}
+  local init_env = {}
+  for k, p in ipairs(params) do
+    local pn = "P" .. k
+    param_nodes[k] = pn
+    is_param[pn] = k
+    life[pn] = LOCAL
+    set_var(init_env, p, { [pn] = true })
+  end
+
+  local function collect(list)
+    for _, st in ipairs(list) do
+      local op = st[1]
+      if op == "alloc" or op == "ralloc" then
+        sites[#sites + 1] = st; life[st] = LOCAL
+      elseif op == "call" then
+        calls[#calls + 1] = st; is_call[st] = true; life[st] = LOCAL
+      elseif op == "tail" then
+        tails[#tails + 1] = st
+      elseif op == "if" then
+        collect(st[3]); collect(st[4])
+      elseif op == "loop" or op == "block" then
+        collect(st[2])
+      end
+    end
+  end
+  collect(body)
+
+  local changed = true
+  while changed do
+    changed = false
+    local function step_list(list, env, tag_of_var)
+      tag_of_var = tag_of_var or {}
+      local cur = env
+      for idx = 1, #list do
+        local st = list[idx]
+        local op = st[1]
+        if op == "alloc" or op == "ralloc" then
+          set_var(cur, st[2], { [st] = true })
+          tag_of_var[st[2]] = nil
+        elseif op == "const" or op == "fref" or op == "cstr" or op == "smark" then
+          set_var(cur, st[2], nil)
+          tag_of_var[st[2]] = nil
+        elseif op == "tag" then
+          set_var(cur, st[2], nil)
+          tag_of_var[st[2]] = st[3]
+        elseif op == "bin" then
+          set_var(cur, st[3], nil)
+          if st[2] == "eq" and type(st[4]) == "string" and tag_of_var[st[4]] then
+            if st[5] == hir.TABLE then tag_of_var[st[3]] = { is_table = tag_of_var[st[4]] }
+            elseif st[5] == hir.INT or st[5] == hir.FLOAT then tag_of_var[st[3]] = { is_num = tag_of_var[st[4]] }
+            else tag_of_var[st[3]] = nil end
+          else
+            tag_of_var[st[3]] = nil
+          end
+        elseif op == "mov" then
+          set_var(cur, st[2], type(st[3]) == "string" and cur[st[3]] or nil)
+          tag_of_var[st[2]] = nil
+        elseif op == "promote" then
+          if st[4] == nil then
+            set_var(cur, st[2], type(st[3]) == "string" and cur[st[3]] or nil)
+          else
+            local out = {}
+            local src = type(st[3]) == "string" and cur[st[3]]
+            if src then
+              for a in pairs(src) do
+                if is_param[a] or is_call[a] or life[a] == HEAP then out[a] = true end
+                if contains[a] then for b in pairs(contains[a]) do out[b] = true end end
+              end
+            end
+            set_var(cur, st[2], out)
+          end
+          tag_of_var[st[2]] = nil
+        elseif op == "load" then
+          local out = {}
+          local src = type(st[3]) == "string" and cur[st[3]]
+          local tbl = st[4] == hir.EXT and ext_of or (st[4] == hir.GROW_BUF and buf_of or contains)
+          if src then
+            for a in pairs(src) do
+              if is_param[a] or is_call[a] or life[a] == HEAP then out[a] = true end
+              if tbl[a] then for b in pairs(tbl[a]) do out[b] = true end end
+            end
+          end
+          set_var(cur, st[2], out)
+          tag_of_var[st[2]] = nil
+        elseif op == "store" then
+          local oset = type(st[2]) == "string" and cur[st[2]]
+          local vset = type(st[4]) == "string" and cur[st[4]]
+          if oset and vset then
+            for a in pairs(oset) do
+              for b in pairs(vset) do
+                if is_param[a] or life[a] == HEAP then
+                  if raise(b, HEAP) then changed = true end
+                else
+                  if add_edge(a, b) then changed = true end
+                  if st[3] == hir.EXT and add_edge(a, b, ext_of) then changed = true end
+                  if st[3] == hir.GROW_BUF and add_edge(a, b, buf_of) then changed = true end
+                end
+              end
+            end
+          end
+        elseif op == "addr" then
+          set_var(cur, st[2], type(st[3]) == "string" and cur[st[3]] or nil)
+          tag_of_var[st[2]] = nil
+        elseif op == "rload" or op == "kget" then
+          set_var(cur, st[2], nil)
+          tag_of_var[st[2]] = nil
+        elseif op == "ffi" then
+          if st[3] ~= "memcpy" then
+            for j = 5, #st do
+              if type(st[j]) == "string" and raise_set(cur[st[j]], HEAP) then changed = true end
+            end
+          end
+          set_var(cur, st[2], nil)
+          tag_of_var[st[2]] = nil
+        elseif op == "calli" then
+          for _, a in ipairs(st[4]) do
+            if type(a) == "string" and raise_set(cur[a], HEAP) then changed = true end
+          end
+          set_var(cur, st[2], { [HEAP_NODE] = true })
+          tag_of_var[st[2]] = nil
+        elseif op == "taili" then
+          for _, a in ipairs(st[3]) do
+            if type(a) == "string" and raise_set(cur[a], HEAP) then changed = true end
+          end
+          return cur, true
+        elseif op == "call" then
+          local sum = sums[st[3]]
+          if sum then
+            local res = sum.returns_fresh and { [st] = true } or { [HEAP_NODE] = true }
+            for k, a in ipairs(st[4]) do
+              local aset = type(a) == "string" and cur[a]
+              if aset then
+                if sum.param_heap[k] then
+                  if raise_set(aset, HEAP) then changed = true end
+                elseif sum.param_ret[k] then
+                  if sum.returns_fresh then
+                    for b in pairs(aset) do if add_edge(st, b) then changed = true end end
+                  else
+                    for b in pairs(aset) do res[b] = true end
+                  end
+                end
+              end
+            end
+            set_var(cur, st[2], res)
+          else
+            for _, a in ipairs(st[4]) do
+              if type(a) == "string" and raise_set(cur[a], HEAP) then changed = true end
+            end
+            set_var(cur, st[2], { [HEAP_NODE] = true })
+          end
+          tag_of_var[st[2]] = nil
+        elseif op == "tail" then
+          local sum = sums[st[2]]
+          local min_lv = name == "main" and HEAP or RET
+          for k, a in ipairs(st[3]) do
+            local aset = type(a) == "string" and cur[a]
+            if aset then
+              if not sum or sum.param_heap[k] then
+                if raise_set(aset, HEAP) then changed = true end
+              else
+                if raise_set(aset, min_lv) then changed = true end
+              end
+            end
+          end
+          return cur, true
+        elseif op == "ret" then
+          local ret_lv = name == "main" and HEAP or RET
+          if type(st[2]) == "string" and raise_set(cur[st[2]], ret_lv) then changed = true end
+          return cur, true
+        elseif op == "halt" or op == "break" or op == "cont" then
+          return cur, true
+        elseif op == "if" then
+          -- If the branch tests `tag(x) == TABLE` and `x` can never point to any object, the then-arm is unreachable.
+          local tinfo = type(st[2]) == "string" and tag_of_var[st[2]]
+          local skip_then = type(tinfo) == "table" and tinfo.is_table
+                            and not (type(tinfo.is_table) == "string" and cur[tinfo.is_table])
+          local t_env, t_dead = nil, true
+          if not skip_then then
+            local te = copy_env(cur)
+            if type(tinfo) == "table" and tinfo.is_num and type(tinfo.is_num) == "string" then
+              te[tinfo.is_num] = nil
+            end
+            t_env, t_dead = step_list(st[3], te, {})
+          end
+          local e_env, e_dead = step_list(st[4], copy_env(cur), {})
+          if t_dead and e_dead then return cur, true end
+          if t_dead then cur = e_env
+          elseif e_dead then cur = t_env
+          else cur = t_env; merge_env(cur, e_env) end
+          tag_of_var = {}
+        elseif op == "loop" then
+          local loop_env = copy_env(cur)
+          while true do
+            local out_env = step_list(st[2], copy_env(loop_env), {})
+            if not merge_env(loop_env, out_env) then break end
+          end
+          cur = loop_env
+          tag_of_var = {}
+        elseif op == "block" then
+          local b_env = step_list(st[2], copy_env(cur), {})
+          merge_env(cur, b_env)
+          tag_of_var = {}
+        end
+      end
+      return cur, false
+    end
+
+    step_list(body, copy_env(init_env), {})
+
+    -- Propagate containment: if `a` contains `b`, `life[b] >= life[a]`.
+    for a, row in pairs(contains) do
+      local la = life[a] or LOCAL
+      if la > LOCAL then
+        for b in pairs(row) do if raise(b, la) then changed = true end end
+      end
+    end
+  end
+
+  local summary = { param_heap = {}, param_ret = {}, returns_fresh = false }
+  for k, pn in ipairs(param_nodes) do
+    if life[pn] == HEAP then summary.param_heap[k] = true
+    elseif life[pn] == RET then summary.param_ret[k] = true end
+  end
+  if name ~= "main" then
+    for _, st in ipairs(sites) do if life[st] == RET then summary.returns_fresh = true; break end end
+    if not summary.returns_fresh then
+      for _, st in ipairs(calls) do
+        if life[st] == RET and sums[st[3]] and sums[st[3]].returns_fresh then
+          summary.returns_fresh = true; break
+        end
+      end
+    end
+  end
+  return { pts = all_pts, contains = contains, life = life, sites = sites, calls = calls, tails = tails,
+           summary = summary }
+end
+
+local function same_summary(a, b)
+  if a.returns_fresh ~= b.returns_fresh then return false end
+  for k, v in pairs(a.param_heap) do if b.param_heap[k] ~= v then return false end end
+  for k, v in pairs(b.param_heap) do if a.param_heap[k] ~= v then return false end end
+  for k, v in pairs(a.param_ret) do if b.param_ret[k] ~= v then return false end end
+  for k, v in pairs(b.param_ret) do if a.param_ret[k] ~= v then return false end end
+  return true
+end
+
+-- Check whether any `LOCAL` (R_T) node allocated inside `loop_st` escapes that loop
+-- (held by a variable live at loop entry/exit, or contained by an object allocated outside `loop_st`).
+local function loop_is_scoped(loop_st, info, lv)
+  local inside = {}
+  local has_t = false
+  local function mark_inside(list)
+    for _, st in ipairs(list) do
+      local op = st[1]
+      if (op == "alloc" or op == "ralloc") and st[4] == R_T then inside[st] = true; has_t = true
+      elseif op == "call" and st.dest == R_T then inside[st] = true; has_t = true
+      elseif op == "if" then mark_inside(st[3]); mark_inside(st[4])
+      elseif op == "loop" or op == "block" then mark_inside(st[2]) end
+    end
+  end
+  mark_inside(loop_st[2])
+  if not has_t then return false end
+
+  local function escapes_via(var_set)
+    for v in pairs(var_set or {}) do
+      local set = info.pts[v]
+      if set then
+        for n in pairs(set) do if inside[n] then return true end end
+      end
+    end
+    return false
+  end
+  if escapes_via(lv.arms[loop_st]) or escapes_via(lv.after[loop_st]) then return false end
+
+  for a, row in pairs(info.contains) do
+    if not inside[a] then
+      for b in pairs(row) do if inside[b] then return false end end
+    end
+  end
+  return true
+end
+
+-- Insert `smark`/`sreset` for the function body and any provably scoped inner loops.
+local function insert_scopes(body, info)
+  local uses_t = false
+  for _, st in ipairs(info.sites) do if st[4] == R_T then uses_t = true; break end end
+  if not uses_t then
+    for _, st in ipairs(info.calls) do if st.dest == R_T then uses_t = true; break end end
+  end
+  if not uses_t then return body end
+
+  local lv = lower.analyze(body)
+  local scoped_loops = {}
+  local function find_loops(list)
+    for _, st in ipairs(list) do
+      if st[1] == "loop" then
+        if loop_is_scoped(st, info, lv) then scoped_loops[st] = true end
+        find_loops(st[2])
+      elseif st[1] == "if" then find_loops(st[3]); find_loops(st[4])
+      elseif st[1] == "block" then find_loops(st[2]) end
+    end
+  end
+  find_loops(body)
+
+  local fn_mark = hir.temp()
+  local loop_depth = {}
+
+  local function rewrite(list)
+    local out = {}
+    for _, st in ipairs(list) do
+      local op = st[1]
+      if op == "ret" or op == "tail" or op == "taili" then
+        out[#out + 1] = { "sreset", fn_mark }
+        out[#out + 1] = st
+      elseif op == "break" or op == "cont" then
+        local d = st[2] or 0
+        local target_idx = #loop_depth - d
+        local reset_mark
+        for k = target_idx, #loop_depth do
+          if loop_depth[k] then reset_mark = loop_depth[k]; break end
+        end
+        if reset_mark then out[#out + 1] = { "sreset", reset_mark } end
+        out[#out + 1] = st
+      elseif op == "if" then
+        local c = {}
+        for k, v in pairs(st) do c[k] = v end
+        c[3], c[4] = rewrite(st[3]), rewrite(st[4])
+        out[#out + 1] = c
+      elseif op == "block" then
+        loop_depth[#loop_depth + 1] = false
+        local c = {}
+        for k, v in pairs(st) do c[k] = v end
+        c[2] = rewrite(st[2])
+        loop_depth[#loop_depth] = nil
+        out[#out + 1] = c
+      elseif op == "loop" then
+        local m = scoped_loops[st] and hir.temp() or false
+        loop_depth[#loop_depth + 1] = m
+        local inner = rewrite(st[2])
+        loop_depth[#loop_depth] = nil
+        if m then
+          table.insert(inner, 1, { "smark", m })
+          inner[#inner + 1] = { "sreset", m }
+        end
+        local c = {}
+        for k, v in pairs(st) do c[k] = v end
+        c[2] = inner
+        out[#out + 1] = c
+      else
+        out[#out + 1] = st
+      end
+    end
+    return out
+  end
+
+  local wrapped = rewrite(body)
+  table.insert(wrapped, 1, { "smark", fn_mark })
+  return wrapped
+end
+
+-- Run the escape proof over all expanded HIR functions `bodies[name]`.
+function escape.analyze(bodies, prog, order)
+  local sums, infos = {}, {}
+  for _, name in ipairs(order) do
+    sums[name] = { param_heap = {}, param_ret = {}, returns_fresh = false }
+  end
+  local sccs = call_graph_sccs(bodies, order)
+  for _, comp in ipairs(sccs) do
+    local changed = true
+    while changed do
+      changed = false
+      for _, name in ipairs(comp) do
+        local info = analyze_fn(name, bodies[name], prog[name].params, sums)
+        infos[name] = info
+        if not same_summary(sums[name], info.summary) then
+          sums[name] = info.summary
+          changed = true
+        end
+      end
+    end
+  end
+
+  for _, name in ipairs(order) do
+    local info = infos[name]
+    for _, st in ipairs(info.sites) do
+      st[4] = LIFE_TO_REGION[info.life[st] or HEAP]
+    end
+    for _, st in ipairs(info.calls) do
+      local sum = sums[st[3]]
+      if sum and sum.returns_fresh then
+        st.dest = LIFE_TO_REGION[info.life[st] or HEAP]
+      else
+        st.dest = R_HEAP
+      end
+    end
+    for _, st in ipairs(info.tails) do
+      st.dest = (name ~= "main") and R_D or R_HEAP
+    end
+    bodies[name] = insert_scopes(bodies[name], info)
+  end
+end
+
+return escape

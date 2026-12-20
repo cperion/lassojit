@@ -9,7 +9,7 @@
 typedef uint64_t Val;
 typedef struct State State;
 typedef struct Box Box;
-enum { INT = 1, ARRAY, TABLE, FLOAT };
+enum { INT = 1, ARRAY, TABLE, FLOAT, RAW };
 
 // A word is one of three things (NaN-boxing):
 //   a double      its own bits, any but a NaN other than CANON_NAN: every word below INT_TAG
@@ -18,10 +18,18 @@ enum { INT = 1, ARRAY, TABLE, FLOAT };
 // Doubles cost nothing: a float register and a word hold the same bits. The NaNs a double can be are
 // made one (canon), so the words above it are free for the tags.
 enum { HEADER_WORDS = 4 };
+// Physical header flags for the Immix collector (docs/MEMORY.md §1).
+#define BOX_RAW    0x01u   // payload is raw bytes (not traced)
+#define BOX_LARGE  0x02u   // large object (> 8 KiB), individually allocated
+#define BOX_S0     0x04u   // on scope stack S0 (not heap-managed)
+#define BOX_S1     0x08u   // on scope stack S1 (not heap-managed)
+
 struct Box {
-    Box *next;
-    size_t size;
-    Val words[];  // Header and payload share one array so HIR offsets -4..-1 are valid.
+    uint32_t size;     // payload size: Val words (traced) or bytes (BOX_RAW)
+    uint32_t mark;     // mark epoch (live iff mark == heap.epoch)
+    uint32_t flags;    // BOX_RAW | BOX_LARGE | BOX_S0 | BOX_S1
+    uint32_t pad;      // 16-byte physical header, 8-byte aligned payload
+    Val words[];       // Header (-4..-1) and payload (0..size-1) share one array.
 };
 #define CANON_NAN 0x7ff8000000000000ull
 #define INT_TAG   0xfff9000000000000ull
@@ -32,6 +40,7 @@ static inline AI Val *payload(Box *p) { return p->words + HEADER_WORDS; }
 static inline AI Box *box(Val x) { return (Box *)(uintptr_t)(x & PAYLOAD); }
 static inline AI Val pointer(const Box *p) { return PTR_TAG | (Val)(uintptr_t)p; }
 static inline AI int is_int(Val x) { return (x >> 48) == (INT_TAG >> 48); }
+static inline AI int is_ptr(Val x) { return (x >> 48) == (PTR_TAG >> 48); }
 static inline AI int is_double(Val x) { return x < INT_TAG; }
 static inline AI Val mkint(int32_t n) { return INT_TAG | (uint32_t)n; }
 static inline AI int32_t int_value(Val x) { return (int32_t)(uint32_t)x; }
@@ -50,6 +59,10 @@ static inline AI int number_of(Val x, double *d) {
 }
 // A number as an integer, as C takes it: a double is truncated.
 static inline AI int64_t integer_of(Val x) { return is_int(x) ? int_value(x) : (int64_t)double_value(x); }
+// Base byte pointer of raw memory: payload of a RAW object, or a C address (number).
+static inline AI char *raw_base(Val x) {
+    return is_ptr(x) ? (char *)payload(box(x)) : (char *)(uintptr_t)integer_of(x);
+}
 
 static inline AI Val tag(Val x) {
     return is_double(x) ? mkint(FLOAT) : is_int(x) ? mkint(INT) : payload(box(x))[-1];
@@ -70,13 +83,26 @@ static inline AI int truth(Val x) {
 #endif
 #define VM_CC __attribute__((preserve_none))
 
+typedef struct Slab Slab;
+typedef struct {
+    char *cur, *limit, *slab_start;
+    Slab *slab;
+    size_t base_offset;
+} Scope;
+
 // Code header: the run pointer for helpers and the current frame-stack limit.
 struct State {
-    Val (*alloc)(State *, Val);
+    char *cur, *limit;                       // Immix small-object bump pointer
+    Val (*alloc_slow)(State *, Val *, Val, uint32_t, uint32_t);
+    Val (*ralloc_slow)(State *, Val *, Val, uint32_t, uint32_t);
+    Val (*salloc_slow)(State *, int, Val);
+    Val (*sralloc_slow)(State *, int, Val);
+    void (*scope_reset)(State *, int, size_t);
     Val *(*grow)(State *, Val *, size_t);
     Val *fp, *mbase, *mend;
     size_t fields;
-    Box *heap;
+    int audit;                               // mirror of heap.audit for fast sreset check
+    Scope scope[2];                          // Goose-style destination scope stacks S0, S1
     Val r[NREGS], t[NTEMPS], out;
     double f[NFREGS];                        // the float registers, across an exit (vm.lua: cells' homes)
 };

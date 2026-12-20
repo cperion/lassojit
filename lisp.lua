@@ -214,7 +214,7 @@ local function compile_function(params, body, world, captures)
       local x = assert(env[e], "unbound variable: " .. e)
       if not boxed[x] then return x end
       local t = temp()
-      emit { "aget", t, x, alu.int(0) }
+      emit { "load", t, x, alu.int(0) }
       return t
     end
     local t = temp()
@@ -280,8 +280,8 @@ local function compile_function(params, body, world, captures)
       local name = b[1] .. "'" .. nlets
       if boxed_in(e, b[1], 2) then
         local v = operand(b[2], inner)
-        emit { "anew", name, alu.int(1) }
-        emit { "aset", name, alu.int(0), v }
+        emit { "alloc", name, alu.int(1) }
+        emit { "store", name, alu.int(0), v }
         boxed[name] = true
       else compile(b[2], inner, name, false) end
       inner[b[1]] = name
@@ -299,7 +299,7 @@ local function compile_function(params, body, world, captures)
     local x = assert(env[e[2]], "set!: unbound variable")
     if boxed[x] then
       local v = operand(e[3], env)
-      emit { "aset", x, alu.int(0), v }
+      emit { "store", x, alu.int(0), v }
       return result(v, dst, tail)
     end
     compile(e[3], env, x, false)
@@ -387,6 +387,22 @@ local function compile_function(params, body, world, captures)
   forms.len = op(1, function(d, a) return { "alen", d, a[1] } end)
   forms.aref = op(2, function(d, a) return { "aget", d, a[1], a[2] } end)
   forms["aset!"] = act(3, function(a) return { "aset", a[1], a[2], a[3] } end, 3)
+  forms.grow = function(e, _, dst, tail)
+    assert(#e == 1 or #e == 2, "grow: expects 0 or 1 argument")
+    local kind = #e == 2 and quoted(e[2]) or "empty"
+    local d = into(dst, tail)
+    emit { "gnew", d, kind }
+    done(d, tail)
+  end
+  forms["push!"] = act(2, function(a) return { "gpush", a[1], a[2] } end, 2)
+  forms.str = function(e, _, dst, tail)
+    assert(#e == 2 and text_of(e[2]), "str: expects a string literal")
+    local d = into(dst, tail)
+    emit { "snew", d, text_of(e[2]) }
+    done(d, tail)
+  end
+  forms["raw-alloc"] = op(1, function(d, a) return { "ralloc", d, a[1] } end)
+  forms["raw-addr"] = op(1, function(d, a) return { "addr", d, a[1] } end)
   forms.table = op(0, function(d) return { "tnew", d } end)
   forms.meta = op(1, function(d, a) return { "tmeta", d, a[1] } end)
   forms["setmeta!"] = act(2, function(a) return { "tsetmeta", a[1], a[2] } end, 2)
@@ -411,10 +427,10 @@ local function compile_function(params, body, world, captures)
   -- A closure of `lifted`, a function (self ...), capturing `names` from env.
   local function closure(lifted, names, env, dst, tail)
     local d, f = into(dst, tail), temp()
-    emit { "anew", d, alu.int(1 + #names) }
+    emit { "alloc", d, alu.int(1 + #names) }
     emit { "fref", f, lifted }
-    emit { "aset", d, alu.int(0), f }
-    for k, n in ipairs(names) do emit { "aset", d, alu.int(k), env[n] } end   -- a box, not its value
+    emit { "store", d, alu.int(0), f }
+    for k, n in ipairs(names) do emit { "store", d, alu.int(k), env[n] } end   -- a box, not its value
     done(d, tail)
   end
   forms.lambda = function(e, env, dst, tail)
@@ -445,7 +461,7 @@ local function compile_function(params, body, world, captures)
   forms.funcall = function(e, env, dst, tail)
     local a = operands(args_of(e, 2), env)
     local f, code = a[1], temp()
-    emit { "aget", code, f, alu.int(0) }
+    emit { "load", code, f, alu.int(0) }
     if tail then emit { "taili", code, a }
     else emit { "calli", into(dst, tail), code, a } end
   end
@@ -453,7 +469,7 @@ local function compile_function(params, body, world, captures)
     assert(type(e[2]) == "string" and type(e[3]) == "string", "ccall: (ccall name sig e ...)")
     local a = operands(args_of(e, 4), env)
     local d = into(dst, tail)
-    emit { "ccall", d, e[2], e[3], unpack(a) }
+    emit { "ccall", d, e[2], e[3], table.unpack(a) }
     done(d, tail)
   end
   -- C memory: the offset of element i of field f, as an operand
@@ -552,7 +568,7 @@ local function compile_function(params, body, world, captures)
       assert(#e - 1 == c.arity, head .. ": expects " .. c.arity .. " arguments")
       local a = operands(args_of(e, 2), env)
       local d = into(dst, tail)
-      emit { "ccall", d, c.cname, c.sig, unpack(a) }
+      emit { "ccall", d, c.cname, c.sig, table.unpack(a) }
       return done(d, tail)
     end
     assert(type(head) == "string" and defs[head], "unknown function or form: " .. tostring(head))
@@ -577,14 +593,14 @@ local function compile_function(params, body, world, captures)
   end
   for k, c in ipairs(captures or {}) do              -- what a lambda captured, from self
     local x = c[1] .. "'c"
-    emit { "aget", x, "self'", alu.int(k) }
+    emit { "load", x, "self'", alu.int(k) }
     env[c[1]], boxed[x] = x, c[2]
   end
   for _, p in ipairs(params) do
     if env[p] == p .. "'" and boxed_in(body, p) then
       local x = p .. "'b"
-      emit { "anew", x, alu.int(1) }
-      emit { "aset", x, alu.int(0), p .. "'" }
+      emit { "alloc", x, alu.int(1) }
+      emit { "store", x, alu.int(0), p .. "'" }
       env[p], boxed[x] = x, true
     end
   end

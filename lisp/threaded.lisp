@@ -46,10 +46,10 @@
 (define (op-halt code ops reg pc acc)  acc)
 
 (define (handlers)
-  (let ((ops (array 9)))
-    (aset! ops 0 (fn op-load)) (aset! ops 1 (fn op-store)) (aset! ops 2 (fn op-const))
-    (aset! ops 3 (fn op-add))  (aset! ops 4 (fn op-mul))   (aset! ops 5 (fn op-lt))
-    (aset! ops 6 (fn op-jz))   (aset! ops 7 (fn op-jmp))   (aset! ops 8 (fn op-halt))
+  (let ((ops (grow 'val)))
+    (push! ops (fn op-load)) (push! ops (fn op-store)) (push! ops (fn op-const))
+    (push! ops (fn op-add))  (push! ops (fn op-mul))   (push! ops (fn op-lt))
+    (push! ops (fn op-jz))   (push! ops (fn op-jmp))   (push! ops (fn op-halt))
     ops))
 
-(define (main n) (next (program n) (handlers) (array 4) 0 0))
+(define (main n) (if (int? n) (next (program n) (handlers) (array 4) 0 0) -1))

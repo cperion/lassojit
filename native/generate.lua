@@ -29,7 +29,7 @@ local function generate(op, signature, body, kinds)
   local operand = {}
   local function variants(i, suffix)
     if i > #signature then
-      local code = body(unpack(operand))
+      local code = body(table.unpack(operand))
       if not code then return end
       emit(("VM_CC uintptr_t st_%s%s(PARAMS) { %s }"):format(op, suffix, code))
       return
@@ -65,8 +65,89 @@ local function step(name, sig, body, kinds)
 end
 step("mov", "DA", function(d,a) return d.."="..a..";" end)
 step("tag", "DA", function(d,a) return d.."=tag("..a..");" end)
-step("alloc", "DA", function(d,a) return d.."=S->alloc(S,"..a..");" end)
--- HIR checks the object and index before access (expand.lua).
+-- Immix bump-pointer fast path (objects <= 128 B); slow path saves live word registers and
+-- passes safepoint metadata packed in ID = (extent << 11) | mask (docs/MEMORY.md §2.2).
+step("alloc", "DA", function(d,a)
+  return "{ Val _len="..a.."; int32_t _n=int_value(_len);"
+    .. " size_t _c=_n ? (size_t)_n : S->fields;"
+    .. " size_t _bytes=sizeof(Box)+(HEADER_WORDS+_c)*sizeof(Val);"
+    .. " char *_p=S->cur;"
+    .. " if (__builtin_expect(is_int(_len) && _n>=0 && _bytes<=128 && (uintptr_t)S->limit-(uintptr_t)_p>=_bytes, 1)) {"
+    .. " S->cur=_p+_bytes; Box *_b=(Box *)_p;"
+    .. " _b->size=(uint32_t)_c; _b->mark=0; _b->flags=0; _b->pad=0;"
+    .. " Val _z=mkint(0); __asm__ volatile(\"\" : \"+r\"(_z));"
+    .. " for (size_t _i=0; _i<HEADER_WORDS+_c; ++_i) _b->words[_i]=_z;"
+    .. " "..d.."=pointer(_b);"
+    .. " } else {"
+    .. " S->r[0]=r0; S->r[1]=r1; S->r[2]=r2; S->r[3]=r3; S->r[4]=r4; S->r[5]=r5; S->r[6]=r6; S->r[7]=r7;"
+    .. " S->t[0]=t0; S->t[1]=t1; S->t[2]=t2;"
+    .. " uint32_t _id=(uint32_t)(uintptr_t)ID;"
+    .. " "..d.."=S->alloc_slow(S,fp,_len,_id>>11,_id&0x7ffu);"
+    .. " } }"
+end)
+step("ralloc", "DA", function(d,a)
+  return "{ Val _len="..a.."; int32_t _n=int_value(_len);"
+    .. " size_t _raw=((size_t)_n+7u)&~(size_t)7u;"
+    .. " size_t _bytes=sizeof(Box)+HEADER_WORDS*sizeof(Val)+_raw;"
+    .. " char *_p=S->cur;"
+    .. " if (__builtin_expect(is_int(_len) && _n>=0 && _bytes<=128 && (uintptr_t)S->limit-(uintptr_t)_p>=_bytes, 1)) {"
+    .. " S->cur=_p+_bytes; Box *_b=(Box *)_p;"
+    .. " _b->size=(uint32_t)_n; _b->mark=0; _b->flags=BOX_RAW; _b->pad=0;"
+    .. " Val *_pay=payload(_b); _pay[-1]=mkint(RAW); _pay[-2]=mkint(0); _pay[-3]=mkint(0); _pay[-4]=_len;"
+    .. " uint64_t _z=0; __asm__ volatile(\"\" : \"+r\"(_z));"
+    .. " for (size_t _i=0; _i<_raw/8; ++_i) _pay[_i]=_z;"
+    .. " "..d.."=pointer(_b);"
+    .. " } else {"
+    .. " S->r[0]=r0; S->r[1]=r1; S->r[2]=r2; S->r[3]=r3; S->r[4]=r4; S->r[5]=r5; S->r[6]=r6; S->r[7]=r7;"
+    .. " S->t[0]=t0; S->t[1]=t1; S->t[2]=t2;"
+    .. " uint32_t _id=(uint32_t)(uintptr_t)ID;"
+    .. " "..d.."=S->ralloc_slow(S,fp,_len,_id>>11,_id&0x7ffu);"
+    .. " } }"
+end)
+step("addr", "DA", function(d,a)
+  return d.."=mknumber((int64_t)(uintptr_t)raw_base("..a.."));"
+end)
+-- Scope-stack (S0, S1) bump-pointer allocation and mark/reset stencils (docs/MEMORY.md §3).
+for sidx = 0, 1 do
+  local flag = sidx == 0 and "BOX_S0" or "BOX_S1"
+  local sc = ("S->scope[%d]"):format(sidx)
+  step("salloc"..sidx, "DA", function(d,a)
+    return "{ Val _len="..a.."; int32_t _n=int_value(_len);"
+      .. " size_t _c=_n ? (size_t)_n : S->fields;"
+      .. " size_t _bytes=sizeof(Box)+(HEADER_WORDS+_c)*sizeof(Val);"
+      .. " char *_p="..sc..".cur;"
+      .. " if (__builtin_expect(is_int(_len) && _n>=0 && _bytes<=128 && (uintptr_t)"..sc..".limit-(uintptr_t)_p>=_bytes, 1)) {"
+      .. " "..sc..".cur=_p+_bytes; Box *_b=(Box *)_p;"
+      .. " _b->size=(uint32_t)_c; _b->mark=0; _b->flags="..flag.."; _b->pad=0;"
+      .. " Val _z=mkint(0); __asm__ volatile(\"\" : \"+r\"(_z));"
+      .. " for (size_t _i=0; _i<HEADER_WORDS+_c; ++_i) _b->words[_i]=_z;"
+      .. " "..d.."=pointer(_b);"
+      .. " } else { "..d.."=S->salloc_slow(S,"..sidx..",_len); } }"
+  end)
+  step("sralloc"..sidx, "DA", function(d,a)
+    return "{ Val _len="..a.."; int32_t _n=int_value(_len);"
+      .. " size_t _raw=((size_t)_n+7u)&~(size_t)7u;"
+      .. " size_t _bytes=sizeof(Box)+HEADER_WORDS*sizeof(Val)+_raw;"
+      .. " char *_p="..sc..".cur;"
+      .. " if (__builtin_expect(is_int(_len) && _n>=0 && _bytes<=128 && (uintptr_t)"..sc..".limit-(uintptr_t)_p>=_bytes, 1)) {"
+      .. " "..sc..".cur=_p+_bytes; Box *_b=(Box *)_p;"
+      .. " _b->size=(uint32_t)_n; _b->mark=0; _b->flags="..flag.."|BOX_RAW; _b->pad=0;"
+      .. " Val *_pay=payload(_b); _pay[-1]=mkint(RAW); _pay[-2]=mkint(0); _pay[-3]=mkint(0); _pay[-4]=_len;"
+      .. " uint64_t _z=0; __asm__ volatile(\"\" : \"+r\"(_z));"
+      .. " for (size_t _i=0; _i<_raw/8; ++_i) _pay[_i]=_z;"
+      .. " "..d.."=pointer(_b);"
+      .. " } else { "..d.."=S->sralloc_slow(S,"..sidx..",_len); } }"
+  end)
+  step("smark"..sidx, "D", function(d)
+    return d.."=mknumber((int64_t)("..sc..".base_offset+(size_t)("..sc..".cur-"..sc..".slab_start)));"
+  end)
+  step("sreset"..sidx, "A", function(a)
+    return "{ size_t _m=(size_t)integer_of("..a..");"
+      .. " if (__builtin_expect(!S->audit && _m>="..sc..".base_offset && "..sc..".slab!=NULL, 1)) {"
+      .. " "..sc..".cur="..sc..".slab_start+(_m-"..sc..".base_offset);"
+      .. " } else { S->scope_reset(S,"..sidx..",_m); } }"
+  end)
+end
 step("load", "DAB", function(d,a,b) return d.."=payload(box("..a.."))[int_value("..b..")];" end)
 step("store", "DAB", function(d,a,b) return "payload(box("..d.."))[int_value("..a..")]="..b..";" end)
 -- Fixed fields, including header words, use a patched byte displacement.
@@ -91,6 +172,7 @@ end
 for _, sense in ipairs { "", "t" } do
   generate("branchint"..sense, "A", function(a) return transfer("is_int("..a..")", sense) end)
   generate("branchfloat"..sense, "A", function(a) return transfer("is_double("..a..")", sense) end)
+  generate("branchtable"..sense, "A", function(a) return transfer("is_ptr("..a..") && payload(box("..a.."))[-1]==mkint(TABLE)", sense) end)
   generate("branchnonneg"..sense, "A", function(a) return transfer("int_value("..a..")>=0", sense) end)
 end
 for p, o in pairs(cmp) do
@@ -139,6 +221,10 @@ end
 step("unboxd", "DA", function(d,a) return ("%s=double_value(%s);"):format(d,a) end, "fw")
 step("fmov", "DA", function(d,a) return ("%s=%s;"):format(d,a) end, "ff")
 step("box", "DA", function(d,a) return ("%s=mkdouble(%s);"):format(d,a) end, "wf")
+-- Dynamic pointer + INT byte offset for unfused raw loads/stores.
+step("addp", "DA", function(d,a)
+  return ("{ double _x=0; number_of(%s,&_x); %s=mkdouble(_x+(double)int_value(%s)); }"):format(d,d,a)
+end)
 
 -- The FFI (backend.lua), one stencil of each kind per C type (hir.CTYPES; ptr, cstr and bool are i64,
 -- i64 and u8). A number crosses converted to the C type (a double truncated to an integer type); what
@@ -153,7 +239,7 @@ local CTYPES = { { "i8", "int8_t" }, { "u8", "uint8_t" }, { "i16", "int16_t" }, 
   { "f32", "float" }, { "f64", "double" } }
 local CALL = "int64_t *gi=(int64_t *)GA; double *gd=(double *)(GA+6); "
   .. "void *fn=(void *)(uintptr_t)integer_of(GB[0]); "
-local ADDR = "char *p=(char *)(uintptr_t)integer_of(%s)+(intptr_t)ID; "
+local ADDR = "char *p=raw_base(%s)+(intptr_t)ID; "
 local function boxed(d) return ("%s=mkdouble(r);"):format(d) end
 for _, ct in ipairs(CTYPES) do
   local t, c = ct[1], ct[2]
@@ -166,6 +252,10 @@ for _, ct in ipairs(CTYPES) do
       return ("{ "..ADDR..c.." y; memcpy(&y,p,sizeof y); double r=y; "..boxed(d).." }"):format(a)
     end)
     step(t.."st", "AB", function(a,b) return ("{ "..ADDR..from.."memcpy(p,&y,sizeof y); }"):format(a,b) end)
+    if t == "f64" then
+      step("f64ldx", "DA", function(d,a) return ("{ "..ADDR.."double y; memcpy(&y,p,sizeof y); %s=y; }"):format(a,d) end, "fw")
+      step("f64stx", "AB", function(a,b) return ("{ "..ADDR.."double y=%s; memcpy(p,&y,sizeof y); }"):format(a,b) end, "wf")
+    end
   else
     step(t.."arg", "DA", function(d,a) return ("%s=(Val)(int64_t)("..c..")integer_of(%s);"):format(d,a) end)
     step(t.."cc", "D", function(d)
@@ -179,6 +269,15 @@ for _, ct in ipairs(CTYPES) do
     end)
   end
 end
+-- Fast scaled element-indexed stencils for proven RAW buffers (typed grows: u8, i32, f64).
+step("u8ld1", "DAB", function(d,a,b) return d.."=mkint(((uint8_t *)payload(box("..a..")))[int_value("..b..")]);" end)
+step("u8st1", "DAB", function(d,a,b) return "((uint8_t *)payload(box("..d..")))[int_value("..a..")]=(uint8_t)int_value("..b..");" end)
+step("i32ld4", "DAB", function(d,a,b) return d.."=mkint(((int32_t *)payload(box("..a..")))[int_value("..b..")]);" end)
+step("i32st4", "DAB", function(d,a,b) return "((int32_t *)payload(box("..d..")))[int_value("..a..")]=int_value("..b..");" end)
+step("f64ld8", "DAB", function(d,a,b) return d.."=mkdouble(((double *)payload(box("..a..")))[int_value("..b..")]);" end)
+step("f64st8", "DAB", function(d,a,b) return "((double *)payload(box("..d..")))[int_value("..a..")]=double_value("..b..");" end)
+step("f64ld8x", "DAB", function(d,a,b) return d.."=((double *)payload(box("..a..")))[int_value("..b..")];" end, "fww")
+step("f64st8x", "DAB", function(d,a,b) return "((double *)payload(box("..d..")))[int_value("..a..")]="..b..";" end, "wwf")
 step("voidcc", "D", function(d) return CALL .. ("((CFunI *)fn)(CARGS(gi,gd)); %s=mkint(0);"):format(d) end)
 
 -- A branch on an INT: only zero is false.
@@ -187,8 +286,8 @@ generate("branchi", "A", function(a)
 end)
 
 -- LIMIT is adjacent to the code, so the fast path doesn't load State.
-step("bumpM", "", function() return "fp=(Val *)((char *)fp+(intptr_t)ID);" end)
-step("ensureM", "", function()
+step("bumpfp", "", function() return "fp=(Val *)((char *)fp+(intptr_t)ID);" end)
+step("ensurefp", "", function()
   return "if ((uintptr_t)fp+(uintptr_t)ID > (uintptr_t)LIMIT) fp=S->grow(S,fp,(size_t)ID);"
 end)
 generate("jump", "", function() return "TAIL TARGET(ARGS);" end)

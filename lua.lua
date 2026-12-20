@@ -21,7 +21,7 @@ local hir = require "hir"
 
 local lua = {}
 
-local NIL, FALSE, TRUE, FUNC = 5, 6, 7, 8        -- tags, after hir's INT ARRAY TABLE FLOAT
+local NIL, FALSE, TRUE, FUNC = 6, 7, 8, 9        -- tags, after hir's INT ARRAY TABLE FLOAT RAW
 lua.NIL, lua.FALSE, lua.TRUE, lua.FUNC = NIL, FALSE, TRUE, FUNC
 
 ---------------------------------------------------------------------------------------------------------
@@ -531,11 +531,16 @@ local function compile_function(f)
   -- Field `key` of table t, into d: nil when absent. Its shape promoted, the slot is a constant.
   local function field(d, t, key)
     check(t, hir.TABLE, function()
-      local s, x, c = temp(), temp(), temp()
+      local s, x, c, e, b, i = temp(), temp(), temp(), temp(), temp(), temp()
       emit { "promote", s, t, hir.SHAPE }
       emit { "kget", x, "slots", s, hir.symbol(key) }
       emit { "bin", "le", c, 0, x }
-      emit { "if", c, { { "load", d, t, x } }, { { "load", d, "L", 0 } } }
+      emit { "if", c, {
+          { "bin", "lt", c, x, hir.INLINE_SLOTS },
+          { "if", c, { { "load", d, t, x } },
+            { { "load", e, t, hir.EXT }, { "load", b, e, hir.GROW_BUF },
+              { "bin", "sub", i, x, hir.INLINE_SLOTS }, { "load", d, b, i } } } },
+        { { "load", d, "L", 0 } } }
     end)
     return d
   end
@@ -889,8 +894,8 @@ function lua.program(src)
     { "alloc", "nil", 1 }, { "store", "nil", hir.TAG, NIL },
     { "alloc", "false", 1 }, { "store", "false", hir.TAG, FALSE },
     { "alloc", "true", 1 }, { "store", "true", hir.TAG, TRUE },
-    { "alloc", "L", 3 }, { "store", "L", hir.TAG, hir.ARRAY }, { "store", "L", hir.LEN, 3 },
-    { "store", "L", 0, "nil" }, { "store", "L", 1, "false" }, { "store", "L", 2, "true" },
+    { "tnew", "L" },
+    { "tset", "L", "nil", "nil" }, { "tset", "L", "false", "false" }, { "tset", "L", "true", "true" },
     { "call", "f", chunk.hname, { "L", 0 } },
     { "tag", "c", "f" }, { "bin", "eq", "c", "c", FUNC },
     { "if", "c", {

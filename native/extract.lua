@@ -3,17 +3,14 @@
 -- argument is the object's `objdump -d -w -z` listing, if it was made already. Reads the compiler's
 -- ELF64 function sections directly. No instruction scanning for magic constants: operand locations and
 -- control edges are ELF relocations.
-local path, listing_path, index, data_out = ...
+local path, listing_path, entries = ...
 local file = assert(io.open(path, "rb"))
 local obj = file:read("*a"); file:close()
-local ffi = require "ffi"
-local bit = require "bit"
 -- Native x86-64 ELF, with zero-based byte offsets into obj.
-local data = ffi.cast("const uint8_t *", obj)
-local function u16(i) return ffi.cast("const uint16_t *", data+i)[0] end
-local function u32(i) return ffi.cast("const uint32_t *", data+i)[0] end
-local function i64(i) return tonumber(ffi.cast("const int64_t *", data+i)[0]) end
-local function rel32(n) return ffi.string(ffi.new("int32_t[1]", n), 4) end
+local function u16(i) return (string.unpack("<I2", obj, i + 1)) end
+local function u32(i) return (string.unpack("<I4", obj, i + 1)) end
+local function i64(i) return (string.unpack("<i8", obj, i + 1)) end
+local function rel32(n) return string.pack("<i4", n) end
 assert(obj:sub(1,6) == "\127ELF\2\1" and u16(18) == 62, "expected x86-64 ELF")
 local shoff = i64(40)
 local stride, count, strings = u16(58), u16(60), u16(62)
@@ -23,7 +20,7 @@ for i = 0, count-1 do
   sections[i] = { name=u32(p), kind=u32(p+4), off=i64(p+24), size=i64(p+32),
                   link=u32(p+40), info=u32(p+44), stride=i64(p+56), holes={} }
 end
-local function str(index, offset) return ffi.string(data+sections[index].off+offset) end
+local function str(idx, offset) return (string.unpack("z", obj, sections[idx].off + offset + 1)) end
 for _, rel in pairs(sections) do
   if rel.kind == 4 then -- SHT_RELA
     local target, symbols = sections[rel.info], sections[rel.link]
@@ -114,7 +111,7 @@ local function relayout(name, bytes, holes)
     for q = 1, #seq-2 do
       local x, y, z = seq[q], seq[q+1], seq[q+2]
       if x.br and x.br.cc and x.br.to == z and y.br and not y.br.cc and y.br.ext then
-        x.br = { cc = bit.bxor(x.br.cc, 1), ext = y.br.ext }
+        x.br = { cc = x.br.cc ~ 1, ext = y.br.ext }
         y.dead = true; changed = true; break
       end
     end
@@ -134,7 +131,7 @@ local function relayout(name, bytes, holes)
   -- Invert it so NEXT is the trailing jump removed during extraction.
   local x, y = seq[#seq - 1], seq[#seq]
   if x and x.br and x.br.cc and x.br.ext == "NEXT" and y.br and not y.br.cc and y.br.ext == "TARGET" then
-    x.br.cc, x.br.ext, y.br.ext = bit.bxor(x.br.cc, 1), "TARGET", "NEXT"
+    x.br.cc, x.br.ext, y.br.ext = x.br.cc ~ 1, "TARGET", "NEXT"
   end
   local pc = 0
   for _, x in ipairs(seq) do
@@ -161,6 +158,11 @@ local function relayout(name, bytes, holes)
   return table.concat(out), newholes
 end
 
+local KEY_ID = {
+  RUNSTATE = 0, LIMIT = 1, GD = 2, GA = 3, GB = 4,
+  D = 5, A = 6, B = 7, ID = 8, NEXT = 9, TARGET = 10,
+}
+
 local total, stripped = 0, 0
 for i = 1, count-1 do
   local s = sections[i]
@@ -171,7 +173,7 @@ for i = 1, count-1 do
     local seen, keep = {}, {}
     table.sort(s.holes, function(a,b) return a[1]<b[1] end)
     for _, h in ipairs(s.holes) do
-      local pos, key, add, kind = unpack(h)
+      local pos, key, add, kind = table.unpack(h)
       local where = ("%s +%d: %s relocation %d"):format(name,pos,key,kind)
       assert(pos+4 <= #bytes, where)
       seen[key] = true
@@ -189,10 +191,13 @@ for i = 1, count-1 do
     end
     assert(seen.NEXT or name == "jump" or name:match("^exit"), "missing tail transfer: "..name)
     assert(not (name == "jump" or name:match("^branch")) or seen.TARGET, name)
-    index[name] = #data_out
-    local template = { bytes }
-    for _, h in ipairs(keep) do template[#template + 1] = { h[1], h[2], h[3] } end
-    data_out:encode(template)
+    assert(#bytes < 65536 and #keep < 256, name .. ": stencil too large")
+    local parts = { string.pack("<s2s2B", name, bytes, #keep) }
+    for _, h in ipairs(keep) do
+      local kid = assert(KEY_ID[h[2]], name .. ": unknown relocation key " .. h[2])
+      parts[#parts + 1] = string.pack("<I2Bi4", h[1], kid, h[3])
+    end
+    entries[name] = table.concat(parts)
     total = total + 1
   end
 end

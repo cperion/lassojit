@@ -131,6 +131,26 @@ local function step_dispatch(id, n, P, S, _, exits, k)
     end
   end
   local to = pe.read(S, n.st[2])
+  if n.st.pcall_catch then
+    local dval = pe.refine(S, pe.read(S, n.st.pcall_dest)).const or 0
+    local catch_ip = n.st.pcall_catch - dval
+    S.env[n.st.pcall_dest] = nil
+    local dm = S.env.fp.offset
+    local moves, dest_ip, facts = context.leave(S, { argc = n.st.argc, ret = n.st.ret, program = P, pcall = true }, to)
+    local ctx, project = facts(S, nil)
+    local x = { node = vm.HEADER, ctx = ctx, hook = "pcall_push", catch_ip = catch_ip }
+    if to.const ~= nil then
+      x.ctx = project(to.const, { locals = P.locals[to.const], live = P.live[to.const], bank = P.bank[to.const], h = P.h[to.const] })
+    else
+      x.at = function(dest)
+        return project(dest, { locals = P.locals[dest], live = P.live[dest], bank = P.bank[dest], h = P.h[dest] })
+      end
+    end
+    exits[#exits + 1] = x
+    for _, m in ipairs(moves) do S.out[#S.out + 1] = m end
+    pe.emit(S, { "exit", #exits, dest_ip })
+    return dm
+  end
   if to.const ~= nil then return k.folded_dispatch(id, n, P, S, to.const, exits, k) end
   return k.dispatch(id, n, P, S, to, exits, k)
 end
@@ -144,8 +164,27 @@ local function step_halt(_, n, _, S)
   return 0
 end
 
+local function step_pcall_pop(_, n, P, S, _, exits)
+  local dm = S.env.fp.offset
+  local moves, _, facts = context.leave(S, target_of(P, n.st))
+  exits[#exits + 1] = { node = n.next, ctx = facts(S, n.st.ip), hook = "pcall_pop" }
+  for _, m in ipairs(moves) do S.out[#S.out + 1] = m end
+  pe.emit(S, { "exit", #exits, 0 })
+  return dm
+end
+
+local function step_throw(_, n, _, S, _, exits)
+  local v = pe.read(S, n.st[2])
+  local dm = S.env.fp.offset
+  local carried = pe.operand(S, v)
+  exits[#exits + 1] = { hook = "throw" }
+  pe.emit(S, { "exit", #exits, carried })
+  return dm
+end
+
 local STEP = {
   ["if"] = step_if, dispatch = step_dispatch, halt = step_halt,
+  pcall_pop = step_pcall_pop, throw = step_throw,
   loop = step_skip, block = step_skip, ["break"] = step_skip, cont = step_skip,
 }
 for op in pairs(hir.MEANING) do STEP[op] = step_data end
@@ -184,6 +223,14 @@ local function try_vectorize(body, ctx, back_dest, destinations, hoisted_base)
   for _, phys in pairs(ctx.regs) do
     if vm.is_freg(phys) then used_f[phys] = true; live_f[phys] = true
     else live_w[phys] = true end
+  end
+  for _, o in ipairs(ctx.objects or {}) do
+    for _, w in pairs(o.words) do
+      if w.reg then
+        if vm.is_freg(w.reg) then used_f[w.reg] = true; live_f[w.reg] = true
+        else live_w[w.reg] = true end
+      end
+    end
   end
   local function scan_all(list)
     for _, st in ipairs(list) do
@@ -307,12 +354,45 @@ local function try_vectorize(body, ctx, back_dest, destinations, hoisted_base)
   end
   lanes[iv] = "strided"
 
+  local saved_reg, seen_write, read_cnt = {}, {}, {}
+  local function count_reads(list)
+    for _, st in ipairs(list) do
+      if st ~= back_exit then
+        local f = hir.form(st)
+        if f.ops then
+          for _, x in ipairs(f.ops) do
+            if type(x) == "string" and not vm.is_reg(x) and not vm.is_freg(x) then
+              read_cnt[x] = (read_cnt[x] or 0) + 1
+            end
+          end
+        end
+        if f.nested then for _, sub in ipairs(f.nested) do count_reads(sub) end end
+      end
+    end
+  end
+  count_reads(body)
+
   local function walk_stmts(list)
     for i = 1, #list do
       local st = list[i]
       local op = st[1]
+      local raw_dsts = hir.defs(st)
       if st == back_exit then
         return true
+      elseif op == "mov" then
+        local dst, src = st[2], st[3]
+        if type(dst) == "string" and not vm.is_reg(dst) and not vm.is_freg(dst) then
+          if (read_cnt[dst] or 0) == 0 and not back_mov[dst] then
+            -- Dead temp copy: skip.
+          elseif vm.is_reg(src) and not seen_write[src] and back_mov[dst] == src then
+            saved_reg[dst] = src
+            back_mov_used[dst] = true
+          else
+            return false
+          end
+        else
+          return false
+        end
       elseif op == "if" then
         local prev = list[i - 1]
         if prev and prev[1] == "bin" and prev[3] == st[2] and #st[4] > 0 and st[4][#st[4]][1] == "exit"
@@ -321,8 +401,9 @@ local function try_vectorize(body, ctx, back_dest, destinations, hoisted_base)
           if p == "le" and a == 0 and b == iv then
             if not walk_stmts(st[3]) then return false end
           elseif p == "lt" and a == iv and len_of[b] then
-            local arr = len_of[b]
-            if not len_seen[arr] then len_seen[arr] = true; len_checks[#len_checks + 1] = arr end
+            local entry = len_of[b]
+            local lkey = entry.arr .. ":" .. entry.off
+            if not len_seen[lkey] then len_seen[lkey] = true; len_checks[#len_checks + 1] = entry end
             if not walk_stmts(st[3]) then return false end
           elseif p == "lt" and a == iv and b == lim then
             if not walk_stmts(st[3]) then return false end
@@ -357,11 +438,20 @@ local function try_vectorize(body, ctx, back_dest, destinations, hoisted_base)
         tag_of[st[2]] = st[3]
       elseif op == "load" and st[4] == hir.LEN and type(st[3]) == "string" and not written_w[st[3]] then
         if back_mov_used[st[2]] then return false end
-        len_of[st[2]] = st[3]
+        len_of[st[2]] = { arr = st[3], off = hir.LEN }
+      elseif op == "load" and st[4] == 0 and type(st[3]) == "string" and not written_w[st[3]]
+             and st.inputs and st.inputs[st[3]] and st.inputs[st[3]].tag == hir.TABLE then
+        if back_mov_used[st[2]] then return false end
+        len_of[st[2]] = { arr = st[3], off = 0 }
       elseif op == "load" and st[4] == hir.GROW_BUF and type(st[3]) == "string" and not written_w[st[3]] then
         if back_mov_used[st[2]] then return false end
         buf_of[st[2]] = st[3]
         emit_v { "load", st[2], st[3], hir.GROW_BUF }
+      elseif op == "load" and type(st[4]) == "number" and st[4] >= 2 and st.kind == hir.RAW
+             and type(st[3]) == "string" and not written_w[st[3]] then
+        if back_mov_used[st[2]] then return false end
+        buf_of[st[2]] = st[3] .. ":" .. st[4]
+        emit_v { "load", st[2], st[3], st[4], kind = hir.RAW }
       elseif op == "bin" and ((st[2] == "le" or st[2] == "lt") and (st[4] == iv or st[5] == iv)
                               or (st[2] == "eq" and tag_of[st[4]] and st[5] == hir.INT)) then
         if not (list[i + 1] and list[i + 1][1] == "if" and list[i + 1][2] == st[3]) then return false end
@@ -374,27 +464,29 @@ local function try_vectorize(body, ctx, back_dest, destinations, hoisted_base)
         saw_commit = true
         emit_v { "bin", "add", iv, iv, 4, kind = hir.INT, inputs = { [iv] = { tag = hir.INT } } }
       elseif op == "rload" and ((st[3] == "f64" and off_of[st[5]] == 8) or (st[3] == "i32" and off_of[st[5]] == 4))
-             and type(st[4]) == "string" and (not written_w[st[4]] or buf_of[st[4]])
-             and st.inputs and st.inputs[st[4]] and st.inputs[st[4]].tag == hir.RAW then
+             and type(st[4]) == "string" and st.inputs and st.inputs[st[4]] and st.inputs[st[4]].tag == hir.RAW
+             and (not written_w[saved_reg[st[4]] or st[4]] or buf_of[st[4]] or saved_reg[st[4]]) then
         if back_mov_used[st[2]] or live_w[st[2]] then return false end
+        local base = saved_reg[st[4]] or st[4]
         local fd = st[3] == "f64" and dst_freg(st[2]) or (not live_f[st[2]] and alloc_f() or nil)
         if not fd then return false end
         reg_f[st[2]] = fd
-        mark_buf(read_bufs, buf_of[st[4]] or hoisted_base[st[4]] or st[4], st[3])
-        emit_v { st[3] == "f64" and "v4f64ld" or "v4i32ld", fd, st[4], iv }
+        mark_buf(read_bufs, buf_of[base] or hoisted_base[base] or base, st[3])
+        emit_v { st[3] == "f64" and "v4f64ld" or "v4i32ld", fd, base, iv }
         lanes[fd] = st[3] == "f64" and "packed" or "ipacked"
         saw_vec = true
       elseif op == "rstore" and ((st[2] == "f64" and off_of[st[4]] == 8) or (st[2] == "i32" and off_of[st[4]] == 4))
-             and type(st[3]) == "string" and (not written_w[st[3]] or buf_of[st[3]])
-             and st.inputs and st.inputs[st[3]] and st.inputs[st[3]].tag == hir.RAW then
+             and type(st[3]) == "string" and st.inputs and st.inputs[st[3]] and st.inputs[st[3]].tag == hir.RAW
+             and (not written_w[saved_reg[st[3]] or st[3]] or buf_of[st[3]] or saved_reg[st[3]]) then
+        local base = saved_reg[st[3]] or st[3]
         local want = st[2] == "f64" and "packed" or "ipacked"
         local v = f_of(st[5])
         if not v or lanes[v] ~= want then
           v = want == "packed" and broadcast(st[5]) or ibroadcast(st, st[5])
           if not v then return false end
         end
-        mark_buf(wrote_bufs, buf_of[st[3]] or hoisted_base[st[3]] or st[3], st[2])
-        emit_v { st[2] == "f64" and "v4f64st" or "v4i32st", st[3], iv, v }
+        mark_buf(wrote_bufs, buf_of[base] or hoisted_base[base] or base, st[2])
+        emit_v { st[2] == "f64" and "v4f64st" or "v4i32st", base, iv, v }
         saw_store = true
         saw_commit = true
         saw_vec = true
@@ -470,6 +562,11 @@ local function try_vectorize(body, ctx, back_dest, destinations, hoisted_base)
       else
         return false
       end
+      if raw_dsts then
+        for _, d in ipairs(raw_dsts) do
+          if vm.is_reg(d) then seen_write[d] = true end
+        end
+      end
     end
     return true
   end
@@ -478,11 +575,23 @@ local function try_vectorize(body, ctx, back_dest, destinations, hoisted_base)
   for src in pairs(back_mov) do
     if not back_mov_used[src] then return nil end
   end
+  if next(saved_reg) then
+    local vec_written_w = {}
+    for _, vs in ipairs(vec_stmts) do
+      for _, d in ipairs(hir.defs(vs)) do
+        if vm.is_reg(d) then vec_written_w[d] = true end
+      end
+    end
+    for _, reg in pairs(saved_reg) do
+      if vec_written_w[reg] then return nil end
+    end
+  end
   local alias_pairs = {}
   for _, wb in ipairs(util.sorted_keys(wrote_bufs)) do
     for _, rb in ipairs(util.sorted_keys(read_bufs)) do
       if wb == rb and saw_guard then return nil end -- in-place store + post-guard not idempotent on bail
       if wb ~= rb and (wrote_bufs[wb] == "any" or read_bufs[rb] == "any" or wrote_bufs[wb] == read_bufs[rb]) then
+        if not vm.is_reg(wb) or not vm.is_reg(rb) then return nil end
         alias_pairs[#alias_pairs + 1] = { wb, rb }
       end
     end
@@ -794,7 +903,7 @@ local function fuse(J, component)
   local hoisted
   do
     local ok, used_regs = true, {}
-    local loads, load_order, stores = {}, {}, {}
+    local loads, load_order, stores, uncond_loads = {}, {}, {}, {}
     local function mark_ctx(c)
       for r, phys in pairs(c.regs) do used_regs[r] = true; used_regs[phys] = true end
       for r in pairs(c.refs) do used_regs[r] = true end
@@ -803,8 +912,9 @@ local function fuse(J, component)
       end
     end
     for _, e in ipairs(labels) do mark_ctx(e.version.ctx) end
-    for id, x in ipairs(exits) do if not destinations[id] then mark_ctx(x.ctx) end end
-    local function scan(list)
+    for id, x in ipairs(exits) do if not destinations[id] and x.ctx then mark_ctx(x.ctx) end end
+    local function scan(list, uncond)
+      local in_prefix = uncond
       for _, st in ipairs(list) do
         local op = st[1]
         if op == "call" or op == "calli" or op == "tail" or op == "taili" or op == "ffi"
@@ -818,6 +928,7 @@ local function fuse(J, component)
         for _, x in ipairs(f.ops) do if type(x) == "string" then used_regs[x] = true end end
         if op == "load" and type(st[3]) == "string" and st[3]:match("^r%d$") and type(st[4]) == "number" then
           local key = st[3] .. ":" .. st[4]
+          if in_prefix then uncond_loads[key] = true end
           if not loads[key] then
             loads[key] = { base = st[3], off = st[4], count = 0, declared_kind = st.kind or false }
             load_order[#load_order + 1] = key
@@ -827,11 +938,13 @@ local function fuse(J, component)
           loads[key].count = loads[key].count + 1
         elseif op == "store" then
           stores[#stores + 1] = st
+        elseif op == "if" or op == "loop" or op == "block" then
+          in_prefix = false
         end
-        if f.nested then for _, sub in ipairs(f.nested) do scan(sub); if not ok then return end end end
+        if f.nested then for _, sub in ipairs(f.nested) do scan(sub, false); if not ok then return end end end
       end
     end
-    for i = 1, #bodies do scan(bodies[i]); if not ok then break end end
+    for i = 1, #bodies do scan(bodies[i], i == 1); if not ok then break end end
     if ok and #load_order > 0 then
       local free = {}
       for _, r in ipairs(vm.ALL_REGS) do if not used_regs[r] then free[#free + 1] = r end end
@@ -856,7 +969,10 @@ local function fuse(J, component)
               if tag ~= hir.GROW and tag ~= hir.TABLE then safe = false; break end
               if base_tag and base_tag ~= tag then safe = false; break end
               base_tag = tag
-              if not ((off >= -4 and off <= -1) or (tag == hir.GROW and (off == hir.GROW_CAP or off == hir.GROW_BUF))) then
+              if not ((off >= -4 and off <= -1)
+                      or (tag == hir.GROW and (off == hir.GROW_CAP or off == hir.GROW_BUF))
+                      or (tag == hir.TABLE and uncond_loads[key] and off >= 0
+                          and (ld.declared_kind == hir.RAW or off == 0))) then
                 safe = false; break
               end
               -- Derive known result kind of the hoisted place (if uniform across labels).
@@ -866,7 +982,7 @@ local function fuse(J, component)
               elseif tag == hir.GROW and off == hir.GROW_BUF then
                 local kw = bv.id and S0.places[bv.id] and S0.places[bv.id][hir.KIND]
                 local kc = kw and pe.refine(S0, kw).const
-                if kc == hir.G_U8 or kc == hir.G_I32 or kc == hir.G_F64 then k = hir.RAW end
+                if kc == hir.G_U8 or kc == hir.G_I32 or kc == hir.G_F64 or kc == hir.G_STR then k = hir.RAW end
               end
               if not k and ld.declared_kind then k = ld.declared_kind end
               if place_kind == nil then place_kind = k or false
@@ -890,10 +1006,10 @@ local function fuse(J, component)
           end
         end
         if #cands > 0 then
-          -- Prioritize GROW_BUF (offset 1) and higher-count loads first.
+          -- Prioritize GROW_BUF (offset 1) and RAW buffer loads, then higher-count loads.
           table.sort(cands, function(a, b)
-            local pa = a.off == hir.GROW_BUF and 1 or 0
-            local pb = b.off == hir.GROW_BUF and 1 or 0
+            local pa = (a.off == hir.GROW_BUF or a.kind == hir.RAW) and 1 or 0
+            local pb = (b.off == hir.GROW_BUF or b.kind == hir.RAW) and 1 or 0
             if pa ~= pb then return pa > pb end
             return a.count > b.count
           end)
@@ -1046,10 +1162,10 @@ local function fuse(J, component)
           { "if", tc, pre_check, bail_scalar, inputs = { [tc] = { tag = hir.INT } } },
         }
       end
-      for _, arr in ipairs(vec.len_checks) do
+      for _, entry in ipairs(vec.len_checks) do
         local tl, tc = hir.temp(), hir.temp()
         pre_check = {
-          { "load", tl, arr, hir.LEN },
+          { "load", tl, entry.arr, entry.off },
           { "bin", "le", tc, vec.lim, tl, kind = hir.INT,
             inputs = { [vec.lim] = type(vec.lim) == "string" and { tag = hir.INT } or nil, [tl] = { tag = hir.INT } } },
           { "if", tc, pre_check, bail_scalar, inputs = { [tc] = { tag = hir.INT } } },

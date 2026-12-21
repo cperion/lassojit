@@ -131,7 +131,7 @@ local function objects_key(refs, objects)
     local w = {}
     for off, x in pairs(o.words) do w[#w + 1] = off .. ":" .. x.key end
     table.sort(w)
-    f[#f + 1] = "#" .. n .. "[" .. o.size .. "]" .. table.concat(w, ";")
+    f[#f + 1] = "#" .. n .. "[" .. o.size .. "@" .. (o.region or 0) .. "]" .. table.concat(w, ";")
   end
   table.sort(f)
   return table.concat(f, ",")
@@ -165,7 +165,7 @@ function context.skeleton(node, c)
   for s in pairs(c.green or {}) do
     f[#f + 1] = "green " .. s .. (c.consts[s] ~= nil and ":=" .. hir.lit(c.consts[s]) or "")
   end
-  for loc, id in pairs(c.refs) do f[#f + 1] = loc .. "#[" .. c.objects[id].size .. "]" end
+  for loc, id in pairs(c.refs) do f[#f + 1] = loc .. "#[" .. c.objects[id].size .. "@" .. (c.objects[id].region or 0) .. "]" end
   table.sort(f)
   return node .. "@" .. entry_key(c) .. table.concat(f, ",")
 end
@@ -463,7 +463,11 @@ function context.leave(S, target, value)
     end
     for _, c in ipairs(holders) do
       local b, o = cell_of(c)
-      if not (b == "S" and o - dm < 0) then reach(S.env[c].base) end
+      if b == "S" and o - dm < 0 then
+        if target.pcall then escapes[S.env[c].base] = true end
+      else
+        reach(S.env[c].base)
+      end
     end
     for _, id in ipairs(order) do if not reached[id] then escapes[id] = true end end
     local graph = {}
@@ -691,7 +695,7 @@ function context.generalize(c, old)
   for i, o in ipairs(c.objects) do
     local prev = old.objects[i]
     order[i], graph[i] = i, {}
-    if not prev or prev.size ~= o.size then gone[i] = true end
+    if not prev or prev.size ~= o.size or (prev.region or 0) ~= (o.region or 0) then gone[i] = true end
     for off, w in pairs(o.words) do
       local p = prev and prev.words[off]
       if not p or p.object ~= w.object then gone[i] = true end

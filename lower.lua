@@ -158,7 +158,7 @@ local function lower(body, slot, params)
     local function cold_arm(l)
       for _, st in ipairs(l) do
         local op = st[1]
-        if op == "halt" or op == "calli" or op == "alloc" or op == "ralloc" then return true end
+        if op == "halt" or op == "throw" or op == "calli" or op == "alloc" or op == "ralloc" then return true end
       end
       return false
     end
@@ -322,12 +322,12 @@ local function lower(body, slot, params)
       elseif op == "mcall" then
         local r = {}
         for j, d in ipairs(st[3]) do r[j] = slot(d) end
-        local mc = put("mcall", st[4])
+        local mc = put(st.pcall and "pcall" or "mcall", st[4])
         mc.symbol, mc.dest, mc.nret, mc.rets = true, st.dest, st[2] and slot(st[2]) or nil, r
       elseif op == "mcalli" then
         local r = {}
         for j, d in ipairs(st[3]) do r[j] = slot(d) end
-        local mc = put("mcalli", #st[5])
+        local mc = put(st.pcall and "pcalli" or "mcalli", #st[5])
         mc.nret, mc.rets = st[2] and slot(st[2]) or nil, r
       elseif op == "mret" then put("mret", #st[2])
       elseif op == "tail" then local ti = put(op, st[2]); ti.symbol = true; ti.dest = st.dest

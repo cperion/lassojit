@@ -65,10 +65,17 @@ typedef struct {
 } Heap;
 
 typedef struct {
+    size_t fp_off;
+    int64_t catch_ip;
+    size_t s0_mark, s1_mark;
+} PcallFrame;
+
+typedef struct {
     size_t used; jmp_buf jump; char error[160];
     unsigned char *code, *rx_code; size_t size, globals_size; // dual-mapped W^X code arena (RW + RX)
     Heap heap;
     Slab *scope_head[2];                         // bottom slab of S0, S1 (for cleanup)
+    PcallFrame *pcalls; size_t npcalls, cap_pcalls;
     State state;
 } Run;
 
@@ -562,6 +569,7 @@ void rt_free(State *s) {
     while (h->large) { LargeObj *lo = h->large; h->large = lo->next; free(lo); }
     free_slab_chain(run->scope_head[0]);
     free_slab_chain(run->scope_head[1]);
+    free(run->pcalls);
     free(h->mark_stack);
     free(s->mbase);
     free(run);
@@ -595,10 +603,14 @@ int rt_nregs(void) { return NREGS; }
 // Values for Lua.
 Val rt_int(int64_t n) { return mknumber(n); }
 Val rt_float(double d) { return mkdouble(d); }
-// 1: an INT in *i, 2: a FLOAT in *d, 0: not a number
+Val rt_nil(void) { return mknil(); }
+Val rt_bool(int b) { return mkbool(b); }
+// 1: INT in *i, 2: FLOAT in *d, 3: NIL, 4: BOOL in *i, 0: object
 int rt_unpack(Val x, int64_t *i, double *d) {
     if (is_int(x)) { *i = int_value(x); return 1; }
     if (is_double(x)) { *d = double_value(x); return 2; }
+    if (is_nil(x)) return 3;
+    if (is_bool(x)) { *i = bool_value(x); return 4; }
     return 0;
 }
 // The entry block receives its first arguments in r0..r7.
@@ -617,8 +629,67 @@ int rt_args(State *s, int n, const Val *v) {
         else s->mbase[i] = v[i];
     }
     s->fp = s->mbase;
+    RUN(s)->npcalls = 0;
     publish_limit(s);
     return 1;
+}
+
+static size_t scope_mark_of(State *s, int sidx) {
+    Scope *sc = &s->scope[sidx];
+    return sc->slab ? sc->base_offset + (size_t)(sc->cur - sc->slab_start) : 0;
+}
+
+void rt_pcall_push(State *s, int64_t catch_ip) {
+    Run *run = RUN(s);
+    if (run->npcalls == run->cap_pcalls) {
+        size_t ncap = run->cap_pcalls ? run->cap_pcalls * 2 : 16;
+        PcallFrame *p = realloc(run->pcalls, ncap * sizeof(PcallFrame));
+        if (!p) fail(s, "pcall stack allocation failed");
+        run->pcalls = p;
+        run->cap_pcalls = ncap;
+    }
+    PcallFrame *f = &run->pcalls[run->npcalls++];
+    f->fp_off = (size_t)(s->fp - s->mbase);
+    f->catch_ip = catch_ip;
+    f->s0_mark = scope_mark_of(s, 0);
+    f->s1_mark = scope_mark_of(s, 1);
+}
+
+void rt_pcall_pop(State *s) {
+    Run *run = RUN(s);
+    if (run->npcalls > 0) run->npcalls--;
+}
+
+int rt_pcall_throw(State *s, int64_t *catch_ip_out) {
+    Run *run = RUN(s);
+    if (run->npcalls == 0) return 0;
+    PcallFrame f = run->pcalls[--run->npcalls];
+    scope_reset(s, 0, f.s0_mark);
+    scope_reset(s, 1, f.s1_mark);
+    Val msg = s->out;
+    s->fp = s->mbase + f.fp_off;
+    memset(s->r, 0, sizeof(s->r));
+    memset(s->t, 0, sizeof(s->t));
+    s->r[0] = mknumber(2);
+    s->t[0] = msg;
+    *catch_ip_out = f.catch_ip;
+    return 1;
+}
+
+const char *rt_out_str(State *s, size_t *len_out) {
+    if (!is_ptr(s->out)) return NULL;
+    Box *b = box(s->out);
+    if ((b->flags & BOX_RAW) || b->size < 2) return NULL;
+    Val *p = payload(b);
+    if (!is_int(p[-1]) || int_value(p[-1]) != ARRAY) return NULL; // GROW == ARRAY == 2
+    if (!is_int(p[-2]) || int_value(p[-2]) != 5) return NULL;     // G_STR == 5
+    if (!is_int(p[-4]) || !is_ptr(p[1])) return NULL;
+    int32_t len = int_value(p[-4]);
+    if (len < 0) return NULL;
+    Box *rb = box(p[1]);
+    if (!(rb->flags & BOX_RAW) || (size_t)len > rb->size) return NULL;
+    if (len_out) *len_out = (size_t)len;
+    return (const char *)payload(rb);
 }
 // The literal and scratch pool follows the RX code arena, mapped RW and within rel32 reach.
 long rt_slot(State *s, Val v) {

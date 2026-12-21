@@ -22,7 +22,7 @@ local vm = require "vm"
 
 local lua = {}
 
-local NIL, FALSE, TRUE, FUNC = 6, 7, 8, 9        -- tags, after hir's INT ARRAY TABLE FLOAT RAW
+local NIL, FALSE, TRUE, FUNC = 10, 11, 12, 13    -- tags, after hir's INT..RAW, NIL(6), BOOL(7)
 lua.NIL, lua.FALSE, lua.TRUE, lua.FUNC = NIL, FALSE, TRUE, FUNC
 
 ---------------------------------------------------------------------------------------------------------

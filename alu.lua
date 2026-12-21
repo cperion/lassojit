@@ -59,11 +59,20 @@ end
 
 function alu.int(n) return number(alu.integer(n) or error("not an integer: " .. tostring(n))) end
 
--- What a Lua value is as a number: "int", "float", or nil.
+-- The NIL and BOOL sentinel values (never raw Lua nil/false, which collide with "unknown" in PE).
+alu.NIL   = { nil_val = true }
+alu.FALSE = { bool = false }
+alu.TRUE  = { bool = true }
+function alu.bool(b) return b and alu.TRUE or alu.FALSE end
+
+-- What a Lua value is as a scalar: "int", "float", "nil", "bool", or nil.
 function alu.kind(v)
   if type(v) == "number" and v >= -0x80000000 and v <= 0x7fffffff and v == math.floor(v) then return "int" end
   if type(v) == "table" and v.float ~= nil then return "float" end
+  if v == alu.NIL then return "nil" end
+  if v == alu.TRUE or v == alu.FALSE then return "bool" end
 end
+function alu.is_number(v) local k = alu.kind(v); return k == "int" or k == "float" end
 function alu.is(v) return alu.kind(v) ~= nil end
 
 -- A number as a double.
@@ -72,21 +81,29 @@ function alu.double(v)
   return v + 0.0
 end
 
--- Is a number a true condition? Anything but 0 and 0.0 (and -0.0).
+-- Is a value a true condition? HIR keeps 0, 0.0, -0.0, NIL, and FALSE falsy.
 function alu.truth(v)
-  if type(v) == "table" then return v.float ~= 0 end
+  if v == alu.NIL or v == alu.FALSE then return false end
+  if v == alu.TRUE then return true end
+  if type(v) == "table" and v.float ~= nil then return v.float ~= 0 end
   return v ~= 0
 end
 
--- Exact text of a number, by kind: "12", "0x1.8p+1"; and back.
+-- Exact text of a scalar constant, by kind: "12", "0x1.8p+1", "nil", "true", "false"; and back.
 function alu.lit(v)
+  if v == alu.NIL then return "nil" end
+  if v == alu.TRUE then return "true" end
+  if v == alu.FALSE then return "false" end
   if type(v) ~= "table" then return ("%d"):format(tointeger(v)) end
   local x = v.float
   if x ~= x then return "nan" elseif x == math.huge then return "inf" elseif x == -math.huge then return "-inf" end
   return ("%a"):format(x)
 end
 function alu.parse(s)
-  if s == "nan" then return alu.float(0 / 0) elseif s == "inf" then return alu.float(math.huge)
+  if s == "nil" then return alu.NIL
+  elseif s == "true" then return alu.TRUE
+  elseif s == "false" then return alu.FALSE
+  elseif s == "nan" then return alu.float(0 / 0) elseif s == "inf" then return alu.float(math.huge)
   elseif s == "-inf" then return alu.float(-math.huge) end
   local x = assert(tonumber(s), s)
   if s:match("^%-?%d+$") then return alu.int(x) end
@@ -95,8 +112,9 @@ end
 
 -- For people: an INT as digits, a FLOAT with a point (or exponent), as Lua 5.4 prints them.
 function alu.show(v)
-  if alu.kind(v) == "int" then return alu.lit(v) end
-  if alu.kind(v) ~= "float" then return tostring(v) end
+  local k = alu.kind(v)
+  if k == "nil" or k == "bool" or k == "int" then return alu.lit(v) end
+  if k ~= "float" then return tostring(v) end
   local s = ("%.14g"):format(v.float)
   if s:match("^%-?%d+$") then s = s .. ".0" end
   return s
@@ -119,8 +137,33 @@ end
 local function compare(cmp)
   return function(a, b)
     if type(a) == "number" and type(b) == "number" then return cmp(a, b) and 1 or 0 end
-    if alu.is(a) and alu.is(b) then return cmp(double(a), double(b)) and 1 or 0 end
+    if alu.is_number(a) and alu.is_number(b) then return cmp(double(a), double(b)) and 1 or 0 end
     return cmp(a, b) and 1 or 0
+  end
+end
+
+-- Signed 32-bit wrap helper and Lua 5.4 range-safe 32-bit shifts (no UB, logical >>).
+local function i32(x)
+  x = x & 0xffffffff
+  if x >= 0x80000000 then return tointeger(x - 0x100000000) end
+  return tointeger(x)
+end
+local function bit_shl(a, b)
+  if b >= 32 or b <= -32 then return 0 end
+  local u = a & 0xffffffff
+  if b >= 0 then return i32(u << b) end
+  return i32(u >> (-b))
+end
+local function bit_shr(a, b)
+  if b >= 32 or b <= -32 then return 0 end
+  local u = a & 0xffffffff
+  if b >= 0 then return i32(u >> b) end
+  return i32(u << (-b))
+end
+local function bitop(fn)
+  return function(a, b)
+    assert(alu.kind(a) == "int" and alu.kind(b) == "int", "bitwise: integers only")
+    return fn(a, b)
   end
 end
 
@@ -134,6 +177,11 @@ alu.prim = {
     assert(b ~= 0, "mod: division by zero")
     return a % b
   end,
+  band = bitop(function(a, b) return i32(a & b) end),
+  bor  = bitop(function(a, b) return i32(a | b) end),
+  bxor = bitop(function(a, b) return i32(a ~ b) end),
+  shl  = bitop(bit_shl),
+  shr  = bitop(bit_shr),
   lt = compare(function(a, b) return a < b end),
   le = compare(function(a, b) return a <= b end),
   eq = compare(function(a, b) return a == b end),

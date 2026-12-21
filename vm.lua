@@ -13,6 +13,7 @@
 -- by locals+1, and dispatches. A return leaves its result in t0, loads the return IP from fp[-1], and
 -- dispatches back to the caller's post-call stub, which restores fp and reloads the saved registers.
 -- A tail call reuses fp and fp[-1] directly.
+local alu = require "alu"
 local hir = require "hir"
 local util = require "util"
 local memory = require "memory"
@@ -101,7 +102,7 @@ local function effect(i, arity)
   elseif op == "rload" then return 2, result
   elseif op == "rstore" then return 3, 0
   elseif op == "smark" then return 0, result
-  elseif op == "sreset" then return 1, 0
+  elseif op == "sreset" or op == "throw" then return 1, 0
   elseif op == "cstr" then return 0, result
   elseif op == "if" then return 1, 0 end
   return 0, 0                                    -- perm, loop, block; and what ends a list
@@ -156,7 +157,8 @@ function vm.INTERP(code, fn)
   local function call_to(target, i, n, prefix)
     local l = prefix or {}
     local live_after = fn.live[i.next]
-    local resume_base = -(i.ip * 4)
+    local resume_base = -(i.ip * 8)
+    local catch_base = resume_base - 4
     local multi = i.rets ~= nil
     local written, written_list = {}, {}
     if multi then
@@ -187,27 +189,84 @@ function vm.INTERP(code, fn)
     for j = vm.NREGS + 1, n do l[#l + 1] = { "store", "fp", L + j, "p" .. j } end
     for j = 1, n do l[#l + 1] = { "const", "p" .. j, 0 } end
     -- Encode (resume_ip, caller_dest) in one return IP at fp[L], advance fp by L+1, and dispatch.
+    if i.pcall then l[#l + 1] = { "mov", "_pcd", "dest" } end
     l[#l + 1] = { "bin", "sub", "_rip", resume_base, "dest" }
     l[#l + 1] = { "store", "fp", L, "_rip" }
     l[#l + 1] = { "const", "_rip", 0 }
     set_callee_dest(l, i.dest)
     l[#l + 1] = { "bin", "add", "fp", "fp", L + 1 }
-    l[#l + 1] = { "dispatch", target, argc = n }
+    if i.pcall then
+      l[#l + 1] = { "dispatch", target, argc = n, pcall_catch = catch_base, pcall_dest = "_pcd" }
+    else
+      l[#l + 1] = { "dispatch", target, argc = n }
+    end
     -- Post-call return stub (entered at `resume_base - caller_dest` with results in t0..t2, r1..r7 and nret in r0).
-    l[#l + 1] = { "block", {
-      { "const", "dest", 0, address = resume_base },     { "break", 0 },
-      { "const", "dest", 1, address = resume_base - 1 }, { "break", 0 },
-      { "const", "dest", 2, address = resume_base - 2 },
-    } }
-    l[#l + 1] = { "bin", "sub", "fp", "fp", L + 1 }
-    l[#l + 1] = { "store", "fp", L, 0 }
-    if multi then
-      if i.nret then l[#l + 1] = { "store", "fp", memory.slot(i.nret), "r0" } end
-      for j, d in ipairs(i.rets) do
-        l[#l + 1] = { "store", "fp", memory.slot(d), vm.RET_REGS[j] }
+    if i.pcall then
+      local normal = {
+        { "block", {
+          { "const", "dest", 0, address = resume_base },     { "break", 0 },
+          { "const", "dest", 1, address = resume_base - 1 }, { "break", 0 },
+          { "const", "dest", 2, address = resume_base - 2 },
+        } },
+        { "bin", "sub", "fp", "fp", L + 1 },
+        { "store", "fp", L, 0 },
+      }
+      if i.nret then
+        normal[#normal + 1] = { "bin", "add", "_pnr", "r0", 1 }
+        normal[#normal + 1] = { "store", "fp", memory.slot(i.nret), "_pnr" }
+        normal[#normal + 1] = { "const", "_pnr", 0 }
       end
-      for r = 1, vm.NREGS do l[#l + 1] = { "const", vm.REGS[r], 0 } end
-      for j = 1, vm.NTEMPS do l[#l + 1] = { "const", vm.TEMPS[j], 0 } end
+      for j = 2, #i.rets do
+        local s = memory.slot(i.rets[j])
+        normal[#normal + 1] = { "bin", "le", "_pok", j - 1, "r0" }
+        normal[#normal + 1] = { "if", "_pok",
+          { { "store", "fp", s, vm.RET_REGS[j - 1] } },
+          { { "store", "fp", s, alu.NIL } },
+          ip = resume_base, locals = L, bank = nil, h = -#i.rets }
+        normal[#normal + 1] = { "const", "_pok", 0 }
+      end
+      if #i.rets >= 1 then
+        normal[#normal + 1] = { "store", "fp", memory.slot(i.rets[1]), alu.TRUE }
+      end
+      for r = 1, vm.NREGS do normal[#normal + 1] = { "const", vm.REGS[r], 0 } end
+      for j = 1, vm.NTEMPS do normal[#normal + 1] = { "const", vm.TEMPS[j], 0 } end
+      normal[#normal + 1] = { "pcall_pop", ip = i.next, locals = L, bank = nil, h = 0 }
+      normal[#normal + 1] = { "break", 0 }
+      local caught = {
+        { "block", {
+          { "const", "dest", 0, address = catch_base },     { "break", 0 },
+          { "const", "dest", 1, address = catch_base - 1 }, { "break", 0 },
+          { "const", "dest", 2, address = catch_base - 2 },
+        } },
+        { "bin", "sub", "fp", "fp", L + 1 },
+        { "store", "fp", L, 0 },
+      }
+      if i.nret then caught[#caught + 1] = { "store", "fp", memory.slot(i.nret), 2 } end
+      if #i.rets >= 1 then caught[#caught + 1] = { "store", "fp", memory.slot(i.rets[1]), alu.FALSE } end
+      if #i.rets >= 2 then caught[#caught + 1] = { "store", "fp", memory.slot(i.rets[2]), "t0" } end
+      for j = 3, #i.rets do caught[#caught + 1] = { "store", "fp", memory.slot(i.rets[j]), alu.NIL } end
+      for r = 1, vm.NREGS do caught[#caught + 1] = { "const", vm.REGS[r], 0 } end
+      for j = 1, vm.NTEMPS do caught[#caught + 1] = { "const", vm.TEMPS[j], 0 } end
+      local both = {}
+      for _, st in ipairs(normal) do both[#both + 1] = st end
+      for _, st in ipairs(caught) do both[#both + 1] = st end
+      l[#l + 1] = { "block", both }
+    else
+      l[#l + 1] = { "block", {
+        { "const", "dest", 0, address = resume_base },     { "break", 0 },
+        { "const", "dest", 1, address = resume_base - 1 }, { "break", 0 },
+        { "const", "dest", 2, address = resume_base - 2 },
+      } }
+      l[#l + 1] = { "bin", "sub", "fp", "fp", L + 1 }
+      l[#l + 1] = { "store", "fp", L, 0 }
+      if multi then
+        if i.nret then l[#l + 1] = { "store", "fp", memory.slot(i.nret), "r0" } end
+        for j, d in ipairs(i.rets) do
+          l[#l + 1] = { "store", "fp", memory.slot(d), vm.RET_REGS[j] }
+        end
+        for r = 1, vm.NREGS do l[#l + 1] = { "const", vm.REGS[r], 0 } end
+        for j = 1, vm.NTEMPS do l[#l + 1] = { "const", vm.TEMPS[j], 0 } end
+      end
     end
     for _, pair in ipairs(saved) do
       l[#l + 1] = { "load", pair[2], "fp", pair[1] }
@@ -228,6 +287,10 @@ function vm.INTERP(code, fn)
       for d = 0, 2 do
         local rip = resume_base - d
         fn.locals_at[rip], fn.bank_at[rip], fn.h_at[rip], fn.live[rip] = L, nil, -#i.rets, live_at_rip
+        if i.pcall then
+          local cip = catch_base - d
+          fn.locals_at[cip], fn.bank_at[cip], fn.h_at[cip], fn.live[cip] = L, nil, -#i.rets, live_at_rip
+        end
       end
     else
       for d = 0, 2 do
@@ -358,6 +421,7 @@ function vm.INTERP(code, fn)
     sreset = function() return { { "sreset", at(1) }, clear(at(1)) } end,
     cstr = function(i) return produce(i, 0, function(d) return { { "cstr", d, i[2] } } end) end,
     halt = function() return { { "halt", at(1) } } end,
+    throw = function() return { { "throw", at(1) } } end,
   }
 
   local function run_list(list, height)

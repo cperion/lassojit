@@ -39,7 +39,7 @@ local function is_virtual(x)
 end
 
 local function num_tag(st, x)
-  if alu.is(x) then return alu.kind(x) == "float" and hir.FLOAT or hir.INT end
+  if alu.is(x) then return hir.tag(x) end
   if type(x) == "string" and x:match("^f%d$") then return hir.FLOAT end
   local f = st.inputs and st.inputs[x]
   return f and (f.tag == hir.INT or f.tag == hir.FLOAT) and f.tag or nil

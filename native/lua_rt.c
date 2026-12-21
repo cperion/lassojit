@@ -20,11 +20,17 @@ extern const unsigned char rt_stencils[];
 extern const uint32_t rt_stencils_size;
 extern Val rt_int(int64_t n);
 extern Val rt_float(double d);
+extern Val rt_nil(void);
+extern Val rt_bool(int b);
 extern int rt_args(State *s, int n, const Val *v);
 extern long rt_slot(State *s, Val v);
 extern int rt_code(State *s, size_t size);
 extern unsigned char *rt_code_ptr(State *s, size_t *size);
 extern long rt_run(State *s, size_t at, int64_t *i, double *d, int *kind);
+extern void rt_pcall_push(State *s, int64_t catch_ip);
+extern void rt_pcall_pop(State *s);
+extern int rt_pcall_throw(State *s, int64_t *catch_ip_out);
+extern const char *rt_out_str(State *s, size_t *len_out);
 extern void *rt_symbol(const char *name);
 extern int rt_ctype(const char *t);
 extern int64_t rt_cint(int t, int64_t v);
@@ -47,22 +53,25 @@ static int l_state_gc(lua_State *L) {
     return 0;
 }
 
-static int load_args(lua_State *L, State *s, int idx) {
+static int load_args(lua_State *L, State *s, int idx, lua_Integer nargs) {
     luaL_checktype(L, idx, LUA_TTABLE);
-    lua_Integer nargs = luaL_len(L, idx);
     if (nargs < 0) return luaL_error(L, "lassojit: invalid argument count");
     Val stack_args[16];
     Val *w = nargs <= 16 ? stack_args : (Val *)malloc((size_t)nargs * sizeof(Val));
     if (!w) return luaL_error(L, "lassojit: out of memory");
     for (lua_Integer i = 0; i < nargs; i++) {
         lua_rawgeti(L, idx, i + 1);
-        if (lua_isinteger(L, -1)) {
+        if (lua_isnil(L, -1)) {
+            w[i] = rt_nil();
+        } else if (lua_isboolean(L, -1)) {
+            w[i] = rt_bool(lua_toboolean(L, -1));
+        } else if (lua_isinteger(L, -1)) {
             w[i] = rt_int((int64_t)lua_tointeger(L, -1));
         } else if (lua_isnumber(L, -1)) {
             w[i] = rt_float((double)lua_tonumber(L, -1));
         } else {
             if (w != stack_args) free(w);
-            return luaL_error(L, "not a number");
+            return luaL_error(L, "unsupported argument value");
         }
         lua_pop(L, 1);
     }
@@ -72,12 +81,12 @@ static int load_args(lua_State *L, State *s, int idx) {
     return 0;
 }
 
-// new(fields, code_size, args) -> State userdata
-// Each element of `args` is a Lua integer (INT) or Lua float (FLOAT).
+// new(fields, code_size, args [, nargs]) -> State userdata
 static int l_new(lua_State *L) {
     lua_Integer fields = luaL_checkinteger(L, 1);
     lua_Integer code = luaL_checkinteger(L, 2);
     luaL_checktype(L, 3, LUA_TTABLE);
+    lua_Integer nargs = lua_isnoneornil(L, 4) ? luaL_len(L, 3) : luaL_checkinteger(L, 4);
     if (fields < 0 || code <= 0)
         return luaL_error(L, "lassojit: invalid runtime arguments");
 
@@ -92,13 +101,14 @@ static int l_new(lua_State *L) {
     if (!rt_code(s, (size_t)code))
         return luaL_error(L, "lassojit: cannot map the code arena");
 
-    load_args(L, s, 3);
+    load_args(L, s, 3, nargs);
     return 1;
 }
 
 static int l_args(lua_State *L) {
     State *s = check_state(L, 1);
-    load_args(L, s, 2);
+    lua_Integer nargs = lua_isnoneornil(L, 3) ? luaL_len(L, 2) : luaL_checkinteger(L, 3);
+    load_args(L, s, 2, nargs);
     return 0;
 }
 
@@ -137,6 +147,23 @@ static int l_slot_float(lua_State *L) {
     return 1;
 }
 
+static int l_slot_nil(lua_State *L) {
+    State *s = check_state(L, 1);
+    long at = rt_slot(s, rt_nil());
+    if (at < 0) return luaL_error(L, "lassojit: out of global cells");
+    lua_pushinteger(L, (lua_Integer)at);
+    return 1;
+}
+
+static int l_slot_bool(lua_State *L) {
+    State *s = check_state(L, 1);
+    int b = lua_toboolean(L, 2);
+    long at = rt_slot(s, rt_bool(b));
+    if (at < 0) return luaL_error(L, "lassojit: out of global cells");
+    lua_pushinteger(L, (lua_Integer)at);
+    return 1;
+}
+
 static int l_enter(lua_State *L) {
     State *s = check_state(L, 1);
     lua_Integer at = luaL_checkinteger(L, 2);
@@ -158,7 +185,19 @@ static int l_enter(lua_State *L) {
         lua_pushnumber(L, (lua_Number)rd);
         return 3;
     }
-    lua_pushliteral(L, "lassojit: the result is not a number");
+    if (kind == 3) {
+        lua_pushnil(L);
+        return 3;
+    }
+    if (kind == 4) {
+        lua_pushboolean(L, ri != 0);
+        return 3;
+    }
+    if (id != 0) {
+        lua_pushnil(L);
+        return 3;
+    }
+    lua_pushliteral(L, "lassojit: the result is not a scalar value");
     return lua_error(L);
 }
 
@@ -448,6 +487,34 @@ static int l_raw_addr(lua_State *L) {
     return 1;
 }
 
+static int l_pcall_push(lua_State *L) {
+    State *s = check_state(L, 1);
+    int64_t catch_ip = (int64_t)luaL_checkinteger(L, 2);
+    rt_pcall_push(s, catch_ip);
+    return 0;
+}
+
+static int l_pcall_pop(lua_State *L) {
+    State *s = check_state(L, 1);
+    rt_pcall_pop(s);
+    return 0;
+}
+
+static int l_pcall_throw(lua_State *L) {
+    State *s = check_state(L, 1);
+    int64_t catch_ip = 0;
+    if (rt_pcall_throw(s, &catch_ip)) {
+        lua_pushinteger(L, (lua_Integer)catch_ip);
+        return 1;
+    }
+    lua_pushnil(L);
+    size_t len = 0;
+    const char *msg = rt_out_str(s, &len);
+    if (msg) lua_pushlstring(L, msg, len);
+    else lua_pushnil(L);
+    return 2;
+}
+
 static const luaL_Reg funcs[] = {
     { "new",         l_new },
     { "args",        l_args },
@@ -455,6 +522,8 @@ static const luaL_Reg funcs[] = {
     { "gc_stats",    l_gc_stats },
     { "slot_int",    l_slot_int },
     { "slot_float",  l_slot_float },
+    { "slot_nil",    l_slot_nil },
+    { "slot_bool",   l_slot_bool },
     { "enter",       l_enter },
     { "has_stencil", l_has_stencil },
     { "emit",        l_emit },
@@ -466,6 +535,9 @@ static const luaL_Reg funcs[] = {
     { "cstore",      l_cstore },
     { "raw_alloc",   l_raw_alloc },
     { "raw_addr",    l_raw_addr },
+    { "pcall_push",  l_pcall_push },
+    { "pcall_pop",   l_pcall_pop },
+    { "pcall_throw", l_pcall_throw },
     { NULL, NULL }
 };
 

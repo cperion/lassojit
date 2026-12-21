@@ -32,7 +32,7 @@ hir.TAG, hir.SHAPE, hir.META, hir.LEN = -1, -2, -3, -4
 hir.KIND, hir.EXT = hir.SHAPE, hir.LEN
 hir.INLINE_SLOTS = 8
 hir.GROW_CAP, hir.GROW_BUF = 0, 1
-hir.G_EMPTY, hir.G_U8, hir.G_I32, hir.G_F64, hir.G_VAL = 0, 1, 2, 3, 4
+hir.G_EMPTY, hir.G_U8, hir.G_I32, hir.G_F64, hir.G_VAL, hir.G_STR = 0, 1, 2, 3, 4, 5
 -- Allocation regions in source/LIR HIR (relative to current function's destination D)
 -- and concrete destinations in PE/residual HIR (docs/MEMORY.md §3).
 hir.R_HEAP, hir.R_D, hir.R_T = 0, 1, 2
@@ -47,10 +47,10 @@ end
 hir.ERR_TYPE, hir.ERR_BOUNDS, hir.ERR_ZERO = -1, -2, -3
 
 -- The kinds of values, as tags. abi.h numbers them the same way.
-hir.INT, hir.ARRAY, hir.TABLE, hir.FLOAT, hir.RAW = 1, 2, 3, 4, 5
+hir.INT, hir.ARRAY, hir.TABLE, hir.FLOAT, hir.RAW, hir.NIL, hir.BOOL = 1, 2, 3, 4, 5, 6, 7
 hir.GROW = hir.ARRAY
 
-local scalar = { int = hir.INT, float = hir.FLOAT }
+local scalar = { int = hir.INT, float = hir.FLOAT, ["nil"] = hir.NIL, bool = hir.BOOL }
 function hir.tag(v) return scalar[alu.kind(v)] or v[hir.TAG] end
 
 -- Constants are the same when they are the same Lua value: 0, 0.0 and -0.0 are three constants. A
@@ -81,7 +81,7 @@ hir.SYM_ADD = hir.symbol("@add")                 -- the metatable hook `+` calls
 --   successor_f[shape][symbol]   next shape adding symbol as FLOAT
 --   successor_g[shape][symbol]   next shape adding symbol as GROW
 --   widen[shape][slot]           next shape with inline slot widened to ANY (0)
-hir.SHAPES = { slots = {}, count = {}, fkind = {}, successor = {}, successor_i = {}, successor_f = {}, successor_g = {}, widen = {} }
+hir.SHAPES = { slots = {}, count = {}, fkind = {}, slot_sym = {}, successor = {}, successor_i = {}, successor_f = {}, successor_g = {}, widen = {} }
 -- One more constant table: `ast`, the words of a program a frontend gives as data to an interpreter
 -- written in HIR (lib/luai.lisp): read with `kget dst ast i` at a node PE knows, it folds, wherever and
 -- however deep in calls the read is.
@@ -89,7 +89,8 @@ hir.SHAPES.ast = {}
 local next_shape, shape_intern = 0, {}
 local function intern(map, fkinds, n)
   local parts = {}
-  for f, s in pairs(map) do parts[#parts + 1] = f .. ":" .. s .. ":" .. (fkinds[s] or 0) end
+  local ssym = {}
+  for f, s in pairs(map) do parts[#parts + 1] = f .. ":" .. s .. ":" .. (fkinds[s] or 0); ssym[s] = f end
   table.sort(parts)
   local key = table.concat(parts, ",")
   if shape_intern[key] then return shape_intern[key] end
@@ -99,6 +100,7 @@ local function intern(map, fkinds, n)
   hir.SHAPES.count[id] = n
   hir.SHAPES.slots[id] = setmetatable(map, { __index = function() return -1 end })
   hir.SHAPES.fkind[id] = setmetatable(fkinds, { __index = function() return 0 end })
+  hir.SHAPES.slot_sym[id] = setmetatable(ssym, { __index = function() return 0 end })
   local function make_succ(kind)
     return setmetatable({}, { __index = function(row, k)
       local m, fk = {}, {}
@@ -281,6 +283,7 @@ local OP_SPEC = {
   sreset  = S.Fixed(nil, L{2}, true),
   exit    = S.Fixed(nil, L{3}, true),
   halt    = S.Fixed(nil, L{2}, true),
+  throw   = S.Fixed(nil, L{2}, true),
   ret     = S.Fixed(nil, L{2}, true),
   ["break"] = S.Fixed(nil, L{}, true),
   cont    = S.Fixed(nil, L{}, true),
@@ -388,7 +391,7 @@ local function liveness(list, live, loops, exit_live, after, arms)
     elseif op == "exit" then
       l = {}
       if exit_live then exit_live(st[2], l) end
-    elseif op == "halt" or op == "ret" or op == "mret" or op == "tail" or op == "taili" then l = {}
+    elseif op == "halt" or op == "throw" or op == "ret" or op == "mret" or op == "tail" or op == "taili" then l = {}
     elseif op == "bump" then
       l = {}
       local dm = st[3]

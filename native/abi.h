@@ -10,7 +10,7 @@
 typedef uint64_t Val;
 typedef struct State State;
 typedef struct Box Box;
-enum { INT = 1, ARRAY, TABLE, FLOAT, RAW };
+enum { INT = 1, ARRAY, TABLE, FLOAT, RAW, NIL, BOOL };
 
 // A word is one of three things (NaN-boxing):
 //   a double      its own bits, any but a NaN other than CANON_NAN: every word below INT_TAG
@@ -35,6 +35,8 @@ struct Box {
 #define CANON_NAN 0x7ff8000000000000ull
 #define INT_TAG   0xfff9000000000000ull
 #define PTR_TAG   0xfffa000000000000ull
+#define NIL_TAG   0xfffb000000000000ull
+#define BOOL_TAG  0xfffc000000000000ull
 #define PAYLOAD   0x0000ffffffffffffull
 #define AI __attribute__((always_inline))
 static inline AI Val *payload(Box *p) { return p->words + HEADER_WORDS; }
@@ -42,9 +44,24 @@ static inline AI Box *box(Val x) { return (Box *)(uintptr_t)(x & PAYLOAD); }
 static inline AI Val pointer(const Box *p) { return PTR_TAG | (Val)(uintptr_t)p; }
 static inline AI int is_int(Val x) { return (x >> 48) == (INT_TAG >> 48); }
 static inline AI int is_ptr(Val x) { return (x >> 48) == (PTR_TAG >> 48); }
+static inline AI int is_nil(Val x) { return (x >> 48) == (NIL_TAG >> 48); }
+static inline AI int is_bool(Val x) { return (x >> 48) == (BOOL_TAG >> 48); }
 static inline AI int is_double(Val x) { return x < INT_TAG; }
 static inline AI Val mkint(int32_t n) { return INT_TAG | (uint32_t)n; }
+static inline AI Val mknil(void) { return NIL_TAG; }
+static inline AI Val mkbool(int b) { return BOOL_TAG | (Val)(b != 0); }
+static inline AI int bool_value(Val x) { return (int)((uint32_t)x != 0); }
 static inline AI int32_t int_value(Val x) { return (int32_t)(uint32_t)x; }
+static inline AI int32_t bit_shl(int32_t x, int32_t y) {
+    if (y >= 32 || y <= -32) return 0;
+    uint32_t u = (uint32_t)x;
+    return (int32_t)(y >= 0 ? (u << y) : (u >> (-y)));
+}
+static inline AI int32_t bit_shr(int32_t x, int32_t y) {
+    if (y >= 32 || y <= -32) return 0;
+    uint32_t u = (uint32_t)x;
+    return (int32_t)(y >= 0 ? (u >> y) : (u << (-y)));
+}
 static inline AI double double_value(Val x) { double d; memcpy(&d, &x, sizeof d); return d; }
 static inline AI Val mkdouble(double d) {
     if (d != d) return CANON_NAN;
@@ -74,11 +91,17 @@ static inline AI char *raw_base(Val x) {
 }
 
 static inline AI Val tag(Val x) {
-    return is_double(x) ? mkint(FLOAT) : is_int(x) ? mkint(INT) : payload(box(x))[-1];
+    if (is_double(x)) return mkint(FLOAT);
+    if (is_int(x)) return mkint(INT);
+    if (is_nil(x)) return mkint(NIL);
+    if (is_bool(x)) return mkint(BOOL);
+    return payload(box(x))[-1];
 }
 static inline AI int truth(Val x) {
     if (is_int(x)) return int_value(x) != 0;
     if (is_double(x)) return double_value(x) != 0;
+    if (is_nil(x)) return 0;
+    if (is_bool(x)) return bool_value(x) != 0;
     return 1;
 }
 

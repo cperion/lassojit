@@ -26,11 +26,29 @@ end
 
 -- Call function `name` of `prog` with `args` and return its result. A function reference is the
 -- function's name.
-function reference.call(prog, name, args)
+function reference.call(prog, name, args, dbg)
+  local frame
+  if dbg then dbg.frames = dbg.frames or {} end
+  local function pop_frame()
+    if dbg and frame then dbg.frames[#dbg.frames] = nil; frame = nil end
+  end
+  local function run_loop()
   while true do                                  -- a tail call loops here
     local f = prog[name]
     local env = {}
     for i, p in ipairs(f.params) do env[p] = args[i] end
+    if dbg then
+      frame = {
+        fn = name,
+        name = (f.debug and f.debug.name) or name,
+        file = (f.debug and f.debug.file) or "<hir>",
+        line = (f.debug and f.debug.line) or 1,
+        env = env,
+        debug = f.debug,
+        last_line = nil,
+      }
+      dbg.frames[#dbg.frames + 1] = frame
+    end
     local h = {
       lit = function(k) return k end,
       read = function(x) if alu.is(x) then return x end return env[x] or 0 end,
@@ -75,6 +93,11 @@ function reference.call(prog, name, args)
     -- Run a list. Returns how it ended: "break"/"cont" with a depth, "ret" with a value, or "tail".
     local function exec(list)
       for _, st in ipairs(list) do
+        if dbg and st.loc and st.loc ~= frame.last_line then
+          frame.line = st.loc
+          frame.last_line = st.loc
+          dbg.on_line(frame, st.loc, #dbg.frames)
+        end
         local op = st[1]
         if hir.MEANING[op] then hir.MEANING[op](h, st)
         elseif op == "if" then
@@ -98,22 +121,41 @@ function reference.call(prog, name, args)
           for i, x in ipairs(st[2]) do vs[i] = h.read(x) end
           return "mret", vs
         elseif op == "halt" then return "halt", h.read(st[2])
+        elseif op == "throw" then error({ __tl_throw = h.read(st[2]) }, 0)
         elseif op == "call" or op == "calli" then
           local a = {}
           for i, x in ipairs(st[4]) do a[i] = h.read(x) end
           local callee = op == "call" and st[3] or h.read(st[3])
-          local r, halted = reference.call(prog, callee, a)
+          local r, halted = reference.call(prog, callee, a, dbg)
           if halted then return "halt", r end
           env[st[2]] = r
         elseif op == "mcall" or op == "mcalli" then
           local a = {}
           for i, x in ipairs(st[5]) do a[i] = h.read(x) end
           local callee = op == "mcall" and st[4] or h.read(st[4])
-          local r, halted, multi = reference.call(prog, callee, a)
-          if halted then return "halt", r end
-          local vals = multi or { r }
-          if st[2] then env[st[2]] = alu.int(#vals) end
-          for j, d in ipairs(st[3]) do env[d] = vals[j] or alu.int(0) end
+          if st.pcall then
+            local ok, r, halted, multi = pcall(reference.call, prog, callee, a, dbg)
+            if ok then
+              if halted then return "halt", r end
+              local vals = multi or { r }
+              if st[2] then env[st[2]] = alu.int(#vals + 1) end
+              if st[3][1] then env[st[3][1]] = alu.TRUE end
+              for j = 2, #st[3] do env[st[3][j]] = vals[j - 1] ~= nil and vals[j - 1] or alu.NIL end
+            elseif type(r) == "table" and r.__tl_throw ~= nil then
+              if st[2] then env[st[2]] = alu.int(2) end
+              if st[3][1] then env[st[3][1]] = alu.FALSE end
+              if st[3][2] then env[st[3][2]] = r.__tl_throw end
+              for j = 3, #st[3] do env[st[3][j]] = alu.NIL end
+            else
+              error(r, 0)
+            end
+          else
+            local r, halted, multi = reference.call(prog, callee, a, dbg)
+            if halted then return "halt", r end
+            local vals = multi or { r }
+            if st[2] then env[st[2]] = alu.int(#vals) end
+            for j, d in ipairs(st[3]) do env[d] = vals[j] or alu.int(0) end
+          end
         elseif op == "tail" then
           local a = {}
           for i, x in ipairs(st[3]) do a[i] = h.read(x) end
@@ -127,10 +169,23 @@ function reference.call(prog, name, args)
     end
     expanded[f.body] = expanded[f.body] or (f.expanded and f.body or expand.list(f.body))
     local how, v = exec(expanded[f.body])
-    if how == "tail" then name, args = v[1], v[2]
-    elseif how == "mret" then return v[1] or alu.int(0), false, v
-    else return v, how == "halt" end
+    if how == "tail" then
+      pop_frame()
+      name, args = v[1], v[2]
+    elseif how == "mret" then
+      pop_frame()
+      return v[1] or alu.int(0), false, v
+    else
+      pop_frame()
+      return v, how == "halt"
+    end
   end
+  end
+  if not dbg then return run_loop() end
+  local ok, r, halted, multi = pcall(run_loop)
+  pop_frame()
+  if not ok then error(r, 0) end
+  return r, halted, multi
 end
 
 return reference

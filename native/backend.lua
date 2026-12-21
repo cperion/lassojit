@@ -208,8 +208,13 @@ return function(fields, args)
       emit("box", t, "xmm" .. k)
       return t
     end
+    local function bool_tag(st, x)
+      if alu.is(x) then return alu.kind(x) == "bool" end
+      local f = st.inputs and st.inputs[x]
+      return f ~= nil and f.tag == hir.BOOL
+    end
     local function number(st, x)
-      if alu.is(x) then return alu.kind(x) ~= nil end
+      if alu.is(x) then return alu.is_number(x) end
       if freg(x) then return true end
       local f = st.inputs and st.inputs[x]
       return f ~= nil and (f.tag == hir.INT or f.tag == hir.FLOAT)
@@ -217,7 +222,8 @@ return function(fields, args)
     local function float(st, x) return freg(x) ~= nil or known_float(st, x) end
     -- Not a number: an operand PE knows is neither an int nor a float.
     local function other(st, x)
-      if alu.is(x) or freg(x) then return false end
+      if freg(x) then return false end
+      if alu.is(x) then return not alu.is_number(x) end
       local f = st.inputs and st.inputs[x]
       if not f then return false end
       if f.tag then return f.tag ~= hir.INT and f.tag ~= hir.FLOAT end
@@ -227,7 +233,9 @@ return function(fields, args)
     end
     -- The stencil for arithmetic on words: on two ints; or eq and ne by identity, an operand not being a
     -- number. The library has tested every primitive's operands (expand.lua), so nothing else reaches it.
-    local INT_OP = { add = true, sub = true, mul = true, mod = true, lt = true, le = true, eq = true, ne = true }
+    local INT_OP = { add = true, sub = true, mul = true, mod = true,
+                     band = true, bor = true, bxor = true, shl = true, shr = true,
+                     lt = true, le = true, eq = true, ne = true }
     local function word_bin(st)
       local p, a, b = st[2], st[4], st[5]
       if INT_OP[p] and int(st, a) and int(st, b) then return "i" .. p end
@@ -304,7 +312,7 @@ return function(fields, args)
     local function branch(st, cmp)
       local test, cond, rhs
       if cmp then test, cond, rhs = table.unpack(cmp)
-      else test, cond = int(st, st[2]) and "branchi" or "branch", word(st[2]) end
+      else test, cond = (int(st, st[2]) or bool_tag(st, st[2])) and "branchi" or "branch", word(st[2]) end
       local s3, s4 = straight(st[3]), straight(st[4])
       if out == main and s3 and s4 then
         local inline, aside = st[3], st[4]
@@ -431,6 +439,8 @@ return function(fields, args)
         if x == y or not int(c, x) or not int(c, y) or p ~= "eq" or x ~= tag[2] or freg(tag[3]) then return end
         if y == hir.INT then test = { "branchint", tag[3] }
         elseif y == hir.FLOAT then test = { "branchfloat", tag[3] }
+        elseif y == hir.NIL then test = { "branchnil", tag[3] }
+        elseif y == hir.BOOL then test = { "branchbool", tag[3] }
         elseif y == hir.TABLE then test = { "branchtable", tag[3] }
         else return end
       elseif floaty(c) and not (p == "lt" and x == y) then
@@ -504,7 +514,8 @@ return function(fields, args)
             local t, base, off = scalar(st[3]), st[4], st[5]
             local kd = freg(st[2])
             if t == "f64" and kd then
-              if alu.kind(off) == "int" then emit("f64ldx", "xmm" .. kd, word(base), nil, off)
+              if alu.kind(off) == "int" then
+                emit(raw_obj(st, base) and "fieldf" or "f64ldx", "xmm" .. kd, word(base), nil, off)
               else emit("f64ldx", "xmm" .. kd, dyn_addr(word(base), word(off)), nil, 0) end
             else
               local w, written = word_op(st)
@@ -517,7 +528,8 @@ return function(fields, args)
             local t, base, off, val = scalar(st[2]), st[3], st[4], st[5]
             local kv = freg(val)
             if t == "f64" and kv then
-              if alu.kind(off) == "int" then emit("f64stx", nil, word(base), "xmm" .. kv, off)
+              if alu.kind(off) == "int" then
+                emit(raw_obj(st, base) and "putf" or "f64stx", nil, word(base), "xmm" .. kv, off)
               else emit("f64stx", nil, dyn_addr(word(base), word(off)), "xmm" .. kv, 0) end
             else
               local w = word_op(st)
@@ -662,6 +674,9 @@ return function(fields, args)
   function backend.reset(args) native.args(state, args) end
   function backend.gc_config(audit, stress_every) native.gc_config(state, audit, stress_every) end
   function backend.gc_stats() return native.gc_stats(state) end
+  function backend.pcall_push(catch_ip) native.pcall_push(state, catch_ip) end
+  function backend.pcall_pop() native.pcall_pop(state) end
+  function backend.pcall_throw() return native.pcall_throw(state) end
   return backend
 end
 end

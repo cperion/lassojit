@@ -252,6 +252,17 @@ local function interval(S, v, depth)
       local l, h = arithmetic(al, ah, bl, bh)
       lo, hi = math.max(lo, l), math.min(hi, h)
     end
+  elseif d and d.op == "bin" and d.prim == "mod" and d.b.const ~= nil
+         and alu.kind(d.b.const) == "int" and d.b.const > 0 then
+    local n = d.b.const
+    local al = interval(S, d.a, depth - 1)
+    if al and al >= 0 then lo, hi = 0, n - 1
+    else lo, hi = -(n - 1), n - 1 end
+  elseif d and d.op == "bin" and d.prim == "band" then
+    local m
+    if d.b.const ~= nil and alu.kind(d.b.const) == "int" and d.b.const >= 0 then m = d.b.const
+    elseif d.a.const ~= nil and alu.kind(d.a.const) == "int" and d.a.const >= 0 then m = d.a.const end
+    if m then lo, hi = 0, m end
   end
   for id, c in pairs(S.learned) do
     local cmp = S.scope.defs[id]
@@ -270,14 +281,102 @@ local function interval(S, v, depth)
 end
 -- Can + - * on two INTs a and b overflow? Not when the ranges PE knows say the result is an INT.
 local function fits(S, p, a, b)
-  local al, ah = interval(S, a, 2)
-  local bl, bh = interval(S, b, 2)
+  local al, ah = interval(S, a, 3)
+  local bl, bh = interval(S, b, 3)
   if not (al and bl) then return false end
   local l, h = ARITH[p](al, ah, bl, bh)
   return l >= INT_MIN and h <= INT_MAX
 end
 
-local KINDS = { hir.INT, hir.ARRAY, hir.TABLE, hir.FLOAT, hir.RAW }
+-- Decompose an INT value into (base_id, delta) across non-overflowing add/sub by INT constants.
+-- Sound because tag_of(S, v) == INT guarantees no 32-bit overflow into FLOAT occurred.
+local function split_offset(S, v)
+  v = refine(S, v)
+  if not v.id or tag_of(S, v) ~= INT then return nil, 0 end
+  local d = S.scope.defs[v.id]
+  if d and d.op == "bin" and (d.prim == "add" or d.prim == "sub") then
+    local base, delta
+    if d.b.const ~= nil and alu.kind(d.b.const) == "int" then
+      base, delta = refine(S, d.a), d.prim == "add" and d.b.const or -d.b.const
+    elseif d.prim == "add" and d.a.const ~= nil and alu.kind(d.a.const) == "int" then
+      base, delta = refine(S, d.b), d.a.const
+    end
+    if base and base.id and tag_of(S, base) == INT then
+      local bb, bd = split_offset(S, base)
+      if bb then return bb, bd + delta end
+      return base.id, delta
+    end
+  end
+  return v.id, 0
+end
+
+-- Upper bound `d` on (src_id - dst_id) <= d from learned INT lt/le edges (bounded DFS).
+local function upper_diff(S, src_id, dst_id, depth, seen)
+  if src_id == dst_id then return 0 end
+  if depth == 0 then return nil end
+  seen = seen or {}
+  if seen[src_id] then return nil end
+  seen[src_id] = true
+  local best
+  for id, c in pairs(S.learned) do
+    if c == 0 or c == 1 then
+      local cmp = S.scope.defs[id]
+      if cmp and cmp.op == "bin" and (cmp.prim == "lt" or cmp.prim == "le")
+         and tag_of(S, cmp.a) == INT and tag_of(S, cmp.b) == INT then
+        local ab, ao = split_offset(S, cmp.a)
+        local bb, bo = split_offset(S, cmp.b)
+        if ab and bb then
+          -- True edge: a - b <= k; false edge: b - a <= -(k + 1).
+          local k = cmp.prim == "lt" and -1 or 0
+          local u, v, bound
+          if c == 1 then u, v, bound = ab, bb, k + bo - ao
+          else u, v, bound = bb, ab, -(k + 1) + ao - bo end
+          if u == src_id then
+            local tail = (v == dst_id) and 0 or upper_diff(S, v, dst_id, depth - 1, seen)
+            if tail ~= nil then
+              local total = bound + tail
+              if best == nil or total < best then best = total end
+            end
+          end
+        end
+      end
+    end
+  end
+  seen[src_id] = nil
+  return best
+end
+
+-- Prove `a < b` or `a <= b` for two proven-INT values via intervals or symbolic offset transitivity.
+local function prove_cmp(S, p, a, b)
+  local al, ah = interval(S, a, 3)
+  local bl, bh = interval(S, b, 3)
+  if al and bl then
+    if p == "lt" then
+      if ah < bl then return 1 elseif al >= bh then return 0 end
+    else
+      if ah <= bl then return 1 elseif al > bh then return 0 end
+    end
+  end
+  local ab, ao = split_offset(S, a)
+  local bb, bo = split_offset(S, b)
+  if ab and bb then
+    local diff = (ab == bb) and 0 or upper_diff(S, ab, bb, 2)
+    if diff ~= nil then
+      local hi = diff + ao - bo
+      if p == "lt" and hi <= -1 then return 1 end
+      if p == "le" and hi <= 0 then return 1 end
+    end
+    local rdiff = (ab == bb) and 0 or upper_diff(S, bb, ab, 2)
+    if rdiff ~= nil then
+      local rhi = rdiff + bo - ao
+      if p == "lt" and rhi <= 0 then return 0 end
+      if p == "le" and rhi <= -1 then return 0 end
+    end
+  end
+  return nil
+end
+
+local KINDS = { hir.INT, hir.ARRAY, hir.TABLE, hir.FLOAT, hir.RAW, hir.NIL, hir.BOOL }
 local function kind_of(S, v)
   local t = tag_of(S, v)
   if t then return { tag = t } end
@@ -307,15 +406,24 @@ function pe.learn(S, c, truth)
   if not c.id then return end
   local d = S.scope.defs[c.id]
   if not (d and hir.CMP[d.prim]) then
-    if not truth and tag_of(S, c) == INT then S.learned[c.id] = 0 end
+    if not truth and tag_of(S, c) == INT then S.learned[c.id] = 0
+    elseif tag_of(S, c) == hir.BOOL then S.learned[c.id] = truth and alu.TRUE or alu.FALSE end
     return
   end
   S.learned[c.id] = truth and 1 or 0
+  local a, b = d.a, d.b
+  if not a.id then a, b = b, a end
   if (d.prim == "eq" and truth) or (d.prim == "ne" and not truth) then
-    local a, b = d.a, d.b
-    if not a.id then a, b = b, a end
     -- Numeric equality does not imply representation identity: 1 == 1.0.
-    if a.id and alu.kind(b.const) == "int" and tag_of(S, a) == INT then S.learned[a.id] = b.const end
+    local bk = b.const ~= nil and alu.kind(b.const)
+    if a.id and ((bk == "int" and tag_of(S, a) == INT) or bk == "nil" or bk == "bool") then
+      S.learned[a.id] = b.const
+    end
+  elseif (d.prim == "ne" and truth) or (d.prim == "eq" and not truth) then
+    if a.id and b.const == alu.NIL then
+      local tag = vsym(operation(S, "tag", nil, a))
+      S.learned[operation(S, "bin", "eq", tag, vconst(hir.NIL))] = 0
+    end
   end
 end
 
@@ -455,15 +563,19 @@ function partial.prim(S, p, a, b)
   local id = operation(S, "bin", p, a, b)
   local done = available(S, id)
   if done then return done end
+  local tb = tag_of(S, b)
+  if (p == "lt" or p == "le") and ta == INT and tb == INT then
+    local pr = prove_cmp(S, p, a, b)
+    if pr ~= nil then return vconst(pr) end
+  end
   -- The partial semantics: what the result's tag is, given its operands'. A comparison gives an int,
   -- `/` a float, `%` an int, and a number meeting a float a float. + - * on two ints give an int when
   -- the ranges PE knows of them say the result is one; otherwise an int or a float, known only when it
   -- is tested. (A primitive's operands are numbers: the library tests them first.)
   local kind
-  local tb = tag_of(S, b)
   if hir.CMP[p] then kind = INT
   elseif p == "div" then kind = FLOAT
-  elseif p == "mod" then kind = INT
+  elseif p == "mod" or p == "band" or p == "bor" or p == "bxor" or p == "shl" or p == "shr" then kind = INT
   elseif ta == FLOAT or tb == FLOAT then kind = FLOAT
   elseif ta == INT and tb == INT and fits(S, p, a, b) then kind = INT end
   local x, y = operand(S, a), operand(S, b)
@@ -524,13 +636,15 @@ function partial.load(S, o, i, declared_kind, op)
   end
   local x, y = operand(S, o), operand(S, i)
   local to = tag_of(S, o)
+  local is_grow_hdr = o.id and S.places[o.id]
+    and (S.places[o.id][hir.KIND] ~= nil or S.places[o.id][hir.LEN] ~= nil)
   local k = declared_kind or ((i.const == SHAPE
              or (i.const == LEN and to ~= hir.TABLE)
-             or (i.const == hir.GROW_CAP and to == hir.GROW)) and INT or nil)
+             or (i.const == hir.GROW_CAP and to == hir.GROW and is_grow_hdr)) and INT or nil)
   if not k and i.const == hir.GROW_BUF and to == hir.GROW and o.id then
     local gk = S.places[o.id] and S.places[o.id][hir.KIND]
     gk = gk and refine(S, gk).const
-    if gk == hir.G_U8 or gk == hir.G_I32 or gk == hir.G_F64 then k = hir.RAW end
+    if gk == hir.G_U8 or gk == hir.G_I32 or gk == hir.G_F64 or gk == hir.G_STR then k = hir.RAW end
   end
   if not k and to == hir.TABLE and type(i.const) == "number" and i.const >= 0 and i.const < hir.INLINE_SLOTS and o.id then
     local sh = S.places[o.id] and S.places[o.id][SHAPE]
@@ -728,10 +842,32 @@ function partial.addr(S, x)
   local y = operand(S, x)
   return result(function(h) return { "addr", h, y } end)
 end
+local function materialize_scope_objects(S, region)
+  local seen, to_escape = {}, {}
+  local function visit(v)
+    if not v then return end
+    v = refine(S, v)
+    local id = v.base
+    if not id or seen[id] then return end
+    local o = S.heap[id]
+    if not o or o.real then return end
+    seen[id] = true
+    if S.scope.regions[id] == region then to_escape[#to_escape + 1] = id end
+    if o.words then
+      for _, off in ipairs(util.sorted_keys(o.words)) do visit(o.words[off]) end
+    end
+  end
+  for _, k in ipairs(util.sorted_keys(S.env)) do visit(S.env[k]) end
+  for _, id in ipairs(to_escape) do
+    local o = S.heap[id]
+    if o and not o.real then escape(S, vaddr(id, 0)) end
+  end
+end
 function partial.smark(S, sidx)
   if S.static then return result(function(h) return { "smark", h } end) end
   local d = S.env.dest and refine(S, S.env.dest).const or 0
   local idx = sidx ~= nil and sidx or (d == 1 and 1 or 0)
+  materialize_scope_objects(S, idx + 1)
   return result(function(h) return { "smark", h, idx } end)
 end
 function partial.sreset(S, mark, sidx)
@@ -977,7 +1113,7 @@ run = function(S, list, loops)
         L.paths[#L.paths + 1] = S
       end
       return true
-    elseif op == "halt" or op == "ret" then emit(S, { op, operand(S, partial.read(S, st[2])) }); return true
+    elseif op == "halt" or op == "throw" or op == "ret" then emit(S, { op, operand(S, partial.read(S, st[2])) }); return true
     elseif op == "mret" then
       local vs = {}
       for i, x in ipairs(st[2]) do vs[i] = operand(S, partial.read(S, x)) end
@@ -994,7 +1130,7 @@ run = function(S, list, loops)
       for i, x in ipairs(st[5]) do a[i] = operand(S, partial.read(S, x)) end
       local f = op == "mcalli" and operand(S, partial.read(S, st[4])) or st[4]
       S.places = {}
-      emit(S, { op, st[2], st[3], f, a, dest = st.dest })
+      emit(S, { op, st[2], st[3], f, a, dest = st.dest, pcall = st.pcall })
       if st[2] then
         local id = new_value(S, st[2])
         S.env[st[2]] = vsym(id)

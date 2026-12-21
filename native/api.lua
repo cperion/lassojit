@@ -21,40 +21,53 @@ return function(c)
     cstr        = c.cstr,
     raw_alloc   = c.raw_alloc,
     raw_addr    = c.raw_addr,
+    pcall_push  = c.pcall_push,
+    pcall_pop   = c.pcall_pop,
+    pcall_throw = c.pcall_throw,
   }
 
   local function encode_args(args)
-    local encoded = {}
-    for i, a in ipairs(args) do
-      if alu.kind(a) == "int" then encoded[i] = math.tointeger(a)
-      else
-        assert(alu.kind(a) == "float", "not a number")
-        encoded[i] = a.float
-      end
+    local encoded, n = {}, #args
+    for i = 1, n do
+      local a = args[i]
+      local k = alu.kind(a)
+      if k == "int" then encoded[i] = math.tointeger(a)
+      elseif k == "float" then encoded[i] = a.float
+      elseif k == "bool" then encoded[i] = a.bool
+      elseif k == "nil" then encoded[i] = nil
+      else error("unsupported argument value") end
     end
-    return encoded
+    return encoded, n
   end
 
   -- The run and its code arena are freed with the Lua userdata.
   function native.new(fields, args, code)
-    return c.new(fields, code, encode_args(args))
+    local enc, n = encode_args(args)
+    return c.new(fields, code, enc, n)
   end
   function native.args(s, args)
-    c.args(s, encode_args(args))
+    local enc, n = encode_args(args)
+    c.args(s, enc, n)
   end
 
   -- A literal or scratch cell: its byte offset from the code arena base.
   function native.slot(s, n)
     if n == nil then return c.slot_int(s, 0) end
-    if alu.kind(n) == "int" then return c.slot_int(s, math.tointeger(n)) end
-    assert(alu.kind(n) == "float", "not a number")
-    return c.slot_float(s, n.float)
+    local k = alu.kind(n)
+    if k == "int" then return c.slot_int(s, math.tointeger(n))
+    elseif k == "float" then return c.slot_float(s, n.float)
+    elseif k == "nil" then return c.slot_nil(s)
+    elseif k == "bool" then return c.slot_bool(s, n.bool) end
+    error("unsupported literal value")
   end
 
   -- Run from `at` in the arena to the next exit: its id and its value.
   function native.enter(s, at)
     local id, kind, val = c.enter(s, at)
+    if kind == 0 then return id, nil end
     if kind == 1 then return id, val end
+    if kind == 3 then return id, alu.NIL end
+    if kind == 4 then return id, alu.bool(val) end
     return id, alu.float(val)
   end
 

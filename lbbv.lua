@@ -7,6 +7,7 @@
 -- its place: the code that jumped falls through into it. Only stubs, dynamic exits and the end of the
 -- program return to the run loop, which resolves the target, fuses any newly closed cycle (fusion.lua),
 -- and continues.
+local alu = require "alu"
 local vm = require "vm"
 local pe = require "pe"
 local context = require "context"
@@ -29,6 +30,7 @@ function lbbv.new(program, backend, options)
       return #J.exits
     end, site, function(id, live)
       local c = records[id].ctx
+      if not c then return end
       for _, r in pairs(c.regs) do live[r] = true end
       if c.ip and program.live[c.ip] then
         local locals = program.locals[c.ip] or 0
@@ -158,10 +160,28 @@ function lbbv.run(J, entry_ip, args)
       return value
     end
     local r = J.exits[id]
-    local next_entry, fresh = resolve(J, r, value)
-    if J.fuse and fresh then fusion.observe(J, stack, next_entry, r.site ~= nil) end
-    if r.site then J.link(next_entry, r.site); r.site = nil end
-    target = next_entry
+    if r.x.hook == "throw" then
+      local catch_ip, msg = J.backend.pcall_throw()
+      if not catch_ip then
+        error("uncaught error: " .. (msg or alu.show(value)), 0)
+      end
+      target = lbbv.entry(J, vm.HEADER, {
+        ip = catch_ip, dest = 0, locals = J.program.locals[catch_ip],
+        regs = { r0 = "r0", t0 = "t0" }, known = {}, places = {}, consts = {},
+        green = {}, equal = {}, refs = {}, objects = {}
+      })
+    elseif r.x.hook == "pcall_push" then
+      J.backend.pcall_push(r.x.catch_ip)
+      target = resolve(J, { x = r.x }, value)
+    elseif r.x.hook == "pcall_pop" then
+      J.backend.pcall_pop()
+      target = resolve(J, { x = r.x }, value)
+    else
+      local next_entry, fresh = resolve(J, r, value)
+      if J.fuse and fresh then fusion.observe(J, stack, next_entry, r.site ~= nil) end
+      if r.site then J.link(next_entry, r.site); r.site = nil end
+      target = next_entry
+    end
   end
 end
 

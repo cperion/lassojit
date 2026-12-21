@@ -146,6 +146,8 @@ end
 for _, sense in ipairs { "", "t" } do
   generate("branchint"..sense, "A", function(a) return transfer("is_int("..a..")", sense) end)
   generate("branchfloat"..sense, "A", function(a) return transfer("is_double("..a..")", sense) end)
+  generate("branchnil"..sense, "A", function(a) return transfer("is_nil("..a..")", sense) end)
+  generate("branchbool"..sense, "A", function(a) return transfer("is_bool("..a..")", sense) end)
   generate("branchtable"..sense, "A", function(a) return transfer("is_ptr("..a..") && payload(box("..a.."))[-1]==mkint(TABLE)", sense) end)
   generate("branchnonneg"..sense, "A", function(a) return transfer("int_value("..a..")>=0", sense) end)
   generate("branchv4i32"..sense, "A", function(a) return transfer("v4i32_ok("..a..")", sense) end, "v")
@@ -187,6 +189,11 @@ end)
 step("imod", "DAB", function(d,a,b)
   return (HEAD.."int32_t r=0; if (y != -1) { r=x%%y; if (r != 0 && (r^y) < 0) r+=y; } %s=mkint(r);"):format(a,b,d)
 end)
+step("iband", "DAB", function(d,a,b) return (HEAD.."%s=mkint(x&y);"):format(a,b,d) end)
+step("ibor",  "DAB", function(d,a,b) return (HEAD.."%s=mkint(x|y);"):format(a,b,d) end)
+step("ibxor", "DAB", function(d,a,b) return (HEAD.."%s=mkint(x^y);"):format(a,b,d) end)
+step("ishl",  "DAB", function(d,a,b) return (HEAD.."%s=mkint(bit_shl(x,y));"):format(a,b,d) end)
+step("ishr",  "DAB", function(d,a,b) return (HEAD.."%s=mkint(bit_shr(x,y));"):format(a,b,d) end)
 
 -- Each arithmetic stencil accepts YMM, literal, word register or frame
 -- operands directly. Clang owns conversion temporaries, not the VM bank.

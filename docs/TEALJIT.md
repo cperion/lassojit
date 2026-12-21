@@ -66,7 +66,7 @@ All four AWFY Teal benchmarks and `dot_saxpy` run with **zero heap allocations a
 0xfffc_0000_0000_0000 | (0 or 1)                 BOOL   false (0) / true (1) (hir.BOOL = 7, truth = payload)
 ```
 
-*(Note: `lua.lua` keeps its own object-based Lua tags `6..9` independently; TealJIT uses the unboxed NaN-box tags `NIL` and `BOOL` directly with zero allocations.)*
+*(Note: `lua.lua` keeps its own object-based Lua tags `10..13` independently; TealJIT uses the unboxed NaN-box tags `NIL` and `BOOL` directly with zero allocations.)*
 
 ### Design Guarantees
 - **Unions & optionals are uniform and zero-box:** `integer | nil`, `boolean | nil`, `boolean | integer`, `Rec | nil`, `any`, `type(x)`, `tostring(x)`, `print(x)`, and empty map slots all distinguish `0`, `false`, and `nil` with a single tag check and zero heap boxing.
@@ -204,6 +204,10 @@ Injected into Teal's `env.globals` (same pattern as `table.create` in [`teal.lua
 - **Layer 1 — Pure HIR / Teal helpers** *(get S0/S1, PE, TBAA, and AVX2 automatically)*: `table.insert`/`remove`/`move`/`concat`/`sort`/`unpack`, `string.sub`/`rep`/`char`/`lower`/`upper`/`reverse`/`find`/`match` (pattern subset), `math.random` (`xorshift64`/`pcg32`), `{K:V}` maps.
 - **Layer 2 — Thin `ffi` over libc/libm:** `math.sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`exp`/`log`/`sinh`/`cosh`/`tanh`/`pow` (also powers `^`), `print`, `tostring`, `tonumber`, `string.format` (specialized on literal formats), `os.clock`/`time`/`getenv`/`exit`, `io.write`/`open`/`File`.
 
+### `macroexp` & `where` Metaprogramming
+- **`macroexp` (compile-time typed macros):** `local macroexp` and record `macroexp` methods are typechecked and expanded at the AST level by `third_party/tl.lua` before HIR lowering — zero `loadstring`, zero runtime call overhead, full PE constant folding, S0/S1 escape elimination, and AVX2 vectorization. Single-use parameter checking prevents accidental double evaluation.
+- **`where` (user-defined union discrimination):** `record Foo is Bar where <predicate>` lowers to an inline predicate during `is` narrowing checks — no runtime RTTI table required, and PE folds redundant checks across branches.
+
 ### `pcall`/`error` & Coroutines
 - **`pcall`/`error`:** do **not** use C `jmp_buf` ([`rt.c`](../native/rt.c#L721-L732) resets `setjmp` on every JIT entry and returns to Lua on LBBV compilation transfers). Instead, keep an explicit guest-side handler stack on `State` (`{ saved_fp, resume_ip, saved_dest, s0_mark, s1_mark }`). `error(msg)` restores `fp` and S0/S1 watermarks, places `(false, msg)` in return registers, and dispatches to `resume_ip` — safe across LBBV transfers and coroutines with zero leaked scope memory.
 - **Coroutines:** LassoJIT already keeps explicit guest frames on `fp` and per-`State` S0/S1 stacks (not the C stack), so a coroutine is cleanly a heap `State` + `fp` stack + S0/S1 pair when implemented.
@@ -250,6 +254,7 @@ tealjit.lua   CLI driver: `check`, `build` (.lj image, no tl.lua at runtime), `r
 | `varargs (...)` | **P2** | Fixed-arity specialization / packed `{T}` |
 | Stdlib (`print`, `assert`, `math`, `string`, `table`, `io`/`os`, `^`, `..`) | **P3** | 3-layer stdlib (§7) |
 | `pcall`/`error` (and coroutine-ready state layout) | **P3** | Guest handler stack on `State` (`fp`, `resume_ip`, `dest`, S0/S1 watermarks) |
+| `macroexp` & `where` metaprogramming | **P3** | AST-level typed expansion + inline union predicates (zero `loadstring`, zero runtime cost) |
 | `tealjit` CLI (`check` / `build` `.lj` / `run`) | **P3** | Precompiled LIR image without `tl.lua` |
 | Typed C FFI (`ffi.load`/`bind`/`data`/`Layout(raw)` structs) | **P4** | Existing `ffi`/`rload`/`rstore`/`addr` + `ffi.noescape` flag |
 | Optional standalone `cdef` generator | **P4+** | Emits Teal `Layout(raw)` + `ffi.bind` stubs |
@@ -260,6 +265,53 @@ tealjit.lua   CLI driver: `check`, `build` (.lj image, no tl.lua at runtime), `r
 ### Phase Verification Gates
 - **P1:** single stencil rebuild passes `lua test.lua` (0 failures); `image.lua` stays well under 64 base opcodes; `0`/`0.0` are truthy in `if x`; `integer | nil` distinguishes `0` from `nil`; `boolean | nil` distinguishes `false` from `nil`; `string` and `{boolean}` are distinct at runtime (`G_STR` vs `G_U8`); multi-return & `ipairs` stay zero-GC S0/S1 and `ipairs` vectorizes with `[VEC4 AVX2!]`; `interface` dispatches via static HIR tree and devirtualizes cleanly.
 - **P2:** non-escaping closures and `{K:V}` maps pass `audit = true, stress = 1` with zero heap allocs; multi-file `require` program compiles to one LIR image.
-- **P3:** `tealjit build` produces a `.lj` image executing without loading `third_party/tl.lua`; `pcall` recovers without leaking S0/S1 bytes under `audit = true`.
+- **P3:** `tealjit build` produces a `.lj` image executing without loading `third_party/tl.lua`; `pcall` recovers without leaking S0/S1 bytes under `audit = true`; `macroexp` and `where` execute with zero GC/heap allocs.
 - **P4:** end-to-end C binding (`libm` / `zlib` or `sqlite3`) with zero-copy `ffi.data(buf)` and verified `noescape` zero-GC execution.
 - **P5:** `sort<number>`/`sort<integer>`/`sort<Rec>` specialize to `f64`/`i32`/`val`; BCE measurably closes the `sieve` gap vs LuaJIT; flat `{Body}` improves `nbody` memory density and speed.
+
+---
+
+## 9. Gradual Lua (`any` Everywhere + `.lua` Mode)
+
+TealJIT runs plain untyped `.lua` code and `any`-typed values in `.tl` on the **exact same 5-tag runtime** with zero C/stencil/VM changes and zero cost to strict `.tl` paths.
+
+### Frontend Modes & Mixed `require`
+- **`.tl` files:** strict `tl.check_string` (full Teal 0.25 type proofs, zero guards on proven types).
+- **`.lua` files:** syntax-only `tl.parse` into the exact same AST (avoiding Teal lax mode's spurious narrow-type errors on valid Lua like `local s = 0; s = s + 0.5`). Every binding defaults to `TI_ANY`; literals and local constants still fold. Top-level scripts without `return fn` or `main` are wrapped directly as `main`.
+- **Mixed `require`:** `.tl` and `.lua` modules compile into a single HIR program and `.lj` image. When `.tl` calls `require("foo")` and `foo.lua` exists: if `foo.d.tl` exists alongside it, callers typecheck against `foo.d.tl`; otherwise `require("foo")` is permitted and yields `any`.
+
+### Unified 5-Tag Universe & Disjoint `SHAPE` Space
+Every value across `.tl` and `.lua` shares the existing runtime tags (`INT`, `FLOAT`, `NIL`, `BOOL`, `GROW`, `TABLE`, `RAW`), partitioned cleanly by `SHAPE`:
+
+| Tag | Discriminator | Meaning | Lua `type(v)` |
+|---|---|---|---|
+| `INT` / `FLOAT` | — | Integer / IEEE double | `"number"` |
+| `NIL` / `BOOL` | — | `nil` / `false` / `true` | `"nil"` / `"boolean"` |
+| `RAW` | — | C buffers / `CStruct` / `CPtr` | `"userdata"` |
+| `GROW` | `KIND == G_STR` | Immutable NUL-terminated byte string (with cached FNV-1a hash) | `"string"` |
+| `GROW` | `KIND ~= G_STR` | Strict Teal typed array (`G_I32`/`G_F64`/`G_U8`/`G_VAL`) | `"table"` |
+| `TABLE` | `SHAPE == clo_tbaa` | Function / closure | `"function"` |
+| `TABLE` | `SHAPE >= 0` | **`DynTable`** (dynamic Lua table using `hir.SHAPES`) | `"table"` |
+| `TABLE` | `SHAPE < 0` and `~= clo_tbaa` | Strict Teal `record` / `tuple` / `{K:V}` map / flat SoA | `"table"` |
+
+Because strict Teal `TABLE`s always have negative `SHAPE < 0` and `DynTable` always has `SHAPE >= 0`, `pe.lua` TBAA proves they never alias at zero cost.
+
+### `DynTable` Layout & String-Key Unification
+A `DynTable` is a `Box(TABLE)` of 8 inline slots (`hir.INLINE_SLOTS`):
+- `[-1] TAG = hir.TABLE`, `[-2] SHAPE >= 0` (`hir.SHAPES`: `slots`, `count`, `fkind`, `successor_{i,f,g,_}`, `widen`, `slot_sym`), `[-3] META` (metatable or `0`), `[-4] EXT` (`0` lazily, or a 3-word `Box(TABLE)` `{ EXT_OVER, EXT_ARR, EXT_HASH }`).
+- **`EXT_OVER` (slot 0):** `G_VAL` grow for symbol-keyed fields at slot `>= 8`.
+- **`EXT_ARR` (slot 1):** typed `GROW` (`G_EMPTY -> G_I32/G_F64/G_U8 -> G_VAL`) for dense `1..len` integer keys — enabling unboxed loads/stores and `[VEC4 AVX2!]` vectorization even in untyped `.lua` array loops.
+- **`EXT_HASH` (slot 2):** open-addressed `{any:any}` map (reusing `teal_lib.lua`) for sparse, non-positive, float, bool, table, and non-symbol string keys.
+- **String-key unification:** literal `t.x` and `t["x"]` compile directly to `hir.symbol("x")` → `promote SHAPE` + `kget` + `loadk`. Dynamic `t[s]` checks finalized `__lua_str_to_sym(s)` (covering only static field symbols actually used in the program): if `sym > 0`, it dispatches via finalized `__lua_dyn_sym_get`/`set` (so `kget` always folds in PE); if `sym == 0`, it accesses `EXT_HASH`.
+
+### Dynamic `any` Operations (Lua 5.4 Semantics)
+Hot paths stay inline in HIR so LBBV eliminates guards in 1 iteration and hands monomorphic loops to `fusion.lua`; cold/slow paths live in `teal_dyn.lua`:
+- **Arithmetic (`+ - * / // % ^`, unary `-`):** inline `INT`/`FLOAT` fast paths (with overflow-to-`FLOAT`, floored `%` for both int and float, and integer/float `//`). Non-numbers fall to `__dyn_arith_slow`, which implements **Lua 5.4 string-to-number coercion** (e.g. `"10" + 5 == 15`) via `__dyn_str_to_num` before raising a `pcall`-catchable `throw`.
+- **Comparisons & equality:** inline numeric (`1 == 1.0`) and `G_STR` comparisons; `NaN` never equals itself; table keys normalize integer-valued floats (`t[1.0] == t[1]`).
+- **Bitwise (`& | ~ << >>`, unary `~`):** inline `INT` fast path + exact-integer `FLOAT` coercion + Lua 5.4 signed/oversized shift rules.
+- **Loops:** dynamic numeric `for` guards integer bounds to enter the exact same canonical 0-based / bottom-tested `INT` loop as strict Teal, with a `FLOAT` fallback. `ipairs`/`pairs` iterate `DynTable` (and strict `GROW` arrays) cleanly.
+
+### Phased Rollout (G1–G3)
+- **G1:** `DynTable`, `teal_dyn.lua`, dynamic `any` ops with Lua 5.4 semantics, `.lua` mode via `tl.parse`, `tealjit.lua` `.lua` CLI support, unit tests, and AWFY `.lua` benchmarks.
+- **G2:** Full `META` hooks (`__index`, `__newindex`, `__call`, `__add`..`__unm`, `__eq`/`__lt`/`__le`, `__len`, `__concat`, `__tostring`, `__pairs`), `setmetatable`/`getmetatable`/`raw*`, 3-word dynamic closure header `[direct_fn, arity, dyn_fn]` with runtime arity/vararg normalization, lazy `_G` via `mod_params`, general `for ... in f, s, var` iterators.
+- **G3:** Mixed `.tl` ↔ `.lua` transitive `require` (with optional `.d.tl` typed boundaries) and zero-copy Teal `GROW` / `record` / `{K:V}` interop from `any`/`.lua`.

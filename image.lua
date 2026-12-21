@@ -83,13 +83,19 @@ function image.compile(prog, order)
   return { code = functions, params = params, locals = locals }
 end
 
-local OPS = { "pushl", "pushi", "pushf", "pushfn", "pop", "perm", "tag", "load", "loadk", "store", "alloc", "promote",
-  "kget slots", "kget count", "kget fkind", "kget successor", "kget successor_i", "kget successor_f", "kget successor_g",
-  "kget widen", "kget ast", "call", "calli", "mcall", "mcalli", "mret", "tail", "taili", "ret", "halt",
+local BIN_OPS = util.sorted_keys(hir.PRIM)
+local UN_OPS = util.sorted_keys(hir.UN)
+local KGET_OPS = { "slots", "count", "fkind", "slot_sym", "successor", "successor_i", "successor_f", "successor_g", "widen", "ast" }
+local BIN_ID, UN_ID, KGET_ID = {}, {}, {}
+for k, p in ipairs(BIN_OPS) do BIN_ID[p] = k - 1 end
+for k, p in ipairs(UN_OPS) do UN_ID[p] = k - 1 end
+for k, p in ipairs(KGET_OPS) do KGET_ID[p] = k - 1 end
+assert(#BIN_OPS <= 256 and #UN_OPS <= 256 and #KGET_OPS <= 256)
+
+local OPS = { "pushl", "pushi", "pushf", "pushfn", "pushnil", "pushb", "pop", "perm", "tag", "load", "loadk", "store",
+  "alloc", "promote", "kget", "bin", "un", "call", "calli", "mcall", "mcalli", "mret", "tail", "taili", "ret", "halt",
   "if", "else", "end", "loop", "block", "break", "cont", "frame", "ffi", "ralloc", "rload", "rstore", "addr",
-  "smark", "sreset", "cstr", "promotev" }
-for _, p in ipairs(util.sorted_keys(hir.PRIM)) do OPS[#OPS + 1] = "bin " .. p end
-for _, p in ipairs(util.sorted_keys(hir.UN)) do OPS[#OPS + 1] = "un " .. p end
+  "smark", "sreset", "cstr", "promotev", "throw", "pcall", "pcalli" }
 local OPCODE = {}
 for k, name in ipairs(OPS) do OPCODE[name] = k - 1 end
 assert(#OPS <= 0x40)
@@ -117,17 +123,28 @@ function image.encode(compiled, order)
       local op, name = i[1], i[1]
       assert(not (i.live or i.after), "the image has no liveness annotations")
       if op == "push" then
-        if i.symbol then name = "pushfn" elseif type(i[2]) == "string" then name = "pushl"
-        elseif alu.kind(i[2]) == "float" then name = "pushf" else name = "pushi" end
-      elseif op == "bin" or op == "un" or op == "kget" then name = op .. " " .. i[2] end
+        if i.symbol then name = "pushfn"
+        elseif type(i[2]) == "string" then name = "pushl"
+        else
+          local k = alu.kind(i[2])
+          if k == "float" then name = "pushf"
+          elseif k == "nil" then name = "pushnil"
+          elseif k == "bool" then name = "pushb"
+          else name = "pushi" end
+        end
+      end
       byte(assert(OPCODE[name], name) + ((i.last or i.to) and 0x40 or 0) + (i.inputs and 0x80 or 0))
       if name == "pushl" or name == "pop" then loc(i[2])
       elseif name == "pushi" then int(i[2])
       elseif name == "pushf" then out[#out + 1] = alu.pack(i[2].float)
+      elseif name == "pushb" then byte(i[2].bool and 1 or 0)
       elseif name == "pushfn" then uint(fnum[i[2]])
+      elseif op == "bin" then byte(assert(BIN_ID[i[2]], i[2]))
+      elseif op == "un" then byte(assert(UN_ID[i[2]], i[2]))
+      elseif op == "kget" then byte(assert(KGET_ID[i[2]], i[2]))
       elseif op == "call" or op == "tail" then uint(fnum[i[2]]); byte(i.dest or 0)
-      elseif op == "mcall" or op == "mcalli" then
-        if op == "mcall" then uint(fnum[i[2]]); byte(i.dest or 0) else uint(i[2]) end
+      elseif op == "mcall" or op == "mcalli" or op == "pcall" or op == "pcalli" then
+        if op == "mcall" or op == "pcall" then uint(fnum[i[2]]); byte(i.dest or 0) else uint(i[2]) end
         uint(i.nret and (tonumber(i.nret:sub(2)) + 1) or 0)
         byte(#i.rets)
         for _, r in ipairs(i.rets) do loc(r) end
@@ -202,23 +219,28 @@ function image.load(bytes)
       if name == "pushl" then i = { "push", loc() }; i.last = flag or nil
       elseif name == "pushi" then i = { "push", int() }
       elseif name == "pushf" then i = { "push", alu.float(alu.unpack(bytes:sub(pos, pos + 7))) }; pos = pos + 8
+      elseif name == "pushnil" then i = { "push", alu.NIL }
+      elseif name == "pushb" then i = { "push", byte() ~= 0 and alu.TRUE or alu.FALSE }
       elseif name == "pushfn" then i = { "push", uint() }; i.symbol = true
       elseif name == "pop" then i = { "pop", loc() }
       elseif name == "perm" then
         i = { "perm", uint() }
         for j = 3, 2 + i[2] do i[j] = uint() end
-      elseif name:match("^bin ") then i = { "bin", name:sub(5) }
-      elseif name:match("^un ") then i = { "un", name:sub(4) }
-      elseif name:match("^kget ") then i = { "kget", name:sub(6) }
+      elseif name == "bin" then i = { "bin", assert(BIN_OPS[byte() + 1], "bad bin subop") }
+      elseif name == "un" then i = { "un", assert(UN_OPS[byte() + 1], "bad un subop") }
+      elseif name == "kget" then i = { "kget", assert(KGET_OPS[byte() + 1], "bad kget subop") }
       elseif name == "promote" then i = { name, int() }
       elseif name == "frame" or name == "calli" or name == "taili" then i = { name, uint() }
       elseif name == "ffi" then i = { name, str(), str() }
       elseif name == "rload" or name == "rstore" then i = { name, str() }
       elseif name == "cstr" then i = { name, str() }
       elseif name == "call" or name == "tail" then i = { name, uint() }; i.symbol = true; i.dest = byte()
-      elseif name == "mcall" or name == "mcalli" then
-        i = { name, uint() }
-        if name == "mcall" then i.symbol = true; i.dest = byte() end
+      elseif name == "mcall" or name == "mcalli" or name == "pcall" or name == "pcalli" then
+        local is_pcall = name == "pcall" or name == "pcalli"
+        local base_op = is_pcall and (name == "pcall" and "mcall" or "mcalli") or name
+        i = { base_op, uint() }
+        if base_op == "mcall" then i.symbol = true; i.dest = byte() end
+        if is_pcall then i.pcall = true end
         local nr = uint()
         i.nret = nr > 0 and ("L" .. (nr - 1)) or nil
         local k = byte()
@@ -296,7 +318,7 @@ function image.liveness(code)
       for _, r in ipairs(i.rets) do ws[tonumber(r:sub(2))] = true end
       writes[ip] = ws
     end
-    if i.next and op ~= "tail" and op ~= "taili" and op ~= "ret" and op ~= "mret" and op ~= "halt" then
+    if i.next and op ~= "tail" and op ~= "taili" and op ~= "ret" and op ~= "mret" and op ~= "halt" and op ~= "throw" then
       local p = pred[i.next]
       p[#p + 1] = ip
     end

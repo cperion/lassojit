@@ -8,7 +8,6 @@ local memory = {}
 --                 fp[0..locals-1] are the current frame's local slots; fp[-1] is the return IP;
 --                 negative offsets below -1 belong to callers' frames.
 local CELL = { fp = "S" }
-memory.BASE = { S = "fp0" }
 
 function memory.name(base, off) return CELL[base] .. off end
 function memory.of(name)

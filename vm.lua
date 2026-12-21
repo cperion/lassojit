@@ -17,7 +17,7 @@ local hir = require "hir"
 local util = require "util"
 local memory = require "memory"
 
-local cat, cell_of = util.cat, memory.of
+local cat = util.cat
 
 local vm = {}
 
@@ -44,6 +44,9 @@ for i = 1, vm.NTEMPS do
   floats[t] = vm.FREGS[5 + i]
 end
 
+vm.RET_REGS = { "t0", "t1", "t2", "r1", "r2", "r3", "r4", "r5", "r6", "r7" }
+vm.MAX_RETS = #vm.RET_REGS
+
 function vm.is_reg(x) return is_reg[x] == true end
 function vm.is_freg(x) return is_freg[x] == true end
 function vm.register(i) return i and vm.REGS[i] or nil end
@@ -59,6 +62,11 @@ end
 -- Live registers at a point with live local set `live_locals`, register `bank`, and eval depth `h`.
 function vm.live_regs(live_locals, bank, h)
   local regs = {}
+  if h and h < 0 then
+    regs.r0 = true
+    for j = 1, -h do regs[vm.RET_REGS[j]] = true end
+    return regs
+  end
   if bank then
     for name, idx in pairs(bank) do
       local k = memory.slot(name)
@@ -79,12 +87,15 @@ local function effect(i, arity)
   if op == "push" then return 0, 1
   elseif op == "pop" then return 1, 0
   elseif op == "frame" then return 0, 0
-  elseif op == "bin" or op == "load" then return 2, result
+  elseif op == "bin" or op == "load" or op == "loadk" then return 2, result
   elseif op == "kget" then return (i[2] == "count" or i[2] == "ast") and 1 or 2, result
   elseif op == "tag" or op == "un" or op == "alloc" or op == "promote" or op == "promotev" then return 1, result
   elseif op == "store" then return 3, 0
   elseif op == "call" then return arity[i[2]], 1
   elseif op == "calli" then return i[2] + 1, 1
+  elseif op == "mcall" then return arity[i[2]], 0
+  elseif op == "mcalli" then return i[2] + 1, 0
+  elseif op == "mret" then return i[2], 0
   elseif op == "ffi" then return #hir.signature(i[3]), result
   elseif op == "ralloc" or op == "addr" then return 1, result
   elseif op == "rload" then return 2, result
@@ -118,9 +129,7 @@ function vm.INTERP(code, fn)
   local function place_in(x)
     if bank[x] then return vm.REGS[bank[x]] end
     local k = memory.slot(x)
-    if k then return { "fp", k } end
-    local b, o = cell_of(x)
-    return b and { memory.BASE[b], o } or x
+    return k and { "fp", k } or x
   end
 
   -- An operation consuming k eval-stack operands: `f(dst)` computes its result into dst.
@@ -148,6 +157,18 @@ function vm.INTERP(code, fn)
     local l = prefix or {}
     local live_after = fn.live[i.next]
     local resume_base = -(i.ip * 4)
+    local multi = i.rets ~= nil
+    local written, written_list = {}, {}
+    if multi then
+      if i.nret then
+        local s = memory.slot(i.nret)
+        written[s] = true; written_list[#written_list + 1] = s
+      end
+      for _, d in ipairs(i.rets) do
+        local s = memory.slot(d)
+        if not written[s] then written[s] = true; written_list[#written_list + 1] = s end
+      end
+    end
     -- Read arguments into temporaries and clear the eval stack.
     for j = 1, n do l[#l + 1] = { "mov", "p" .. j, eval_slot(j - 1) } end
     for j = 1, n do l[#l + 1] = clear(eval_slot(j - 1)) end
@@ -155,7 +176,7 @@ function vm.INTERP(code, fn)
     local saved = {}
     for k = 0, L - 1 do
       local r = bank["L" .. k]
-      if r and live_after and live_after[k] then
+      if r and live_after and live_after[k] and not written[k] then
         saved[#saved + 1] = { k, vm.REGS[r] }
         l[#l + 1] = { "store", "fp", k, vm.REGS[r] }
       end
@@ -172,7 +193,7 @@ function vm.INTERP(code, fn)
     set_callee_dest(l, i.dest)
     l[#l + 1] = { "bin", "add", "fp", "fp", L + 1 }
     l[#l + 1] = { "dispatch", target, argc = n }
-    -- Post-call return stub (entered at `resume_base - caller_dest` with result in t0).
+    -- Post-call return stub (entered at `resume_base - caller_dest` with results in t0..t2, r1..r7 and nret in r0).
     l[#l + 1] = { "block", {
       { "const", "dest", 0, address = resume_base },     { "break", 0 },
       { "const", "dest", 1, address = resume_base - 1 }, { "break", 0 },
@@ -180,13 +201,39 @@ function vm.INTERP(code, fn)
     } }
     l[#l + 1] = { "bin", "sub", "fp", "fp", L + 1 }
     l[#l + 1] = { "store", "fp", L, 0 }
+    if multi then
+      if i.nret then l[#l + 1] = { "store", "fp", memory.slot(i.nret), "r0" } end
+      for j, d in ipairs(i.rets) do
+        l[#l + 1] = { "store", "fp", memory.slot(d), vm.RET_REGS[j] }
+      end
+      for r = 1, vm.NREGS do l[#l + 1] = { "const", vm.REGS[r], 0 } end
+      for j = 1, vm.NTEMPS do l[#l + 1] = { "const", vm.TEMPS[j], 0 } end
+    end
     for _, pair in ipairs(saved) do
       l[#l + 1] = { "load", pair[2], "fp", pair[1] }
       l[#l + 1] = { "store", "fp", pair[1], 0 }
     end
-    for d = 0, 2 do
-      local rip = resume_base - d
-      fn.locals_at[rip], fn.bank_at[rip], fn.h_at[rip], fn.live[rip] = L, bank, 1, live_after
+    if multi then
+      for _, s in ipairs(written_list) do
+        local r = bank["L" .. s]
+        if r then
+          l[#l + 1] = { "load", vm.REGS[r], "fp", s }
+          l[#l + 1] = { "store", "fp", s, 0 }
+        end
+      end
+      local live_at_rip = {}
+      if live_after then
+        for k in pairs(live_after) do if not written[k] then live_at_rip[k] = true end end
+      end
+      for d = 0, 2 do
+        local rip = resume_base - d
+        fn.locals_at[rip], fn.bank_at[rip], fn.h_at[rip], fn.live[rip] = L, nil, -#i.rets, live_at_rip
+      end
+    else
+      for d = 0, 2 do
+        local rip = resume_base - d
+        fn.locals_at[rip], fn.bank_at[rip], fn.h_at[rip], fn.live[rip] = L, bank, 1, live_after
+      end
     end
     return l
   end
@@ -240,6 +287,7 @@ function vm.INTERP(code, fn)
     un = function(i) return produce(i, 1, function(d) return { { "un", i[2], d, at(1) } } end) end,
     tag = function(i) return produce(i, 1, function(d) return { { "tag", d, at(1) } } end) end,
     load = function(i) return produce(i, 2, function(d) return { { "load", d, at(2), at(1) } } end) end,
+    loadk = function(i) return produce(i, 2, function(d) return { { "load", d, at(2), at(1), kind = i[2] } } end) end,
     store = function()
       return { { "store", at(3), at(2), at(1) }, clear(at(3)), clear(at(2)), clear(at(1)) }
     end,
@@ -255,6 +303,11 @@ function vm.INTERP(code, fn)
       local fn_slot = at(1)
       return call_to("hk", i, i[2], { { "mov", "hk", fn_slot }, clear(fn_slot) })
     end,
+    mcall = function(i) return call_to(i[2], i, fn.arity[i[2]]) end,
+    mcalli = function(i)
+      local fn_slot = at(1)
+      return call_to("hk", i, i[2], { { "mov", "hk", fn_slot }, clear(fn_slot) })
+    end,
     tail = function(i) return tail_to(i[2], fn.arity[i[2]], nil, i.dest) end,
     taili = function(i)
       local fn_slot = at(1)
@@ -265,10 +318,26 @@ function vm.INTERP(code, fn)
       local l = {}
       if src ~= "t0" then l[#l + 1] = { "mov", "t0", src } end
       l[#l + 1] = { "load", "ip", "fp", -1 }
-      for r = 1, vm.NREGS do l[#l + 1] = { "const", vm.REGS[r], 0 } end
+      l[#l + 1] = { "const", "r0", 1 }
+      for r = 2, vm.NREGS do l[#l + 1] = { "const", vm.REGS[r], 0 } end
       for j = 2, vm.NTEMPS do l[#l + 1] = { "const", vm.TEMPS[j], 0 } end
       for k = 0, L - 1 do l[#l + 1] = { "store", "fp", k, 0 } end
-      l[#l + 1] = { "dispatch", "ip", ret = true }
+      l[#l + 1] = { "dispatch", "ip", ret = 1 }
+      return l
+    end,
+    mret = function(i)
+      local k = i[2]
+      local l = {}
+      for j = 1, k do l[#l + 1] = { "mov", "p" .. j, eval_slot(j - 1) } end
+      for j = 1, k do l[#l + 1] = clear(eval_slot(j - 1)) end
+      l[#l + 1] = { "load", "ip", "fp", -1 }
+      for r = 1, vm.NREGS do l[#l + 1] = { "const", vm.REGS[r], 0 } end
+      for j = 1, vm.NTEMPS do l[#l + 1] = { "const", vm.TEMPS[j], 0 } end
+      for s = 0, L - 1 do l[#l + 1] = { "store", "fp", s, 0 } end
+      for j = 1, k do l[#l + 1] = { "mov", vm.RET_REGS[j], "p" .. j } end
+      for j = 1, k do l[#l + 1] = { "const", "p" .. j, 0 } end
+      l[#l + 1] = { "const", "r0", k }
+      l[#l + 1] = { "dispatch", "ip", ret = k }
       return l
     end,
     ffi = function(i)
@@ -311,13 +380,13 @@ function vm.INTERP(code, fn)
         local cond = at(1)
         local saved_h = h
         local function arm(l) return cat({ { "const", "x", 0 } }, run_list(l, saved_h - 1)) end
-        local branch = { "if", "x", arm(i[2]), arm(i[3]), after = i.after,
+        local branch = { "if", "x", arm(i[2]), arm(i[3]),
                          ip = i.ip, locals = L, bank = bank, h = saved_h - 1 }
         h = saved_h
         fragment = { { "mov", "x", cond }, clear(cond), branch }
       elseif op == "block" or op == "loop" then
         local saved_h = h
-        fragment = { { op, run_list(i[2], saved_h), live = i.live, after = i.after } }
+        fragment = { { op, run_list(i[2], saved_h) } }
         h = saved_h
       elseif op == "break" or op == "cont" then fragment = { i }
       else

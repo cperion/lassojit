@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Inside LassoJIT — Interactive Compiler Course</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="brand-mark">λ</span>
+          <div>
+            <div class="brand-title">Inside LassoJIT</div>
+            <div class="brand-sub">Interactive JIT Compiler Course</div>
+          </div>
+        </div>
+        <button class="icon-btn" id="theme-toggle" title="Toggle Dark/Light Theme" aria-label="Toggle theme">◐</button>
+      </div>
+
+      <div class="progress-card">
+        <div class="progress-row">
+          <span>Course Progress</span>
+          <span id="progress-label">0 / 10</span>
+        </div>
+        <div class="progress-bar">
+          <div class="progress-fill" id="progress-fill" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <nav class="chapter-nav" id="chapter-nav" aria-label="Course chapters"></nav>
+
+      <div class="sidebar-footer">
+        <div class="kbd-hint">Navigate: <kbd>←</kbd> <kbd>→</kbd> · Served by <code>course/server.lua</code></div>
+      </div>
+    </aside>
+
+    <main class="main-pane" id="main-pane">
+      <header class="topbar">
+        <button class="icon-btn mobile-only" id="menu-toggle" aria-label="Open menu">☰</button>
+        <div class="breadcrumb" id="breadcrumb">Chapter 1</div>
+        <div class="topbar-actions">
+          <button class="btn-ghost" id="btn-mark-complete">Mark Complete</button>
+          <button class="btn-ghost" id="btn-prev">← Prev</button>
+          <button class="btn-primary" id="btn-next">Next →</button>
+        </div>
+      </header>
+
+      <article class="chapter-content" id="chapter-content"></article>
+
+      <footer class="chapter-footer" id="chapter-footer"></footer>
+    </main>
+  </div>
+
+  <!-- Source Peek Modal -->
+  <div class="modal-backdrop" id="source-modal" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <span class="modal-badge">LIVE REPO FILE</span>
+          <strong id="modal-filename"></strong>
+          <span class="modal-meta" id="modal-meta"></span>
+        </div>
+        <button class="icon-btn" id="modal-close" aria-label="Close">✕</button>
+      </div>
+      <pre class="modal-code"><code id="modal-code"></code></pre>
+    </div>
+  </div>
+
+  <script src="/chapters-1-5.js"></script>
+  <script src="/chapters-6-10.js"></script>
+  <script src="/animations-1-5.js"></script>
+  <script src="/animations-6-10.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

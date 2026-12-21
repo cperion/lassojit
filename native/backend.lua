@@ -22,7 +22,6 @@
 local hir = require "hir"
 local alu = require "alu"
 local vm = require "vm"
-local lower = require "lower"
 local regalloc = require "regalloc"
 local cat = require("util").cat
 
@@ -79,7 +78,7 @@ return function(fields, args)
   -- Scan a residual body to find its frame extent (starting above live frame locals `base`) and
   -- assign frame-spill slots fp[max_frame + k] for all residual and float-boxing temporaries.
   local function scan_frame(body, base)
-    local max_frame, seen, list, has_freg, has_raw = base or 0, {}, {}, {}, false
+    local max_frame, seen, list, has_freg, has_raw, has_float = base or 0, {}, {}, {}, false, false
     local function visit(x)
       if type(x) ~= "string" then return end
       local cell = x:match("^S(%-?%d+)$")
@@ -96,9 +95,9 @@ return function(fields, args)
       for _, st in ipairs(stmts) do
         local op = st[1]
         if op == "bump" and st[3] > 0 then max_frame = math.max(max_frame, st[3])
-        elseif op == "ensure" then max_frame = math.max(max_frame, st[3])
-        elseif op == "rload" or op == "rstore" then has_raw = true end
-        local f = lower.form(st)
+        elseif op == "rload" or op == "rstore" then has_raw = true
+        elseif op == "un" or op == "bin" then has_float = true end
+        local f = hir.form(st)
         if f.dst then visit(f.dst) end
         for _, x in ipairs(f.ops) do visit(x) end
         if f.nested then for _, sub in ipairs(f.nested) do walk(sub) end end
@@ -108,6 +107,10 @@ return function(fields, args)
     local slots, used = {}, 0
     for _, x in ipairs(list) do slots[x] = max_frame + used; used = used + 1 end
     if has_raw then slots[" p"] = max_frame + used; used = used + 1 end
+    if has_float then
+      slots[" fa"] = max_frame + used; used = used + 1
+      slots[" fb"] = max_frame + used; used = used + 1
+    end
     if next(has_freg) then
       slots[" w"] = max_frame + used; used = used + 1
       for k = 0, NFREGS - 1 do
@@ -125,11 +128,11 @@ return function(fields, args)
     local cold = { start = ends.cold, pc = ends.cold }
     local out = main
     local labels, body_labels, body_meta, bound = {}, {}, {}, {}
-    local work_bodies = bodies
+    local work_bodies, body_lvs = bodies, {}
     if not names then
       work_bodies = {}
       for i, body in ipairs(bodies) do
-        work_bodies[i] = regalloc.run(body, exit_live)
+        work_bodies[i], body_lvs[i] = regalloc.run(body, exit_live)
       end
     end
     for i, body in ipairs(work_bodies) do
@@ -148,8 +151,6 @@ return function(fields, args)
       if k then return "g", staging + 8 * tonumber(k) end
       local reg = x:match("^r(%d)$") or x:match("^xmm(%d)$") or x:match("^(x%d)$") or temps[x]
       if reg then return reg end
-      local ix = x:match("^i:(.*)$")
-      if ix then local m, o = operand(ix); return "i" .. m, o end
       assert(not x:match("^f%d$"), "a float register as a word operand: " .. x)
       local cell = x:match("^S(%-?%d+)$")
       if cell then return "s", (tonumber(cell) - fp_delta) * 8 end
@@ -181,7 +182,6 @@ return function(fields, args)
       return at
     end
     local function jump(label) return emit("jump", nil, nil, nil, nil, label) end
-    local loops = {}
     -- an operand PE has proven an integer / raw object
     local function int(st, x)
       if alu.is(x) then return alu.kind(x) == "int" end
@@ -199,11 +199,6 @@ return function(fields, args)
       if alu.is(x) then return alu.kind(x) == "float" end
       local f = st.inputs and st.inputs[x]
       return f ~= nil and f.tag == hir.FLOAT
-    end
-    local function fvalue(x)
-      local k = freg(x)
-      if k then return "x" .. k end
-      return alu.kind(x) == "int" and alu.float(x) or x
     end
     -- A word operand that is in a float register: its word, in a scratch cell.
     local function word(x)
@@ -246,17 +241,18 @@ return function(fields, args)
       return st[1] == "bin" and FLOAT_OP[p] and number(st, a) and number(st, b)
          and (p == "div" or float(st, a) or float(st, b))
     end
-    -- Float arithmetic and comparisons accept XMM, literal, word register, or frame operands directly.
-    local function float_arg(st, x)
+    -- Float arithmetic and comparisons accept XMM, literal, word register, or frame operands directly;
+    -- int operands convert through a frame scratch slot (` fa` / ` fb`) via `itofs`.
+    local function float_arg(st, x, slot)
       local k = freg(x)
       if k then return "x" .. k end
-      if alu.kind(x) == "int" then return alu.float(x) end
-      if int(st, x) then return "i:" .. x end
+      if alu.is(x) then return alu.kind(x) == "int" and alu.float(x) or x end
+      if int(st, x) then emit("itofs", slot, x); return slot end
       return x
     end
     local function float_op(st)
       local p, d, a, b = st[2], st[3], st[4], st[5]
-      local fa, fb = float_arg(st, a), float_arg(st, b)
+      local fa, fb = float_arg(st, a, " fa"), float_arg(st, b, " fb")
       if CMP[p] then
         emit("f" .. p, d, fa, fb)
       else
@@ -267,14 +263,14 @@ return function(fields, args)
     end
     local function float_un(st)
       local p, d, a = st[2], st[3], st[4]
-      local fa, kd = float_arg(st, a), freg(d)
+      local fa, kd = float_arg(st, a, " fa"), freg(d)
       if kd then emit("f" .. p, "xmm" .. kd, fa)
       else emit("boxed" .. p, d, fa) end
     end
     -- A word statement with its float register operands as words; its destination, when a float
     -- register, written through a scratch cell.
     local function word_op(st)
-      local f = lower.form(st)
+      local f = hir.form(st)
       local r, w = f.ops, f.dst
       local c = {}
       for k, x in pairs(st) do c[k] = x end
@@ -292,7 +288,7 @@ return function(fields, args)
       return c, function() end
     end
     -- An arm that goes straight to a site: plain moves, then a static exit to another unit.
-    local STRAIGHT = { mov = true, const = true, bump = true, ensure = true, alloc = true, ralloc = true,
+    local STRAIGHT = { mov = true, const = true, bump = true, alloc = true, ralloc = true,
                        smark = true, sreset = true, store = true }
     local function straight(arm)
       local last = arm[#arm]
@@ -381,14 +377,18 @@ return function(fields, args)
           if rop == "if" then
             if r[2] == tmp then return false end
             if not scan(r[3], 1) or not scan(r[4], 1) then return false end
-          elseif rop == "loop" or rop == "block" then
-            return not (after_lv and after_lv[r] and after_lv[r][tmp])
-          elseif rop == "exit" or rop == "halt" or rop == "break" or rop == "cont" then
-            if r[3] == tmp or r[2] == tmp then return false end
-            if after_lv and after_lv[r] and after_lv[r][tmp] then return false end
+          elseif rop == "exit" then
+            if r[3] == tmp then return false end
+            if exit_live then
+              local el = {}
+              exit_live(r[2], el)
+              if el[tmp] or (el["*S"] and type(tmp) == "string" and tmp:sub(1, 1) == "S") then return false end
+            end
             return true
+          elseif rop == "halt" then
+            return r[2] ~= tmp
           else
-            local f = lower.form(r)
+            local f = hir.form(r)
             local reads_tmp = false
             for _, x in ipairs(f.ops) do if x == tmp then reads_tmp = true; break end end
             if reads_tmp then
@@ -415,6 +415,12 @@ return function(fields, args)
     -- Select [tag;] compare; if as one transfer. Reconstruct the computed
     -- values only where an arm reads them, including its implicit exit bank.
     local function predicate(body, i)
+      if body[i][1] == "v4i32ok" or body[i][1] == "v4i29ok" then
+        local c, arm = body[i], body[i + 1]
+        if arm and arm[1] == "if" and arm[2] == c[2] then
+          return arm, { c[1] == "v4i32ok" and "branchv4i32" or "branchv4i29", "xmm" .. freg(c[3]) }, i + 2
+        end
+      end
       local tag = body[i][1] == "tag" and body[i]
       local j = tag and i + 1 or i
       local c, arm = body[j], body[j + 1]
@@ -428,7 +434,7 @@ return function(fields, args)
         elseif y == hir.TABLE then test = { "branchtable", tag[3] }
         else return end
       elseif floaty(c) and not (p == "lt" and x == y) then
-        test = { "branchf" .. p, float_arg(c, x), float_arg(c, y) }
+        test = { "branchf" .. p, float_arg(c, x, " fa"), float_arg(c, y, " fb") }
       elseif x ~= y and int(c, x) and int(c, y) then
         if p == "le" and x == 0 then test = { "branchnonneg", y }
         else test = { "branch" .. word_bin(c), x, y } end
@@ -465,6 +471,23 @@ return function(fields, args)
           local kv = freg(st[5])
           if st[2] == "f64st8" and kv then emit("f64st8x", word(st[3]), word(st[4]), "xmm" .. kv)
           else emit(st[2], word(st[3]), word(st[4]), word(st[5])) end
+        elseif op == "v4fadd" or op == "v4fsub" or op == "v4fmul" or op == "v4fdiv"
+            or op == "v4iadd" or op == "v4isub" or op == "v4imul" then
+          emit(op, "xmm" .. freg(st[2]), "xmm" .. freg(st[3]), "xmm" .. freg(st[4]))
+        elseif op == "v4fsqrt" or op == "v4bcast" or op == "v4hadd" then
+          emit(op, "xmm" .. freg(st[2]), "xmm" .. freg(st[3]))
+        elseif op == "v4bcastg" then
+          emit(op, "xmm" .. freg(st[2]), st[3])
+        elseif op == "v4ibcast" or op == "v4iseed" then
+          emit(op, "xmm" .. freg(st[2]), word(st[3]))
+        elseif op == "v4ihadd" then
+          emit(op, st[2], "xmm" .. freg(st[3]))
+        elseif op == "v4z" then
+          emit(op, "xmm" .. freg(st[2]))
+        elseif op == "v4f64ld" or op == "v4i32ld" then
+          emit(op, "xmm" .. freg(st[2]), word(st[3]), word(st[4]))
+        elseif op == "v4f64st" or op == "v4i32st" then
+          emit(op, word(st[2]), word(st[3]), "xmm" .. freg(st[4]))
         elseif op == "load" and displacement(st[4]) then
           local kd = freg(st[2])
           emit(kd and "fieldf" or "field", kd and "xmm" .. kd or st[2], st[3], nil, displacement(st[4]))
@@ -545,18 +568,6 @@ return function(fields, args)
         elseif op == "bump" then
           emit("bump" .. st[2], nil, nil, nil, st[3] * 8)
           fp_delta = fp_delta + st[3]
-        elseif op == "ensure" then -- handled at unit entry for full extent (frame + spill temps)
-        elseif op == "loop" or op == "block" then
-          local scope = { head = {}, after = {} }
-          loops[#loops+1] = scope; bind(scope.head)
-          local terminal = gen(st[2])
-          if not terminal and op == "loop" then jump(scope.head) end
-          bind(scope.after); loops[#loops] = nil
-          if (terminal or op == "loop") and not scope.broken then return true end
-        elseif op == "cont" or op == "break" then
-          local scope = assert(loops[#loops-st[2]])
-          if op == "break" then scope.broken = true; jump(scope.after) else jump(scope.head) end
-          return true
         elseif op == "exit" then
           local index = destinations[st[2]]
           if index then
@@ -591,7 +602,7 @@ return function(fields, args)
       bind(body_labels[i])
       if dump then print(("  %08x  member %d:"):format(out.pc, i)) end
       if not names then
-        local lv = lower.analyze(body, exit_live)
+        local lv = body_lvs[i] or hir.analyze(body, exit_live)
         arms, after_lv = lv.arms, lv.after
       end
       assert(gen(body), "version falls through")
@@ -639,7 +650,7 @@ return function(fields, args)
     if tail.finish ~= ends.main then return nil end
     ends.main = tail.start
     local st = tail.st
-    local flipped = { "if", st[2], st[3], st[4], after = st.after, inputs = st.inputs, flipped = not st.flipped }
+    local flipped = { "if", st[2], st[3], st[4], inputs = st.inputs, flipped = not st.flipped }
     if dump then print("-- flipped:") end
     local _, sites = compile({ { flipped } }, {}, function(id) return tail.ids[id] end, nil, tail)
     return sites

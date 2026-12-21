@@ -148,7 +148,7 @@ function lbbv.run(J, entry_ip, args)
   for r in pairs(vm.arguments(#args)) do entry_regs[r] = r end
   local target = lbbv.entry(J, vm.HEADER, { ip = entry_ip, dest = 0, locals = J.program.locals[entry_ip],
                                             regs = entry_regs, known = {}, places = {}, consts = {},
-                                            equal = {}, refs = {}, objects = {} })
+                                            green = {}, equal = {}, refs = {}, objects = {} })
   if J.fuse then fusion.observe(J, stack, target) end
   while true do
     J.stats.transfers = J.stats.transfers + 1

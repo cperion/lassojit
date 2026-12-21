@@ -20,6 +20,7 @@ local vm = require "vm"
 local pe = require "pe"
 local alu = require "alu"
 local memory = require "memory"
+local asdl = require "asdl"
 
 local cell_of = memory.of
 local offsets = require("util").sorted_keys
@@ -27,32 +28,113 @@ local offsets = require("util").sorted_keys
 local context = {}
 
 ---------------------------------------------------------------------------------------------------------
+-- Hash-consed Fact Trees (ASDL unique + method inversion)
+---------------------------------------------------------------------------------------------------------
+local F = asdl.NewContext()
+F:Define [[
+  Fact = Const(string lit) unique
+       | Cell(string name) unique
+       | Op(string op, string? prim, Fact a, Fact? b) unique
+
+  Word = WConst(string lit) unique
+       | WCell(string cell) unique
+       | WReg(string reg) unique
+       | WObj(number object) unique
+]]
+
+function F.WConst:init() self.key = "k" .. self.lit end
+function F.WCell:init() self.key = "c" .. self.cell end
+function F.WReg:init() self.key = self.reg end
+function F.WObj:init() self.key = "#" .. self.object end
+
+function F.WConst:rebuild() return pe.const(self.val) end
+function F.WCell:rebuild(S, ids, val) return val(self.cell) end
+function F.WReg:rebuild(S, ids, val, words, n, off)
+  local v = pe.sym(pe.new_value(S, self.reg))
+  words["#" .. n .. ":" .. off] = v
+  return v
+end
+function F.WObj:rebuild(S, ids) return pe.addr(ids[self.object], 0) end
+
+local wconst_cache = {}
+local function WConst(v)
+  local k = hir.lit(v)
+  local c = wconst_cache[k]
+  if not c then c = F.WConst(k); c.val = v; wconst_cache[k] = c end
+  return c
+end
+
+function F.Const:init()
+  self.key = "k" .. self.lit
+  self.shape_key = "k"
+end
+function F.Cell:init()
+  self.key = "c" .. self.name
+  self.shape_key = "c" .. self.name:gsub(">(r:[^:]+:)%d+$", ">%1k"):gsub(">%d+$", ">k")
+end
+function F.Op:init()
+  local head = self.prim and (self.op .. " " .. self.prim) or self.op
+  if self.b then
+    self.key = "(" .. head .. " " .. self.a.key .. " " .. self.b.key .. ")"
+    self.shape_key = "(" .. head .. " " .. self.a.shape_key .. " " .. self.b.shape_key .. ")"
+  else
+    self.key = "(" .. head .. " " .. self.a.key .. ")"
+    self.shape_key = "(" .. head .. " " .. self.a.shape_key .. ")"
+  end
+end
+
+function F.Const:eval() return pe.const(self.val) end
+function F.Cell:eval(S, val, place, words)
+  local name = self.name
+  if words[name] then return words[name] end
+  if not name:find(">", 1, true) then return val(name) end
+  local v = pe.sym(pe.new_value(S))
+  place(name, v)
+  words[name] = v
+  return v
+end
+function F.Op:eval(S, val, place, words)
+  local a = self.a:eval(S, val, place, words)
+  local b = self.b and self.b:eval(S, val, place, words)
+  return pe.sym(pe.operation(S, self.op, self.prim, a, b))
+end
+
+function F.Const:remap() return self end
+function F.Cell:remap(n)
+  local i, off = self.name:match("^#(%d+):(.+)$")
+  if not i then return self end
+  return n[tonumber(i)] and F.Cell("#" .. n[tonumber(i)] .. ":" .. off) or nil
+end
+function F.Op:remap(n)
+  local a = self.a:remap(n)
+  if not a then return nil end
+  local b = self.b and self.b:remap(n)
+  if self.b and not b then return nil end
+  return F.Op(self.op, self.prim, a, b)
+end
+
+local const_cache = {}
+local function FConst(v)
+  local k = hir.lit(v)
+  local c = const_cache[k]
+  if not c then c = F.Const(k); c.val = v; const_cache[k] = c end
+  return c
+end
+
+---------------------------------------------------------------------------------------------------------
 -- Keys
 ---------------------------------------------------------------------------------------------------------
-local function word_key(w)
-  return w.const ~= nil and "k" .. hir.lit(w.const) or w.reg or w.cell and "c" .. w.cell or "#" .. w.object
-end
-local function objects_key(refs, objects, word)
+local function objects_key(refs, objects)
   local f = {}
   for c, n in pairs(refs) do f[#f + 1] = c .. "=#" .. n end
   for n, o in ipairs(objects) do
     local w = {}
-    for off, x in pairs(o.words) do local k = word(x); if k then w[#w + 1] = off .. ":" .. k end end
+    for off, x in pairs(o.words) do w[#w + 1] = off .. ":" .. x.key end
     table.sort(w)
     f[#f + 1] = "#" .. n .. "[" .. o.size .. "]" .. table.concat(w, ";")
   end
   table.sort(f)
   return table.concat(f, ",")
-end
-local function tree_key(t, shape)
-  if t.cell then
-    return "c" .. (shape and t.cell:gsub(">(r:[^:]+:)%d+$", ">%1k"):gsub(">%d+$", ">k") or t.cell)
-  end
-  if t.const ~= nil then return shape and "k" or "k" .. hir.lit(t.const) end
-  local a = {}
-  for _, x in ipairs(t.args) do a[#a + 1] = tree_key(x, shape) end
-  local head = t.prim and t.op .. " " .. t.prim or t.op
-  return "(" .. head .. " " .. table.concat(a, " ") .. ")"
 end
 local function entry_key(c)
   local bank = {}
@@ -70,13 +152,13 @@ function context.key(c)
   for s, x in pairs(c.equal) do f[#f + 1] = s .. "==" .. x end
   table.sort(f)
   return entry_key(c) .. table.concat(f, ",") .. "|"
-      .. objects_key(c.refs, c.objects, word_key)
+      .. objects_key(c.refs, c.objects)
 end
 
 function context.skeleton(node, c)
   local f, seen = {}, {}
   for _, e in ipairs(c.known) do
-    local k = tree_key(e.tree, true) .. "=" .. hir.lit(e.value)
+    local k = e.tree.shape_key .. "=" .. hir.lit(e.value)
     if not seen[k] then seen[k] = true; f[#f + 1] = k end
   end
   for x, rep in pairs(c.equal) do f[#f + 1] = x .. "==" .. rep end
@@ -91,15 +173,14 @@ end
 ---------------------------------------------------------------------------------------------------------
 -- Entering a block
 ---------------------------------------------------------------------------------------------------------
-local function rebuild(S, refs, objects, locname, word)
+local function rebuild(S, refs, objects, val, words)
   local ids = {}
   for n, o in ipairs(objects) do ids[n] = pe.new_object(S, o.size, o.region) end
-  for c, n in pairs(refs) do S.env[locname(c)] = { base = ids[n], offset = 0 } end
+  for c, n in pairs(refs) do S.env[c] = pe.addr(ids[n], 0) end
   for n, o in ipairs(objects) do
     local h = S.heap[ids[n]]
     for _, off in ipairs(offsets(o.words)) do
-      local w = o.words[off]
-      h.words[off] = w.object and { base = ids[w.object], offset = 0 } or word(w, n, off)
+      h.words[off] = o.words[off]:rebuild(S, ids, val, words, n, off)
     end
   end
 end
@@ -107,7 +188,7 @@ end
 function context.enter(c)
   local regs = c.regs
   local S = pe.new_state()
-  S.env = { fp = { base = "fp", offset = 0 }, fp0 = { base = "fp", offset = 0 }, dest = { const = c.dest or 0 } }
+  S.env = { fp = pe.addr("fp", 0), fp0 = pe.addr("fp", 0), dest = pe.const(c.dest or 0) }
   S.homes = regs
   local members = {}
   for x, rep in pairs(c.equal) do members[rep] = members[rep] or { rep }; table.insert(members[rep], x) end
@@ -118,19 +199,13 @@ function context.enter(c)
     local id = pe.new_value(S)
     for _, x in ipairs(members[rep] or { rep }) do
       pe.hold(S, regs[x] or x, id)
-      S.env[x] = { id = id }
+      S.env[x] = pe.sym(id)
     end
     return S.env[name]
   end
   for r in pairs(regs) do val(r) end
   local words = {}
-  rebuild(S, c.refs, c.objects, function(name) return name end, function(w, n, off)
-    if w.const ~= nil then return { const = w.const } end
-    if w.cell then return val(w.cell) end
-    local v = { id = pe.new_value(S, w.reg) }
-    words["#" .. n .. ":" .. off] = v
-    return v
-  end)
+  rebuild(S, c.refs, c.objects, val, words)
   local function place(at, v)
     local parts = {}
     for seg in at:gmatch("[^>]+" ) do parts[#parts + 1] = seg end
@@ -140,7 +215,7 @@ function context.enter(c)
       local off = tonumber(o) or "@" .. val(o:sub(2)).id
       S.places[cur.id] = S.places[cur.id] or {}
       if not S.places[cur.id][off] then
-        S.places[cur.id][off] = { id = pe.new_value(S) }
+        S.places[cur.id][off] = pe.sym(pe.new_value(S))
       end
       cur = S.places[cur.id][off]
     end
@@ -156,22 +231,8 @@ function context.enter(c)
     S.places[cur.id] = S.places[cur.id] or {}
     S.places[cur.id][off] = v
   end
-  for at, x in pairs(c.places) do place(at, alu.is(x) and { const = x } or val(x:sub(2))) end
-  local function value(t)
-    if t.const ~= nil then return { const = t.const } end
-    if t.cell then
-      local name = t.cell
-      if words[name] then return words[name] end
-      if not name:find(">", 1, true) then return val(name) end
-      local v = { id = pe.new_value(S) }
-      place(name, v)
-      words[name] = v
-      return v
-    end
-    local a, b = value(t.args[1]), t.args[2] and value(t.args[2])
-    return { id = pe.operation(S, t.op, t.prim, a, b) }
-  end
-  for _, e in ipairs(c.known) do S.learned[value(e.tree).id] = e.value end
+  for at, x in pairs(c.places) do place(at, alu.is(x) and pe.const(x) or val(x:sub(2))) end
+  for _, e in ipairs(c.known) do S.learned[e.tree:eval(S, val, place, words).id] = e.value end
   for name, k in pairs(c.consts) do S.learned[val(name).id] = k end
   for name in pairs(c.green or {}) do S.green[name] = true end
   return S
@@ -182,7 +243,7 @@ end
 -- A graph touching an escaped object must be materialized together.
 local function place_objects(order, graph, regs, escapes, holders_of)
   while true do
-    local nextreg, out_regs, adjacent = 1, {}, {}
+    local out_regs, adjacent = {}, {}
     local used, bank = {}, {}
     for r, phys in pairs(regs) do used[r], used[phys] = true, true end
     if holders_of then
@@ -275,7 +336,8 @@ function context.leave(S, target, value)
     live_reg_set = {}
     for r in pairs(regs) do if vm.is_reg(r) then live_reg_set[r] = true end end
   elseif target.ret then
-    live_reg_set = { t0 = true }
+    live_reg_set = { r0 = true }
+    for j = 1, target.ret do live_reg_set[vm.RET_REGS[j]] = true end
   elseif target.argc then
     live_reg_set = vm.arguments(target.argc)
   else
@@ -452,7 +514,7 @@ function context.leave(S, target, value)
   local pending = {}
   for _, id in ipairs(order) do
     for _, off in ipairs(offsets(regs_of[id] or {})) do
-      pending[#pending + 1] = { regs_of[id][off], pe.refine(S, S.heap[id].words[off] or { const = 0 }) }
+      pending[#pending + 1] = { regs_of[id][off], pe.refine(S, S.heap[id].words[off] or pe.const(0)) }
     end
   end
   for _, s in ipairs(slots) do pending[#pending + 1] = { regs[there(s)] or s, pe.read(S, s) } end
@@ -496,8 +558,8 @@ function context.leave(S, target, value)
         local ws = objs[n[id]].words
         for off, word in pairs(S.heap[id].words) do
           local v = pe.refine(S, word)
-          if v.base then ws[off] = { object = n[v.base] }
-          elseif v.const ~= nil then ws[off] = { const = v.const }
+          if v.base then ws[off] = F.WObj(n[v.base])
+          elseif v.const ~= nil then ws[off] = WConst(v.const)
           else
             local r = regs_of[id][off]
             ws[off] = { id = v.id, reg = r, cell = not r and there(in_cell(S, v)) or nil }
@@ -541,45 +603,40 @@ function context.leave(S, target, value)
         local ws = {}
         for _, off in ipairs(offsets(o.words)) do
           local w = o.words[off]
-          if w.reg then
-            ws[off] = { reg = w.reg }
-            named[w.id] = named[w.id] or "#" .. i .. ":" .. off
-          elseif w.id then ws[off] = { cell = named[w.id] or w.cell }
+          if w.id then
+            if w.reg then
+              ws[off] = F.WReg(w.reg)
+              named[w.id] = named[w.id] or "#" .. i .. ":" .. off
+            else
+              ws[off] = F.WCell(named[w.id] or w.cell)
+            end
           else ws[off] = w end
         end
         objects[i] = { size = o.size, region = o.region or 0, words = ws }
       end
       local contents = {}
-      -- First pass: word places (establishes `contents[buf.id] = "r0>1"` for GROW_BUF).
-      for _, place in ipairs(places) do
-        if not place[5] then
-          local base, off, v, index = named[place[1]], place[2], place[3], place[4]
-          if index then off = named[index] and "@" .. named[index] end
-          if base and off then
-            local at_key = base .. ">" .. off
-            if v.const ~= nil then observed[at_key] = v.const
-            elseif named[v.id] then observed[at_key] = "=" .. named[v.id]
-            elseif v.id and (not contents[v.id] or at_key < contents[v.id]) then contents[v.id] = at_key end
-          end
-        end
-      end
-      -- Second pass: raw places (`r:t:off`), allowing base through `contents` (e.g. `r0>1>r:i32:0`).
-      for _, place in ipairs(places) do
-        if place[5] then
-          local base, off, v, index, prefix = named[place[1]] or contents[place[1]], place[2], place[3], place[4], place[5]
-          if index then off = named[index] and prefix .. "@" .. named[index] end
-          if base and off then
-            local at_key = base .. ">" .. off
-            if v.const ~= nil then observed[at_key] = v.const
-            elseif named[v.id] then observed[at_key] = "=" .. named[v.id]
-            elseif v.id and (not contents[v.id] or at_key < contents[v.id]) then contents[v.id] = at_key end
+      -- Pass 1: word places (establishes `contents[buf.id] = "r0>1"` for GROW_BUF);
+      -- Pass 2: raw places (`r:t:off`), allowing base through `contents` (e.g. `r0>1>r:i32:0`).
+      for pass = 1, 2 do
+        local is_raw = pass == 2
+        for _, place in ipairs(places) do
+          if (place[5] ~= nil) == is_raw then
+            local base = named[place[1]] or (is_raw and contents[place[1]] or nil)
+            local off, v, index, prefix = place[2], place[3], place[4], place[5] or ""
+            if index then off = named[index] and prefix .. "@" .. named[index] end
+            if base and off then
+              local at_key = base .. ">" .. off
+              if v.const ~= nil then observed[at_key] = v.const
+              elseif named[v.id] then observed[at_key] = "=" .. named[v.id]
+              elseif v.id and (not contents[v.id] or at_key < contents[v.id]) then contents[v.id] = at_key end
+            end
           end
         end
       end
       local function tree(v, root, seen)
-        if v.const ~= nil then return { const = v.const }, false end
+        if v.const ~= nil then return FConst(v.const), false end
         local name = named[v.id] or contents[v.id]
-        if not root and name then return { cell = name }, true end
+        if not root and name then return F.Cell(name), true end
         if seen[v.id] then return nil end
         seen[v.id] = true
         local d = defs[v.id]
@@ -588,13 +645,13 @@ function context.leave(S, target, value)
         if not a then return nil end
         local b, right
         if d.b then b, right = tree(d.b, false, seen); if not b then return nil end end
-        return { op = d.op, prim = d.prim, args = { a, b } }, left or right
+        return F.Op(d.op, d.prim, a, b), left or right
       end
       local known = {}
       for id, k in pairs(proofs) do
-        local t, useful = tree({ id = id }, true, {})
-        if useful and (t.op ~= "tag" or t.args[1].cell) then
-          known[#known + 1] = { key = tree_key(t), tree = t, value = k }
+        local t, useful = tree(pe.sym(id), true, {})
+        if useful and (t.op ~= "tag" or F.Cell:isclassof(t.a)) then
+          known[#known + 1] = { key = t.key, tree = t, value = k }
         end
       end
       local consts, green = {}, {}
@@ -603,8 +660,8 @@ function context.leave(S, target, value)
         local v = locs[c]
         if v.const ~= nil then
           consts[there(c)] = v.const
-          local t = { op = "tag", args = { { cell = there(c) } } }
-          known[#known + 1] = { key = tree_key(t), tree = t, value = hir.tag(v.const) }
+          local t = F.Op("tag", nil, F.Cell(there(c)), nil)
+          known[#known + 1] = { key = t.key, tree = t, value = hir.tag(v.const) }
         end
       end
       table.sort(known, function(a, b) return a.key < b.key end)
@@ -613,7 +670,7 @@ function context.leave(S, target, value)
     end
     return project(ip, at), project
   end
-  return moves, operand, facts, live
+  return moves, operand, facts
 end
 
 ---------------------------------------------------------------------------------------------------------
@@ -638,7 +695,7 @@ function context.generalize(c, old)
     for off, w in pairs(o.words) do
       local p = prev and prev.words[off]
       if not p or p.object ~= w.object then gone[i] = true end
-      if p and (w.const ~= nil and w.const ~= p.const or w.cell and p.cell ~= w.cell) then
+      if p and ((w.val ~= nil and w ~= p) or (w.cell and w ~= p)) then
         graph[i][off], changed = { reg = true }, true
       else graph[i][off] = w end
     end
@@ -664,36 +721,26 @@ function context.generalize(c, old)
     if not gone[i] then
       local words = {}
       for off, w in pairs(graph[i]) do
-        words[off] = w.reg and { reg = out_regs[i][off] } or w.object and { object = w.object } or w
+        words[off] = w.reg and F.WReg(out_regs[i][off]) or w
       end
       keep[#keep + 1] = { size = o.size, region = o.region or 0, words = words }
       n[i] = #keep
     end
   end
   for i, o in ipairs(keep) do
-    for _, w in pairs(o.words) do if w.object then w.object = n[w.object] end end
+    for off, w in pairs(o.words) do if w.object then o.words[off] = F.WObj(n[w.object]) end end
     g.objects[i] = o
   end
   for cl, i in pairs(c.refs) do if n[i] then g.refs[cl] = n[i] end end
-  local function keeps(t)
-    if t.cell then
-      local i, off = t.cell:match("^#(%d+):(.+)$")
-      if not i then return t end
-      return n[tonumber(i)] and { cell = "#" .. n[tonumber(i)] .. ":" .. off }
-    elseif t.const ~= nil then return t end
-    local args = {}
-    for i, x in ipairs(t.args) do args[i] = keeps(x); if not args[i] then return nil end end
-    return { op = t.op, prim = t.prim, args = args }
-  end
   for _, e in ipairs(c.known) do
-    local t = keeps(e.tree)
-    if t then g.known[#g.known + 1] = { key = tree_key(t), tree = t, value = e.value } end
+    local t = e.tree:remap(n)
+    if t then g.known[#g.known + 1] = { key = t.key, tree = t, value = e.value } end
   end
   for i, o in ipairs(c.objects) do
     for off, w in pairs(o.words) do
-      if n[i] and g.objects[n[i]].words[off] and g.objects[n[i]].words[off].reg and w.const ~= nil then
-        local t = { op = "tag", args = { { cell = "#" .. n[i] .. ":" .. off } } }
-        g.known[#g.known + 1] = { key = tree_key(t), tree = t, value = hir.tag(w.const) }
+      if n[i] and g.objects[n[i]].words[off] and g.objects[n[i]].words[off].reg and w.val ~= nil then
+        local t = F.Op("tag", nil, F.Cell("#" .. n[i] .. ":" .. off), nil)
+        g.known[#g.known + 1] = { key = t.key, tree = t, value = hir.tag(w.val) }
       end
     end
   end

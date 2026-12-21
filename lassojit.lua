@@ -70,6 +70,7 @@ end
 local function source(language, text, file)
   if language == "lua" then return require("lua").program(text) end
   if language == "luai" then return require("lua").interpreted(text) end
+  if language == "teal" then return require("teal").program(text, file) end
   return require("lisp").program(text, file:match("^(.*/)"))
 end
 
@@ -83,7 +84,7 @@ elseif command == "compile" then
   f:write(bytes)
   f:close()
 
-elseif command == "run" or (command == "lisp" or command == "lua" or command == "luai") and once then
+elseif command == "run" or (command == "lisp" or command == "lua" or command == "luai" or command == "teal") and once then
   local file = assert(words[2], command .. " <file> [input ...]")
   local f = assert(io.open(file, "rb"))
   local bytes = f:read("*a")
@@ -120,7 +121,7 @@ else
     return ok_all
   end
   local failed = false
-  if command == "lisp" or command == "lua" or command == "luai" then
+  if command == "lisp" or command == "lua" or command == "luai" or command == "teal" then
     local file = assert(words[2], command .. " <file> [input ...]")
     local f = assert(io.open(file, "rb"))
     local prog, order = source(command, f:read("*a"), file)

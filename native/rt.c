@@ -1,13 +1,14 @@
-// The runtime: plain C, no Lua API (native/api.lua binds it through LuaJIT's FFI). The stencils call the
+// The runtime: plain C, bound to PUC Lua 5.4/5.5 via native/lua_rt.c. The stencils call the
 // helpers in State. A helper that fails longjmps back to rt_run, which returns -1 and the message.
 // The Lua side owns the lifetime of a run (rt_free), and with it its code arena.
+#define _GNU_SOURCE
 #include "abi.h"
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <dlfcn.h>
-#include <errno.h>
 
 // ---- Immix non-moving mark-region heap (docs/MEMORY.md §2) ----
 #define BLOCK_SHIFT     15
@@ -65,7 +66,7 @@ typedef struct {
 
 typedef struct {
     size_t used; jmp_buf jump; char error[160];
-    unsigned char *code; size_t size;            // the code arena
+    unsigned char *code, *rx_code; size_t size, globals_size; // dual-mapped W^X code arena (RW + RX)
     Heap heap;
     Slab *scope_head[2];                         // bottom slab of S0, S1 (for cleanup)
     State state;
@@ -177,7 +178,7 @@ static Box *heap_alloc_medium(State *s, size_t bytes) {
 
 static Box *heap_alloc_large(State *s, size_t bytes) {
     Heap *h = &RUN(s)->heap;
-    LargeObj *lo = malloc(offsetof(LargeObj, box) + bytes);
+    LargeObj *lo = calloc(1, offsetof(LargeObj, box) + bytes);
     if (!lo) fail(s, "out of memory");
     lo->next = h->large;
     h->large = lo;
@@ -382,17 +383,7 @@ static Box *heap_alloc_box(State *s, Val *fp, size_t bytes, uint32_t extent, uin
     return b;
 }
 
-static Val alloc_slow(State *s, Val *fp, Val length, uint32_t extent, uint32_t mask) {
-    if (!is_int(length)) fail(s, "expected integer");
-    int64_t n = int_value(length);
-    if (n < 0) fail(s, "negative allocation");
-    // Tables begin empty; their largest possible shape is the symbol pool (until Step 2B).
-    size_t count = n ? (size_t)n : s->fields;
-    if (count > (SIZE_MAX - sizeof(Box)) / sizeof(Val) - HEADER_WORDS) fail(s, "object too large");
-    size_t bytes = sizeof(Box) + (HEADER_WORDS + count) * sizeof(Val);
-
-    uint32_t flags = 0;
-    Box *b = heap_alloc_box(s, fp, bytes, extent, mask, &flags);
+static Val init_word_box(Box *b, size_t count, uint32_t flags) {
     b->size = (uint32_t)count;
     b->mark = 0;
     b->flags = flags;
@@ -403,15 +394,7 @@ static Val alloc_slow(State *s, Val *fp, Val length, uint32_t extent, uint32_t m
     return pointer(b);
 }
 
-static Val ralloc_slow(State *s, Val *fp, Val length, uint32_t extent, uint32_t mask) {
-    if (!is_int(length)) fail(s, "expected integer");
-    int64_t n = int_value(length);
-    if (n < 0) fail(s, "negative allocation");
-    size_t raw = ((size_t)n + 7u) & ~(size_t)7u;
-    size_t bytes = sizeof(Box) + HEADER_WORDS * sizeof(Val) + raw;
-
-    uint32_t flags = 0;
-    Box *b = heap_alloc_box(s, fp, bytes, extent, mask, &flags);
+static Val init_raw_box(Box *b, size_t n, uint32_t flags) {
     b->size = (uint32_t)n;
     b->mark = 0;
     b->flags = flags | BOX_RAW;
@@ -421,8 +404,41 @@ static Val ralloc_slow(State *s, Val *fp, Val length, uint32_t extent, uint32_t 
     pay[-2] = mkint(0);
     pay[-3] = mkint(0);
     pay[-4] = mkint((int32_t)n);
-    if (n > 0) memset(pay, 0, (size_t)n);
+    if (n > 0 && !(flags & BOX_LARGE)) memset(pay, 0, n);
     return pointer(b);
+}
+
+static size_t check_word_count(State *s, Val length, size_t *bytes_out) {
+    if (!is_int(length)) fail(s, "expected integer");
+    int64_t n = int_value(length);
+    if (n < 0) fail(s, "negative allocation");
+    size_t count = n ? (size_t)n : s->fields;
+    if (count > (SIZE_MAX - sizeof(Box)) / sizeof(Val) - HEADER_WORDS) fail(s, "object too large");
+    *bytes_out = sizeof(Box) + (HEADER_WORDS + count) * sizeof(Val);
+    return count;
+}
+
+static size_t check_raw_count(State *s, Val length, size_t *bytes_out) {
+    if (!is_int(length)) fail(s, "expected integer");
+    int64_t n = int_value(length);
+    if (n < 0) fail(s, "negative allocation");
+    size_t raw = ((size_t)n + 7u) & ~(size_t)7u;
+    *bytes_out = sizeof(Box) + HEADER_WORDS * sizeof(Val) + raw;
+    return (size_t)n;
+}
+
+static Val alloc_slow(State *s, Val *fp, Val length, uint32_t extent, uint32_t mask) {
+    size_t bytes, count = check_word_count(s, length, &bytes);
+    uint32_t flags = 0;
+    Box *b = heap_alloc_box(s, fp, bytes, extent, mask, &flags);
+    return init_word_box(b, count, flags);
+}
+
+static Val ralloc_slow(State *s, Val *fp, Val length, uint32_t extent, uint32_t mask) {
+    size_t bytes, n = check_raw_count(s, length, &bytes);
+    uint32_t flags = 0;
+    Box *b = heap_alloc_box(s, fp, bytes, extent, mask, &flags);
+    return init_raw_box(b, n, flags);
 }
 
 // ---- Scope stack slow paths (S0 and S1, never trigger GC) ----
@@ -470,40 +486,13 @@ static Box *scope_alloc_bytes(State *s, int sidx, size_t bytes) {
 }
 
 static Val salloc_slow(State *s, int sidx, Val length) {
-    if (!is_int(length)) fail(s, "expected integer");
-    int64_t n = int_value(length);
-    if (n < 0) fail(s, "negative allocation");
-    size_t count = n ? (size_t)n : s->fields;
-    if (count > (SIZE_MAX - sizeof(Box)) / sizeof(Val) - HEADER_WORDS) fail(s, "object too large");
-    size_t bytes = sizeof(Box) + (HEADER_WORDS + count) * sizeof(Val);
-    Box *b = scope_alloc_bytes(s, sidx, bytes);
-    b->size = (uint32_t)count;
-    b->mark = 0;
-    b->flags = sidx == 0 ? BOX_S0 : BOX_S1;
-    b->pad = 0;
-    size_t words = HEADER_WORDS + count;
-    for (size_t i = 0; i < words; ++i) b->words[i] = mkint(0);
-    return pointer(b);
+    size_t bytes, count = check_word_count(s, length, &bytes);
+    return init_word_box(scope_alloc_bytes(s, sidx, bytes), count, sidx == 0 ? BOX_S0 : BOX_S1);
 }
 
 static Val sralloc_slow(State *s, int sidx, Val length) {
-    if (!is_int(length)) fail(s, "expected integer");
-    int64_t n = int_value(length);
-    if (n < 0) fail(s, "negative allocation");
-    size_t raw = ((size_t)n + 7u) & ~(size_t)7u;
-    size_t bytes = sizeof(Box) + HEADER_WORDS * sizeof(Val) + raw;
-    Box *b = scope_alloc_bytes(s, sidx, bytes);
-    b->size = (uint32_t)n;
-    b->mark = 0;
-    b->flags = (sidx == 0 ? BOX_S0 : BOX_S1) | BOX_RAW;
-    b->pad = 0;
-    Val *pay = payload(b);
-    pay[-1] = mkint(RAW);
-    pay[-2] = mkint(0);
-    pay[-3] = mkint(0);
-    pay[-4] = mkint((int32_t)n);
-    if (n > 0) memset(pay, 0, (size_t)n);
-    return pointer(b);
+    size_t bytes, n = check_raw_count(s, length, &bytes);
+    return init_raw_box(scope_alloc_bytes(s, sidx, bytes), n, sidx == 0 ? BOX_S0 : BOX_S1);
 }
 
 static void scope_reset(State *s, int sidx, size_t mark) {
@@ -548,8 +537,10 @@ static Val *grow(State *s, Val *fp, size_t bytes) {
 
 // ---- the FFI surface
 State *rt_new(size_t fields) {
-    Run *run = calloc(1, sizeof(Run));
+    size_t sz = (sizeof(Run) + 63u) & ~(size_t)63u;
+    Run *run = aligned_alloc(64, sz);
     if (!run) return NULL;
+    memset(run, 0, sz);
     run->heap.epoch = 1;
     run->heap.gc_limit = HEAP_MIN_LIMIT;
     State *s = &run->state;
@@ -564,7 +555,8 @@ State *rt_new(size_t fields) {
 void rt_free(State *s) {
     if (!s) return;
     Run *run = RUN(s);
-    if (run->code) munmap(run->code, run->size + GLOBALS * sizeof(Val));
+    if (run->code) munmap(run->code, run->size);
+    if (run->rx_code) munmap(run->rx_code, run->size + run->globals_size);
     Heap *h = &run->heap;
     while (h->blocks) { Block *b = h->blocks; h->blocks = b->next; free(b); }
     while (h->large) { LargeObj *lo = h->large; h->large = lo->next; free(lo); }
@@ -628,12 +620,12 @@ int rt_args(State *s, int n, const Val *v) {
     publish_limit(s);
     return 1;
 }
-// The literal and scratch pool follows the code, within rel32 reach.
+// The literal and scratch pool follows the RX code arena, mapped RW and within rel32 reach.
 long rt_slot(State *s, Val v) {
     Run *run = RUN(s);
     if (run->used == GLOBALS) return -1;
     size_t at = run->size + run->used++ * sizeof(Val);
-    *(Val *)(run->code + at) = v;
+    *(Val *)(run->rx_code + at) = v;
     return (long)at;
 }
 // The FFI, for the reference interpreter: the same conversions as the stencils (generate.lua). A C
@@ -691,20 +683,33 @@ void rt_cstore(int t, void *p, int64_t i, double d) {
     else memcpy(p, &i, (size_t)1 << (t / 2));
 }
 
-// The code arena: one mapping, so that every jump between units fits a rel32. Code is appended to it
-// and patched in place (an exit linked to its target), so it stays writable and executable. Only
-// the trusted in-process stencil linker writes it.
+// Dual-mapped W^X code arena: no page is ever simultaneously writable and executable.
+//   run->code    [0, size)                  PROT_READ|PROT_WRITE (stencil copying, patching, header)
+//   run->rx_code [0, size)                  PROT_READ|PROT_EXEC  (execution alias of the same pages)
+//   run->rx_code [size, size+globals_size)  PROT_READ|PROT_WRITE (literals & FFI staging, rel32 reach)
 int rt_code(State *s, size_t size) {
-    void *p = mmap(NULL, size + GLOBALS * sizeof(Val), PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED) return 0;
-    *(State **)p = s;
-    RUN(s)->code = p; RUN(s)->size = size;
-    return 1;
-}
-int rt_write(State *s, size_t at, const void *bytes, size_t n) {
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page = ps > 0 ? (size_t)ps : 4096u;
+    size = (size + page - 1) & ~(page - 1);
+    size_t gsize = (GLOBALS * sizeof(Val) + page - 1) & ~(page - 1);
+
+    int fd = memfd_create("lassojit-code", MFD_CLOEXEC);
+    if (fd < 0) return 0;
+    if (ftruncate(fd, (off_t)size) != 0) { close(fd); return 0; }
+
+    unsigned char *rx = mmap(NULL, size + gsize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (rx == MAP_FAILED) { close(fd); return 0; }
+    if (mmap(rx, size, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED ||
+        mmap(rx + size, gsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+        munmap(rx, size + gsize); close(fd); return 0;
+    }
+    unsigned char *rw = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (rw == MAP_FAILED) { munmap(rx, size + gsize); return 0; }
+
+    *(State **)rw = s;
     Run *run = RUN(s);
-    if (!run->code || at > run->size || n > run->size - at) return 0;
-    memcpy(run->code + at, bytes, n);
+    run->code = rw; run->rx_code = rx; run->size = size; run->globals_size = gsize;
     return 1;
 }
 unsigned char *rt_code_ptr(State *s, size_t *size) {
@@ -712,16 +717,16 @@ unsigned char *rt_code_ptr(State *s, size_t *size) {
     if (size) *size = run->size;
     return run->code;
 }
-// Run from offset `at` of the arena. Returns the exit id, or -1 and rt_error. `out` is the exit's value.
+// Run from offset `at` of the RX arena. Returns the exit id, or -1 and rt_error. `out` is the exit's value.
 long rt_run(State *s, size_t at, int64_t *i, double *d, int *kind) {
     Run *run = RUN(s);
-    if (!run->code || at >= run->size) { snprintf(run->error, sizeof run->error, "invalid entry point"); return -1; }
+    if (!run->rx_code || at >= run->size) { snprintf(run->error, sizeof run->error, "invalid entry point"); return -1; }
     if (setjmp(run->jump)) return -1;
     Val *r = s->r;
-    double *f = s->f;
-    uintptr_t id = ((Handler *)(run->code + at))(s->fp, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
-                                                 s->t[0], s->t[1], s->t[2],
-                                                 f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+    Vec4 *f = s->f;
+    uintptr_t id = ((Handler *)(run->rx_code + at))(s->fp, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
+                                                    s->t[0], s->t[1], s->t[2],
+                                                    f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
     *kind = rt_unpack(s->out, i, d);
     return (long)id;
 }

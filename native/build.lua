@@ -11,9 +11,9 @@
 -- A stamp records what was built; a build whose sources and settings did not change is not redone.
 local build = {}
 
-local CFLAGS = "-O2 -Wall -Wextra -std=gnu11"
+local CFLAGS = "-O2 -Wall -Wextra -std=gnu11 -mavx2 -mfma"
 local STENCIL_FLAGS = "-fno-pic -fno-pie -ffunction-sections -fno-stack-protector -fno-jump-tables -Wno-self-assign -Wno-unused-parameter "
-  .. "-fno-asynchronous-unwind-tables -fcf-protection=none -fno-math-errno -msse4.1"
+  .. "-fno-asynchronous-unwind-tables -fcf-protection=none -fno-math-errno -mavx2 -mfma -fno-vectorize -fno-slp-vectorize"
 
 -- A hash of the sources (FNV-1a, 64 bits), as hex.
 function build.key(sources)

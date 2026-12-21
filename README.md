@@ -114,7 +114,7 @@ component has a native entry and internal edges jump directly to those labels; t
 a member are patched to its new entry, and code that falls into its old entry finds a `jmp` there.
 An arm going to a stub waits in the cold half; if it is taken first, its `if` is laid out again the
 other way round, so that its target can be placed. A dynamic edge becomes a chain of equality tests on its observed values.
-`native/rt.c` maps the arena writable and executable, since linking patches it. Only use
+`native/rt.c` uses a dual-mapped W^X arena (`memfd_create` with separate writable and executable aliases), so no page is ever simultaneously writable and executable. Only use
 trusted stencil files and HIR; this is not a sandbox.
 
 ### C

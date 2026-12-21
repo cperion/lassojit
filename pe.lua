@@ -6,8 +6,8 @@
 --
 -- A value is one of:
 --   { const = 3 }                    known: a constant
---   { base = "O1", offset = 2 }      known: an address, `offset` words past a base PE knows (M or
---                                    M0 at the unit's entry, or a fresh object)
+--   { base = "O1", offset = 2 }      known: an address, `offset` words past a base PE knows (fp at
+--                                    the unit's entry, or a fresh object)
 --   { id = 12 }                      unknown, by identity: two locations holding id 12 hold the same
 --
 -- Forks share the evaluation's scope (immutable definitions and allocation sizes).
@@ -16,13 +16,37 @@ local hir = require "hir"
 local vm = require "vm"
 local util = require "util"
 local alu = require "alu"
+local asdl = require "asdl"
 
-local copy, count, only = util.copy, util.count, util.only
+local copy, count = util.copy, util.count
 local memory = require "memory"
 local cell, cell_of = memory.name, memory.of
 local TAG, SHAPE, LEN, INT, FLOAT = hir.TAG, hir.SHAPE, hir.LEN, hir.INT, hir.FLOAT
 
 local pe = {}
+
+---------------------------------------------------------------------------------------------------------
+-- Immutable ASDL values & operation definitions (hash-consed: O(1) pointer equality `a == b`)
+---------------------------------------------------------------------------------------------------------
+local P = asdl.NewContext()
+P:Define [[
+  Val = Const(string lit) unique
+      | Addr(string base, number offset) unique
+      | Sym(number id) unique
+
+  Def = OpDef(string op, string? prim, Val a, Val? b) unique
+]]
+
+local const_cache = {}
+local function vconst(k)
+  local s = hir.lit(k)
+  local v = const_cache[s]
+  if not v then v = P.Const(s); v.const = k; const_cache[s] = v end
+  return v
+end
+local vaddr, vsym = P.Addr, P.Sym
+local VZERO = vconst(0)
+pe.const, pe.addr, pe.sym = vconst, vaddr, vsym
 
 ---------------------------------------------------------------------------------------------------------
 -- Values and their locations
@@ -40,7 +64,7 @@ end
 local function refine(S, v)
   v = resolve(S, v)
   local k = v.id and S.learned[v.id]
-  if k ~= nil then return { const = k } end
+  if k ~= nil then return vconst(k) end
   return v
 end
 pe.resolve, pe.refine = resolve, refine
@@ -157,43 +181,34 @@ local function bind(S, x)
   local v = S.env[x]
   if v then return v end
   assert(not S.holder[x], "a slot read after its location was reused: " .. x)
-  v = { id = new_value(S, x) }
+  v = vsym(new_value(S, x))
   S.env[x] = v
   return v
 end
 pe.new_value, pe.hold, pe.bind = new_value, hold, bind
 
 ---------------------------------------------------------------------------------------------------------
--- Knowledge is values
+-- Knowledge is values (S.ops keyed directly by hash-consed ASDL OpDef)
 ---------------------------------------------------------------------------------------------------------
--- Keys are opaque lookup tokens. Only the definition describes the operands.
-local function token(v)
-  return v.const ~= nil and "k" .. hir.lit(v.const) or v.id and "v" .. v.id or "p" .. v.base .. "+" .. v.offset
-end
-local function key(op, p, a, b)
-  if op == "tag" then return "tag " .. token(a) end
-  if op == "un" then return "un " .. p .. " " .. token(a) end
-  return p .. " " .. token(a) .. " " .. token(b)
-end
 local function operation(S, op, p, a, b)
-  local k = key(op, p, a, b)
-  local id = S.ops[k]
+  local d = P.OpDef(op, p, a, b)
+  local id = S.ops[d]
   if not id then
     id = new_value(S)
-    S.scope.defs[id] = { op = op, prim = p, a = a, b = b }
-    S.ops[k] = id
+    S.scope.defs[id] = d
+    S.ops[d] = id
   end
   return id
 end
 pe.operation = operation
 
 local function fact(S, op, p, a, b)
-  local id = S.ops[key(op, p, a, b)]
+  local id = S.ops[P.OpDef(op, p, a, b)]
   return id and S.learned[id]
 end
 local function available(S, id)
-  if S.learned[id] ~= nil then return { const = S.learned[id] } end
-  if next(S.locations[id]) then return { id = id } end
+  if S.learned[id] ~= nil then return vconst(S.learned[id]) end
+  if next(S.locations[id]) then return vsym(id) end
 end
 local function set_tag(S, v, t)
   S.learned[operation(S, "tag", nil, v)] = t
@@ -266,11 +281,12 @@ local KINDS = { hir.INT, hir.ARRAY, hir.TABLE, hir.FLOAT, hir.RAW }
 local function kind_of(S, v)
   local t = tag_of(S, v)
   if t then return { tag = t } end
-  local id = S.ops[key("tag", nil, v)]
+  local id = S.ops[P.OpDef("tag", nil, v, nil)]
   if not id then return end
   local no = {}
+  local tv = vsym(id)
   for _, k in ipairs(KINDS) do
-    if fact(S, "bin", "eq", { id = id }, { const = k }) == 0 then no[#no + 1] = k end
+    if fact(S, "bin", "eq", tv, vconst(k)) == 0 then no[#no + 1] = k end
   end
   if #no > 0 then return { not_tags = no } end
 end
@@ -280,9 +296,9 @@ local function teach(S, v, kind)
   if not (kind and v.id) then return end
   if kind.tag then set_tag(S, v, kind.tag) end
   if kind.not_tags then
-    local tag = { id = operation(S, "tag", nil, v) }
+    local tag = vsym(operation(S, "tag", nil, v))
     for _, k in ipairs(kind.not_tags) do
-      S.learned[operation(S, "bin", "eq", tag, { const = k })] = 0
+      S.learned[operation(S, "bin", "eq", tag, vconst(k))] = 0
     end
   end
 end
@@ -321,7 +337,7 @@ local function annotate(S, st)
     local first = (st[1] == "bin" or st[1] == "un") and 4 or #hir.defs(st) + 2
     for i = first, #st do
       local id = S.holder[st[i]]
-      local f = id and kind_of(S, { id = id })
+      local f = id and kind_of(S, vsym(id))
       if f then st.inputs = st.inputs or {}; st.inputs[st[i]] = f end
     end
   end
@@ -340,7 +356,7 @@ escape = function(S, v)
   local t, words = hir.temp(), o.words
   local region = S.scope.regions[v.base] or 0
   S.out[#S.out + 1] = { "alloc", t, S.scope.sizes[v.base], region, mask = region == 0 and live_reg_mask(S) or nil }
-  local ptr = { id = new_value(S, t) }
+  local ptr = vsym(new_value(S, t))
   o.real, o.words = ptr, nil
   S.escaping = S.escaping or {}
   S.escaping[#S.escaping + 1] = words
@@ -376,9 +392,9 @@ end
 -- The partial binding: the leaves of hir.MEANING on PE's values
 ---------------------------------------------------------------------------------------------------------
 local partial = {}
-function partial.lit(_, k) return { const = k } end
+function partial.lit(_, k) return vconst(k) end
 function partial.read(S, x)
-  if alu.is(x) then return { const = x } end
+  if alu.is(x) then return vconst(x) end
   x = slot_of(S, x)
   return refine(S, bind(S, x))
 end
@@ -389,6 +405,9 @@ function partial.write(S, s, v)
     for _, e in ipairs(S.consumed or {}) do skip[slot_of(S, e)] = true end   -- operands consumed here
     local h = (v.kind == hir.FLOAT and S.homes and S.env.fp and S.env.fp.offset == 0 and S.homes[s])
               or vm.home(s, v.kind)
+    if not S.static and ((v.kind == hir.FLOAT and not vm.is_freg(h)) or v.cmp) then
+      h = hir.temp()
+    end
     local st = v.compute(h); annotate(S, st)     -- the operands are read before `h` is overwritten
     clobber(S, h, skip, st)
     if (st[1] == "alloc" or st[1] == "ralloc") and (st[4] or 0) == 0 then st.mask = live_reg_mask(S, skip) end
@@ -396,12 +415,12 @@ function partial.write(S, s, v)
     -- an operation PE only knew of is now computed: its value is the one PE knew of
     local id = v.id or new_value(S)
     hold(S, h, id)
-    local value = { id = id }
+    local value = vsym(id)
     if v.kind then set_tag(S, value, v.kind) end
     if v.at then remember(S, v.at[1], v.at[2], value) end
     if v.distinct_raw then
       for _, other_id in ipairs(v.distinct_raw) do
-        S.learned[operation(S, "bin", "eq", value, { id = other_id })] = 0
+        S.learned[operation(S, "bin", "eq", value, vsym(other_id))] = 0
       end
     end
     v = value
@@ -410,9 +429,9 @@ function partial.write(S, s, v)
   S.green[s] = S.copy_green and true or nil
 end
 function partial.tag(S, v)
-  if v.base then return refine(S, S.heap[v.base].words[TAG] or { const = 0 }) end
+  if v.base then return refine(S, S.heap[v.base].words[TAG] or VZERO) end
   local t = tag_of(S, v)
-  if t then return { const = t } end
+  if t then return vconst(t) end
   local id = operation(S, "tag", nil, v)
   local x = available(S, id)
   if x then return x end
@@ -422,17 +441,16 @@ end
 function partial.prim(S, p, a, b)
   if a.base or b.base then                       -- addresses: offsets move, identities compare
     if (p == "add" or p == "sub") and a.base and b.const ~= nil then
-      return { base = a.base, offset = a.offset + (p == "add" and b.const or -b.const) }
+      return vaddr(a.base, a.offset + (p == "add" and b.const or -b.const))
     end
     if p == "eq" or p == "ne" then
-      local same = a.base ~= nil and a.base == b.base and a.offset == b.offset
-      return { const = (same == (p == "eq")) and 1 or 0 }
+      return vconst(((a == b) == (p == "eq")) and 1 or 0)
     end
   end
-  if a.const ~= nil and b.const ~= nil then return { const = hir.PRIM[p](a.const, b.const) } end
+  if a.const ~= nil and b.const ~= nil then return vconst(hir.PRIM[p](a.const, b.const)) end
   local ta = tag_of(S, a)
-  if (p == "eq" or p == "ne") and a.id and a.id == b.id and ta and ta ~= FLOAT then   -- NaN ~= NaN
-    return { const = p == "eq" and 1 or 0 }
+  if (p == "eq" or p == "ne") and a.id and a == b and ta and ta ~= FLOAT then   -- NaN ~= NaN
+    return vconst(p == "eq" and 1 or 0)
   end
   local id = operation(S, "bin", p, a, b)
   local done = available(S, id)
@@ -449,10 +467,10 @@ function partial.prim(S, p, a, b)
   elseif ta == FLOAT or tb == FLOAT then kind = FLOAT
   elseif ta == INT and tb == INT and fits(S, p, a, b) then kind = INT end
   local x, y = operand(S, a), operand(S, b)
-  return result(function(h) return { "bin", p, h, x, y, kind = kind } end, { id = id, kind = kind })
+  return result(function(h) return { "bin", p, h, x, y, kind = kind } end, { id = id, kind = kind, cmp = hir.CMP[p] })
 end
 function partial.un(S, p, a)
-  if a.const ~= nil then return { const = hir.UN[p](a.const) } end
+  if a.const ~= nil then return vconst(hir.UN[p](a.const)) end
   local id = operation(S, "un", p, a)
   local done = available(S, id)
   if done then return done end
@@ -465,7 +483,7 @@ function partial.kget(S, name, i, j)
     return result(function(h) return { "kget", h, name, x, y } end)
   end
   local row = hir.SHAPES[name][i.const]
-  return { const = j and row[j.const] or row }
+  return vconst(j and row[j.const] or row)
 end
 -- An allocation of known size is an object PE follows; it only exists in memory if it escapes.
 local function concrete_region(S, region)
@@ -475,7 +493,7 @@ local function concrete_region(S, region)
 end
 function partial.alloc(S, n, region)
   local r = concrete_region(S, region)
-  if n.const ~= nil and not S.static then return { base = pe.new_object(S, n.const, r), offset = 0 } end
+  if n.const ~= nil and not S.static then return vaddr(pe.new_object(S, n.const, r), 0) end
   local x = operand(S, n)
   return result(function(h) return { "alloc", h, x, r } end)
 end
@@ -486,12 +504,12 @@ local function pointer(S, o)
   if o.base then escape(S, o) end
   return resolve(S, o)
 end
-function partial.load(S, o, i, op)
+function partial.load(S, o, i, declared_kind, op)
   if o.base and i.const ~= nil then
     local off = o.offset + i.const
     local object = S.heap[o.base]
     if not object then return partial.read(S, cell(o.base, off)) end
-    return refine(S, object.words[off] or { const = 0 })
+    return refine(S, object.words[off] or VZERO)
   end
   o = pointer(S, o)
   local off = i.const or "@" .. i.id
@@ -499,13 +517,16 @@ function partial.load(S, o, i, op)
   local v = words and words[off]
   if v then
     v = refine(S, v)
-    if v.const ~= nil or where(S, v.id) then return v end
+    if v.const ~= nil or where(S, v.id) then
+      if declared_kind and v.id and not tag_of(S, v) then set_tag(S, v, declared_kind) end
+      return v
+    end
   end
   local x, y = operand(S, o), operand(S, i)
   local to = tag_of(S, o)
-  local k = (i.const == SHAPE
+  local k = declared_kind or ((i.const == SHAPE
              or (i.const == LEN and to ~= hir.TABLE)
-             or (i.const == hir.GROW_CAP and to == hir.GROW)) and INT or nil
+             or (i.const == hir.GROW_CAP and to == hir.GROW)) and INT or nil)
   if not k and i.const == hir.GROW_BUF and to == hir.GROW and o.id then
     local gk = S.places[o.id] and S.places[o.id][hir.KIND]
     gk = gk and refine(S, gk).const
@@ -517,14 +538,18 @@ function partial.load(S, o, i, op)
     local fk = sh and hir.SHAPES.fkind[sh] and hir.SHAPES.fkind[sh][i.const]
     if fk and fk ~= 0 then k = fk end
   end
-  return result(function(h) return { op or "load", h, x, y } end, {
+  return result(function(h) return { op or "load", h, x, y, kind = declared_kind } end, {
     id = v and v.id, kind = k, at = o.id and { o.id, off } or nil })
 end
 -- Where nothing is promoted, a promotion is the load.
 -- Promoting a value: at run time, the value itself (lbbv.lua has made it known); compiled ahead of
 -- time, the statement stays, for the run to promote.
 function partial.promote(S, o, i)
-  if i ~= nil then return partial.load(S, o, i, "promote") end
+  if i ~= nil then
+    if not S.static then return partial.load(S, o, i, nil, "promote") end
+    local x, y = operand(S, o), operand(S, i)
+    return result(function(h) return { "promote", h, x, y } end, { kind = i.const == SHAPE and INT or nil })
+  end
   if not S.static then return o end
   local x = operand(S, o)
   return result(function(h) return { "promote", h, x } end, { kind = tag_of(S, o) })
@@ -534,10 +559,11 @@ function partial.green(S, s)
   if S.static then return end
   S.green[slot_of(S, s)] = true
 end
--- Peek whether a promote statement already has a known constant value in `S`, without mutating `S`.
+-- Peek whether a promote statement already has a known constant value in `S`, without emitting residual code.
+-- (Note: `partial.read` binds unbound variables in `S.env` if needed.)
 function pe.promoted(S, st)
   local x, off = partial.read(S, st[3]), st[4]
-  local v = off ~= nil and partial.load(S, x, { const = off }) or x
+  local v = off ~= nil and partial.load(S, x, vconst(off)) or x
   if not v.compute and not v.id and v.const ~= nil then return v.const end
 end
 -- An incremental step either executes the statement or requests its missing
@@ -549,11 +575,11 @@ function pe.step(S, st, input)
       if off == nil then if x.id then S.learned[x.id] = input end
       elseif x.base then
         local o = S.heap[x.base]
-        if o then o.words[x.offset + off] = { const = input }
-        else S.env[cell(x.base, x.offset + off)] = { const = input } end
-      else remember(S, x.id, off, { const = input }) end
+        if o then o.words[x.offset + off] = vconst(input)
+        else S.env[cell(x.base, x.offset + off)] = vconst(input) end
+      else remember(S, x.id, off, vconst(input)) end
     else
-      local v = off ~= nil and partial.load(S, x, { const = off }) or x
+      local v = off ~= nil and partial.load(S, x, vconst(off)) or x
       if v.compute then
         local t = hir.temp()
         partial.write(S, t, v)
@@ -578,12 +604,13 @@ local function disjoint(S, a, b)
   if type(a) ~= "number" then a, b = b, a end
   if type(a) ~= "number" then return false end
   if type(b) == "number" then return a ~= b end
-  return a < 0 and fact(S, "bin", "le", { const = 0 }, { id = tonumber(b:sub(2)) }) == 1
+  return a < 0 and fact(S, "bin", "le", VZERO, vsym(tonumber(b:sub(2)))) == 1
 end
-local function raw_disjoint(off1, sz1, k)
+local function raw_disjoint(t1, off1, sz1, k)
   if not is_raw_key(k) then return true end
-  if type(off1) ~= "number" then return false end
   local t2, rest = k:match("^r:([^:]+):(.+)$")
+  if t1 ~= t2 then return true end
+  if type(off1) ~= "number" then return false end
   local off2 = tonumber(rest)
   if not off2 then return false end
   local sz2 = hir.ctype(t2).size
@@ -600,8 +627,24 @@ function partial.store(S, o, i, v)
   o = pointer(S, o)
   local off = i.const or "@" .. i.id
   emit(S, { "store", operand(S, o), operand(S, i), operand(S, v) })
-  for _, words in pairs(S.places) do
-    for k in pairs(words) do if not disjoint(S, off, k) then words[k] = nil end end
+  local o_tag = tag_of(S, o)
+  local o_shape = o_tag == hir.TABLE and o.id and S.places[o.id] and S.places[o.id][SHAPE]
+  local o_sid = o_shape and refine(S, o_shape).const
+  for id, words in pairs(S.places) do
+    local skip = false
+    if o_tag and id ~= o.id then
+      local id_tag = tag_of(S, vsym(id))
+      if id_tag and id_tag ~= o_tag then
+        skip = true
+      elseif o_sid and id_tag == hir.TABLE then
+        local id_shape = words[SHAPE]
+        local id_sid = id_shape and refine(S, id_shape).const
+        if id_sid and id_sid ~= o_sid then skip = true end
+      end
+    end
+    if not skip then
+      for k in pairs(words) do if not disjoint(S, off, k) then words[k] = nil end end
+    end
   end
   if o.id then
     remember(S, o.id, off, resolve(S, v))
@@ -663,8 +706,8 @@ function partial.rstore(S, t, base, off, v)
     local sz = hir.ctype(t).size
     local off_c = off.const
     for id, words in pairs(S.places) do
-      if id == base.id or (fact(S, "bin", "eq", base, { id = id }) ~= 0 and fact(S, "bin", "eq", { id = id }, base) ~= 0) then
-        for k in pairs(words) do if not raw_disjoint(off_c, sz, k) then words[k] = nil end end
+      if id == base.id or (fact(S, "bin", "eq", base, vsym(id)) ~= 0 and fact(S, "bin", "eq", vsym(id), base) ~= 0) then
+        for k in pairs(words) do if not raw_disjoint(t, off_c, sz, k) then words[k] = nil end end
       end
     end
     if off_c ~= nil or off.id then
@@ -763,7 +806,6 @@ function pe.materialize(S, moves)
     else                                         -- a cycle: one value goes to a temp
       local loc, t = pend[1][1], hir.temp()
       local id = S.holder[loc]
-      drop(S, t)
       S.out[#S.out + 1] = { "mov", t, loc }
       hold(S, t, id)
     end
@@ -789,11 +831,6 @@ function pe.fork(S)
            green = copy(S.green), homes = S.homes,
            out = {}, static = S.static }
 end
-local function same(a, b)
-  return (a.const ~= nil and a.const == b.const) or (a.id ~= nil and a.id == b.id)
-      or (a.base ~= nil and a.base == b.base and a.offset == b.offset)
-end
-
 local function put(S, slots)
   local moves = {}
   for _, s in ipairs(slots) do moves[#moves + 1] = { s, bind(S, s) } end
@@ -817,49 +854,9 @@ local function shared(paths, v)
   return false
 end
 
-local function escape_roots(S)
-  for _, s in ipairs(util.sorted_keys(S.env)) do
-    local v = resolve(S, S.env[s])
-    S.env[s] = v.base and S.heap[v.base] and pointer(S, v) or v
-  end
-end
-
--- A virtual graph can cross a join unchanged, never as the intersection of its words:
--- an absent word means zero. Compare nodes by identity, not recursively by contents.
-local function same_heap(paths, names)
-  local first, seen = paths[1], {}
-  local function agrees(id)
-    if seen[id] then return true end
-    seen[id] = true
-    local words = first.heap[id].words
-    for i = 2, #paths do
-      local o = paths[i].heap[id]
-      if not o or not o.words or count(words) ~= count(o.words) then return false end
-      for k, v in pairs(words) do
-        local w = o.words[k]
-        if not w or not same(resolve(first, v), resolve(paths[i], w)) then return false end
-      end
-    end
-    for _, word in pairs(words) do
-      local v = resolve(first, word)
-      if v.base and not agrees(v.base) or not shared(paths, v) then return false end
-    end
-    return true
-  end
-  for s in pairs(names) do
-    local v = first.env[s]
-    for _, p in ipairs(paths) do
-      local w = p.env[s]
-      if w and p.heap[w.base] and (not v or not same(v, w) or not agrees(w.base)) then return false end
-      if v and first.heap[v.base] and (not w or not same(v, w)) then return false end
-    end
-  end
-  return true
-end
-
 -- Meet a predecessor into the first one's state, after all incoming moves have been emitted.
 local function intersect(a, b)
-  for s, v in pairs(a.env) do if not b.env[s] or not same(v, b.env[s]) then a.env[s] = nil end end
+  for s, v in pairs(a.env) do if b.env[s] ~= v then a.env[s] = nil end end
   for k, id in pairs(a.ops) do
     local other = b.ops[k]
     if other ~= id and (not other or a.learned[id] == nil or a.learned[id] ~= b.learned[other]) then
@@ -876,7 +873,7 @@ local function intersect(a, b)
     local other = b.places[id]
     if not other then a.places[id] = nil
     else
-      for off, v in pairs(row) do if not other[off] or not same(v, other[off]) then row[off] = nil end end
+      for off, v in pairs(row) do if other[off] ~= v then row[off] = nil end end
     end
   end
   for loc, id in pairs(a.holder) do if b.holder[loc] ~= id then drop(a, loc) end end
@@ -884,7 +881,7 @@ end
 
 -- The paths here are exactly the predecessors of this point. Their output lists
 -- are still open, so reconciliation runs on the incoming edges, not after the join.
-local function join(S, paths, live)
+local function join(S, paths)
   if #paths == 0 then return true end
   local a = paths[1]
   if #paths > 1 then
@@ -892,15 +889,14 @@ local function join(S, paths, live)
     for _, p in ipairs(paths) do
       for s, v in pairs(p.env) do p.env[s], names[s] = resolve(p, v), true end
     end
-    if not same_heap(paths, names) then for _, p in ipairs(paths) do escape_roots(p) end end
-    for _, s in ipairs(only(util.sorted_keys(names), live)) do
+    for _, s in ipairs(util.sorted_keys(names)) do
       local v = a.env[s]
       local common = v and shared(paths, v)
       local tag = v and tag_of(a, v)
       for i = 2, #paths do
         local p = paths[i]
         local w = p.env[s]
-        if not v or not w or not same(v, w) then common = false end
+        if not v or w ~= v then common = false end
         if tag and (not w or tag_of(p, w) ~= tag) then tag = nil end
       end
       if not common then diff[#diff + 1], tags[s] = s, tag end
@@ -908,17 +904,11 @@ local function join(S, paths, live)
     for _, p in ipairs(paths) do put(p, diff) end
     for i = 2, #paths do intersect(a, paths[i]) end
     for _, s in ipairs(diff) do
-      a.env[s] = { id = new_value(a, s) }
+      a.env[s] = vsym(new_value(a, s))
       if tags[s] then set_tag(a, a.env[s], tags[s]) end
     end
   end
-  local green = {}                               -- green on every path
-  for s in pairs(a.green) do
-    local all = true
-    for i = 2, #paths do all = all and paths[i].green[s] == true end
-    if all then green[s] = true end
-  end
-  S.env, S.ops, S.learned, S.green = a.env, a.ops, a.learned, green
+  S.env, S.ops, S.learned = a.env, a.ops, a.learned
   S.heap, S.places, S.locations, S.holder = a.heap, a.places, a.locations, a.holder
   return false
 end
@@ -937,22 +927,21 @@ local function branch(S, st, loops)
     if not run(arm, st[i], loops) then paths[#paths + 1] = arm end
     arms[i] = arm.out
   end
-  emit(S, { "if", cond, arms[3], arms[4], after = st.after, inputs = kind and { [cond] = kind } })
-  return join(S, paths, st.after)
+  emit(S, { "if", cond, arms[3], arms[4], inputs = kind and { [cond] = kind } })
+  return join(S, paths)
 end
 
 local function structured(S, st, loops)
   local loop = st[1] == "loop"
   local assigned = hir.assigned(st[2])
   local names = util.sorted_keys(assigned)
-  local L = { assigned = names, head = only(names, st.live), paths = {} }
+  local L = { assigned = names, head = names, paths = {} }
   if loop then
     -- Backedges target this layout. A previous iteration may have mutated any reachable object.
-    escape_roots(S)
     put(S, L.head)
     S.places = {}
     for _, s in ipairs(names) do clobber(S, s, assigned) end
-    for _, s in ipairs(names) do S.env[s] = { id = new_value(S, s) } end
+    for _, s in ipairs(names) do S.env[s] = vsym(new_value(S, s)) end
   end
   local body = pe.fork(S)
   loops[#loops + 1] = L
@@ -960,8 +949,8 @@ local function structured(S, st, loops)
     if loop then put(body, L.head) else L.paths[#L.paths + 1] = body end
   end
   loops[#loops] = nil
-  emit(S, { st[1], body.out, live = st.live, after = st.after })
-  local term = join(S, L.paths, st.after)
+  emit(S, { st[1], body.out })
+  local term = join(S, L.paths)
   for _, p in ipairs(L.paths) do if p.transfer then emit(p, p.transfer) end end
   return term
 end
@@ -978,9 +967,9 @@ run = function(S, list, loops)
       if structured(S, st, loops) then return true end
     elseif op == "break" or op == "cont" then
       local L = loops[#loops - (st[2] or 0)]
-      local transfer = { op, st[2] or 0, live = st.live }
+      local transfer = { op, st[2] or 0 }
       if op == "cont" then
-        put(S, st.live and only(L.assigned, st.live) or L.head)
+        put(S, L.head)
         emit(S, transfer)
       else
         -- The target, possibly an enclosing scope, appends the break after edge moves.
@@ -989,12 +978,32 @@ run = function(S, list, loops)
       end
       return true
     elseif op == "halt" or op == "ret" then emit(S, { op, operand(S, partial.read(S, st[2])) }); return true
+    elseif op == "mret" then
+      local vs = {}
+      for i, x in ipairs(st[2]) do vs[i] = operand(S, partial.read(S, x)) end
+      emit(S, { "mret", vs })
+      return true
     elseif op == "call" or op == "calli" then
       local a = {}
       for i, x in ipairs(st[4]) do a[i] = operand(S, partial.read(S, x)) end
       local f = op == "calli" and operand(S, partial.read(S, st[3])) or st[3]
       S.places = {}  -- the callee may store anywhere
-      partial.write(S, st[2], result(function(h) return { op, h, f, a, dest = st.dest } end))
+      partial.write(S, st[2], result(function(h) return { op, h, f, a, dest = st.dest } end, { kind = st.kind }))
+    elseif op == "mcall" or op == "mcalli" then
+      local a = {}
+      for i, x in ipairs(st[5]) do a[i] = operand(S, partial.read(S, x)) end
+      local f = op == "mcalli" and operand(S, partial.read(S, st[4])) or st[4]
+      S.places = {}
+      emit(S, { op, st[2], st[3], f, a, dest = st.dest })
+      if st[2] then
+        local id = new_value(S, st[2])
+        S.env[st[2]] = vsym(id)
+        set_tag(S, S.env[st[2]], INT)
+      end
+      for _, d in ipairs(st[3]) do
+        local id = new_value(S, d)
+        S.env[d] = vsym(id)
+      end
     elseif op == "tail" then
       local a = {}
       for i, x in ipairs(st[3]) do a[i] = operand(S, partial.read(S, x)) end

@@ -8,7 +8,6 @@
 -- Without the proof, everything defaults to HEAP; the proof only ever moves provably-scoped
 -- allocations onto T(D) or D and inserts `smark`/`sreset` around function and loop scopes.
 local hir = require "hir"
-local lower = require "lower"
 
 local escape = {}
 
@@ -25,6 +24,7 @@ local function call_graph_sccs(bodies, order)
       for _, st in ipairs(list) do
         local op = st[1]
         if op == "call" and bodies[st[3]] then edges[st[3]] = true
+        elseif op == "mcall" and bodies[st[4]] then edges[st[4]] = true
         elseif op == "tail" and bodies[st[2]] then edges[st[2]] = true
         elseif op == "if" then walk(st[3]); walk(st[4])
         elseif op == "loop" or op == "block" then walk(st[2]) end
@@ -83,12 +83,13 @@ local function merge_env(dst, src)
 end
 
 -- Analyze one function `name` given current summaries `sums`.
-local function analyze_fn(name, body, params, sums)
+local function analyze_fn(name, body, params, sums, scalar_params, returns_scalar)
   local contains = {}         -- node -> { [child_node] = true }
   local ext_of = {}           -- node -> { [ext_child] = true } (EXT = -4)
   local buf_of = {}           -- node -> { [buf_child] = true } (GROW_BUF = 1)
   local life = {}             -- node -> LOCAL | RET | HEAP
   local is_param = {}         -- param_node -> param index (1..#params)
+  local param_stores = {}     -- param index -> true if callee stores fresh alloc into param k
   local is_call = {}          -- call_node -> true
   local sites = {}            -- list of alloc/ralloc statements
   local calls = {}            -- list of call statements
@@ -132,11 +133,13 @@ local function analyze_fn(name, body, params, sums)
   local param_nodes = {}
   local init_env = {}
   for k, p in ipairs(params) do
-    local pn = "P" .. k
-    param_nodes[k] = pn
-    is_param[pn] = k
-    life[pn] = LOCAL
-    set_var(init_env, p, { [pn] = true })
+    if not (scalar_params and scalar_params[k]) then
+      local pn = "P" .. k
+      param_nodes[k] = pn
+      is_param[pn] = k
+      life[pn] = LOCAL
+      set_var(init_env, p, { [pn] = true })
+    end
   end
 
   local function collect(list)
@@ -207,12 +210,18 @@ local function analyze_fn(name, body, params, sums)
           tag_of_var[st[2]] = nil
         elseif op == "load" then
           local out = {}
-          local src = type(st[3]) == "string" and cur[st[3]]
-          local tbl = st[4] == hir.EXT and ext_of or (st[4] == hir.GROW_BUF and buf_of or contains)
-          if src then
-            for a in pairs(src) do
-              if is_param[a] or is_call[a] or life[a] == HEAP then out[a] = true end
-              if tbl[a] then for b in pairs(tbl[a]) do out[b] = true end end
+          local is_grow = st.inputs and st.inputs[st[3]] and st.inputs[st[3]].tag == hir.GROW
+          local scalar = st.kind == hir.INT or st.kind == hir.FLOAT
+            or st[4] == hir.TAG or st[4] == hir.SHAPE
+            or (is_grow and (st[4] == hir.LEN or st[4] == hir.GROW_CAP))
+          if not scalar then
+            local src = type(st[3]) == "string" and cur[st[3]]
+            local tbl = st[4] == hir.EXT and ext_of or (st[4] == hir.GROW_BUF and buf_of or contains)
+            if src then
+              for a in pairs(src) do
+                if is_param[a] or is_call[a] or life[a] == HEAP then out[a] = true end
+                if tbl[a] then for b in pairs(tbl[a]) do out[b] = true end end
+              end
             end
           end
           set_var(cur, st[2], out)
@@ -223,8 +232,15 @@ local function analyze_fn(name, body, params, sums)
           if oset and vset then
             for a in pairs(oset) do
               for b in pairs(vset) do
-                if is_param[a] or life[a] == HEAP then
+                if life[a] == HEAP then
                   if raise(b, HEAP) then changed = true end
+                elseif is_param[a] then
+                  if name == "main" or is_param[b] then
+                    if raise(b, HEAP) then changed = true end
+                  else
+                    if not param_stores[is_param[a]] then param_stores[is_param[a]] = true; changed = true end
+                    if raise(b, RET) then changed = true end
+                  end
                 else
                   if add_edge(a, b) then changed = true end
                   if st[3] == hir.EXT and add_edge(a, b, ext_of) then changed = true end
@@ -240,7 +256,7 @@ local function analyze_fn(name, body, params, sums)
           set_var(cur, st[2], nil)
           tag_of_var[st[2]] = nil
         elseif op == "ffi" then
-          if st[3] ~= "memcpy" then
+          if st[3] ~= "memcpy" and st[3] ~= "memset" then
             for j = 5, #st do
               if type(st[j]) == "string" and raise_set(cur[st[j]], HEAP) then changed = true end
             end
@@ -261,17 +277,38 @@ local function analyze_fn(name, body, params, sums)
         elseif op == "call" then
           local sum = sums[st[3]]
           if sum then
-            local res = sum.returns_fresh and { [st] = true } or { [HEAP_NODE] = true }
+            local res = sum.returns_scalar and nil or (sum.returns_fresh and { [st] = true } or { [HEAP_NODE] = true })
             for k, a in ipairs(st[4]) do
               local aset = type(a) == "string" and cur[a]
               if aset then
                 if sum.param_heap[k] then
                   if raise_set(aset, HEAP) then changed = true end
                 elseif sum.param_ret[k] then
-                  if sum.returns_fresh then
-                    for b in pairs(aset) do if add_edge(st, b) then changed = true end end
+                  if res then
+                    if sum.returns_fresh then
+                      for b in pairs(aset) do if add_edge(st, b) then changed = true end end
+                    else
+                      for b in pairs(aset) do res[b] = true end
+                    end
+                  end
+                end
+              end
+            end
+            for k in pairs(sum.param_stores) do
+              local aset = type(st[4][k]) == "string" and cur[st[4][k]]
+              if aset then
+                for a in pairs(aset) do
+                  if life[a] == HEAP then
+                    if raise(st, HEAP) then changed = true end
+                  elseif is_param[a] then
+                    if name == "main" then
+                      if raise(st, HEAP) then changed = true end
+                    else
+                      if not param_stores[is_param[a]] then param_stores[is_param[a]] = true; changed = true end
+                      if raise(st, RET) then changed = true end
+                    end
                   else
-                    for b in pairs(aset) do res[b] = true end
+                    if add_edge(a, st) then changed = true end
                   end
                 end
               end
@@ -296,6 +333,22 @@ local function analyze_fn(name, body, params, sums)
                 if raise_set(aset, min_lv) then changed = true end
               end
             end
+          end
+          return cur, true
+        elseif op == "mcall" or op == "mcalli" then
+          for _, a in ipairs(st[5]) do
+            if type(a) == "string" and raise_set(cur[a], HEAP) then changed = true end
+          end
+          if st[2] then set_var(cur, st[2], nil); tag_of_var[st[2]] = nil end
+          for _, d in ipairs(st[3]) do
+            set_var(cur, d, { [HEAP_NODE] = true })
+            tag_of_var[d] = nil
+          end
+          st.dest = hir.R_HEAP
+        elseif op == "mret" then
+          local ret_lv = name == "main" and HEAP or RET
+          for _, v in ipairs(st[2]) do
+            if type(v) == "string" and raise_set(cur[v], ret_lv) then changed = true end
           end
           return cur, true
         elseif op == "ret" then
@@ -351,8 +404,9 @@ local function analyze_fn(name, body, params, sums)
     end
   end
 
-  local summary = { param_heap = {}, param_ret = {}, returns_fresh = false }
-  for k, pn in ipairs(param_nodes) do
+  local summary = { param_heap = {}, param_ret = {}, param_stores = param_stores, returns_fresh = false,
+                    returns_scalar = returns_scalar == true }
+  for k, pn in pairs(param_nodes) do
     if life[pn] == HEAP then summary.param_heap[k] = true
     elseif life[pn] == RET then summary.param_ret[k] = true end
   end
@@ -372,10 +426,13 @@ end
 
 local function same_summary(a, b)
   if a.returns_fresh ~= b.returns_fresh then return false end
+  if a.returns_scalar ~= b.returns_scalar then return false end
   for k, v in pairs(a.param_heap) do if b.param_heap[k] ~= v then return false end end
   for k, v in pairs(b.param_heap) do if a.param_heap[k] ~= v then return false end end
   for k, v in pairs(a.param_ret) do if b.param_ret[k] ~= v then return false end end
   for k, v in pairs(b.param_ret) do if a.param_ret[k] ~= v then return false end end
+  for k, v in pairs(a.param_stores) do if b.param_stores[k] ~= v then return false end end
+  for k, v in pairs(b.param_stores) do if a.param_stores[k] ~= v then return false end end
   return true
 end
 
@@ -424,7 +481,7 @@ local function insert_scopes(body, info)
   end
   if not uses_t then return body end
 
-  local lv = lower.analyze(body)
+  local lv = hir.analyze(body)
   local scoped_loops = {}
   local function find_loops(list)
     for _, st in ipairs(list) do
@@ -444,7 +501,7 @@ local function insert_scopes(body, info)
     local out = {}
     for _, st in ipairs(list) do
       local op = st[1]
-      if op == "ret" or op == "tail" or op == "taili" then
+      if op == "ret" or op == "mret" or op == "tail" or op == "taili" then
         out[#out + 1] = { "sreset", fn_mark }
         out[#out + 1] = st
       elseif op == "break" or op == "cont" then
@@ -497,7 +554,8 @@ end
 function escape.analyze(bodies, prog, order)
   local sums, infos = {}, {}
   for _, name in ipairs(order) do
-    sums[name] = { param_heap = {}, param_ret = {}, returns_fresh = false }
+    sums[name] = { param_heap = {}, param_ret = {}, param_stores = {}, returns_fresh = false,
+                   returns_scalar = prog[name].returns_scalar == true }
   end
   local sccs = call_graph_sccs(bodies, order)
   for _, comp in ipairs(sccs) do
@@ -505,7 +563,8 @@ function escape.analyze(bodies, prog, order)
     while changed do
       changed = false
       for _, name in ipairs(comp) do
-        local info = analyze_fn(name, bodies[name], prog[name].params, sums)
+        local info = analyze_fn(name, bodies[name], prog[name].params, sums, prog[name].scalar_params,
+                                prog[name].returns_scalar)
         infos[name] = info
         if not same_summary(sums[name], info.summary) then
           sums[name] = info.summary
@@ -522,14 +581,27 @@ function escape.analyze(bodies, prog, order)
     end
     for _, st in ipairs(info.calls) do
       local sum = sums[st[3]]
-      if sum and sum.returns_fresh then
+      if sum and (sum.returns_fresh or (sum.param_stores and next(sum.param_stores))) then
         st.dest = LIFE_TO_REGION[info.life[st] or HEAP]
       else
         st.dest = R_HEAP
       end
     end
     for _, st in ipairs(info.tails) do
-      st.dest = (name ~= "main") and R_D or R_HEAP
+      local sum = sums[st[2]]
+      local dest = (name ~= "main") and R_D or R_HEAP
+      if dest == R_D and sum and sum.param_stores then
+        for k in pairs(sum.param_stores) do
+          local aset = type(st[3][k]) == "string" and info.pts[st[3][k]]
+          if aset then
+            for n in pairs(aset) do
+              if info.life[n] == HEAP then dest = R_HEAP; break end
+            end
+          end
+          if dest == R_HEAP then break end
+        end
+      end
+      st.dest = dest
     end
     bodies[name] = insert_scopes(bodies[name], info)
   end

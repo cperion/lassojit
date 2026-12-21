@@ -523,6 +523,7 @@ local function compile_function(params, body, world, captures)
     end
   end
   forms["int?"], forms["float?"] = kind_test(hir.INT), kind_test(hir.FLOAT)
+  forms["table?"], forms["grow?"] = kind_test(hir.TABLE), kind_test(hir.GROW)
   -- (kget table i): word i of a constant table of the program (hir.SHAPES), known to PE wherever i is
   forms.kget = function(e, env, dst, tail)
     assert(type(e[2]) == "string" and hir.SHAPES[e[2]], "kget: (kget table i)")

@@ -11,6 +11,9 @@
 -- The scratch variables begin with `_`; an expansion leaves them dead, so they share their names.
 local hir = require "hir"
 local alu = require "alu"
+local util = require "util"
+
+local cat = util.cat
 
 local expand = {}
 
@@ -55,6 +58,7 @@ local function tslot_set(t, s, x, v)
     { "bin", "lt", "_c", x, INLINE },
     { "if", "_c",
       { { "kget", "_fk", "fkind", s, x },
+        { "kget", "_w", "widen", s, x },
         { "bin", "eq", "_c", "_fk", 0 },
         { "if", "_c",
           { { "store", t, x, v } },
@@ -62,19 +66,12 @@ local function tslot_set(t, s, x, v)
             { "bin", "eq", "_c", "_tv", "_fk" },
             { "if", "_c",
               { { "store", t, x, v } },
-              { { "kget", "_w", "widen", s, x },
-                { "store", t, x, v },
+              { { "store", t, x, v },
                 { "store", t, SHAPE, "_w" } } } } } },
       { { "load", "_e", t, EXT }, { "load", "_b", "_e", GROW_BUF },
         { "bin", "sub", "_i", x, INLINE }, { "store", "_b", "_i", v } } }
   }
 end
-local function cat(...)
-  local l = {}
-  for _, x in ipairs { ... } do for _, s in ipairs(x) do l[#l + 1] = s end end
-  return l
-end
-
 -- Create a grow header object in `dst` with kind `k`, length `len`, capacity `cap`, buffer `buf`.
 local function grow_header(dst, k, len, cap, buf)
   return { { "alloc", dst, 2 }, { "store", dst, TAG, GROW }, { "store", dst, KIND, k },
@@ -223,26 +220,27 @@ local function at(p, off, f)
 end
 
 local GROW_KINDS = { empty = G_EMPTY, u8 = G_U8, i32 = G_I32, f64 = G_F64, val = G_VAL }
+local SCALAR_GROWS = { { G_I32, "i32", 4, hir.INT }, { G_F64, "f64", 8, hir.FLOAT }, { G_U8, "u8", 1, hir.INT } }
+
+local function dispatch_grow_kind(g, on_scalar, on_other)
+  local chain = on_other
+  for idx = #SCALAR_GROWS, 1, -1 do
+    local k, ctype, sz, req_tag = table.unpack(SCALAR_GROWS[idx])
+    chain = { { "bin", "eq", "_c", "_k", k }, { "if", "_c", on_scalar(ctype, sz, req_tag), chain } }
+  end
+  return cat({ { "promote", "_k", g, KIND } }, chain)
+end
 
 local function grow_get(dst, g, i)
-  local body = {
-    { "promote", "_k", g, KIND },
-    { "bin", "eq", "_c", "_k", G_I32 },
-    { "if", "_c",
-      { { "load", "_b", g, GROW_BUF }, { "bin", "mul", "_o", i, 4 }, { "rload", dst, "i32", "_b", "_o" } },
-      { { "bin", "eq", "_c", "_k", G_F64 },
-        { "if", "_c",
-          { { "load", "_b", g, GROW_BUF }, { "bin", "mul", "_o", i, 8 }, { "rload", dst, "f64", "_b", "_o" } },
-          { { "bin", "eq", "_c", "_k", G_U8 },
-            { "if", "_c",
-              { { "load", "_b", g, GROW_BUF }, { "rload", dst, "u8", "_b", i } },
-              { { "load", "_b", g, GROW_BUF }, { "load", dst, "_b", i } } } } } } }
-  }
+  local body = dispatch_grow_kind(g, function(ctype, sz)
+    local off_code, off_v = byte_off("_o", i, sz)
+    return cat({ { "load", "_b", g, GROW_BUF } }, off_code, { { "rload", dst, ctype, "_b", off_v } })
+  end, { { "load", "_b", g, GROW_BUF }, { "load", dst, "_b", i } })
   return is(g, GROW, is(i, hir.INT, in_bounds(g, i, body)))
 end
 
 local function grow_set(g, i, v)
-  local function set_scalar(ctype, sz, req_tag)
+  local body = dispatch_grow_kind(g, function(ctype, sz, req_tag)
     local off_code, off_v = byte_off("_o", i, sz)
     return {
       { "tag", "_t", v }, { "bin", "eq", "_c", "_t", req_tag },
@@ -250,31 +248,11 @@ local function grow_set(g, i, v)
         cat({ { "load", "_b", g, GROW_BUF } }, off_code, { { "rstore", ctype, "_b", off_v, v } }),
         cat(widen_to_val(g, ctype, sz, false), { { "load", "_b", g, GROW_BUF }, { "store", "_b", i, v } }) }
     }
-  end
-  local body = {
-    { "promote", "_k", g, KIND },
-    { "bin", "eq", "_c", "_k", G_I32 },
-    { "if", "_c", set_scalar("i32", 4, hir.INT),
-      { { "bin", "eq", "_c", "_k", G_F64 },
-        { "if", "_c", set_scalar("f64", 8, hir.FLOAT),
-          { { "bin", "eq", "_c", "_k", G_U8 },
-            { "if", "_c", set_scalar("u8", 1, hir.INT),
-              { { "load", "_b", g, GROW_BUF }, { "store", "_b", i, v } } } } } } }
-  }
+  end, { { "load", "_b", g, GROW_BUF }, { "store", "_b", i, v } })
   return is(g, GROW, is(i, hir.INT, in_bounds(g, i, body)))
 end
 
 local function grow_push(g, v)
-  local function push_scalar(ctype, sz, req_tag)
-    return {
-      { "tag", "_t", v }, { "bin", "eq", "_c", "_t", req_tag },
-      { "if", "_c",
-        scalar_grow_push(g, v, ctype, sz),
-        cat(widen_to_val(g, ctype, sz, true),
-            { { "load", "_l", g, LEN }, { "load", "_b", g, GROW_BUF },
-              { "store", "_b", "_l", v }, { "bin", "add", "_l", "_l", 1 }, { "store", g, LEN, "_l" } }) }
-    }
-  end
   local from_empty = {
     { "tag", "_t", v }, { "bin", "eq", "_c", "_t", hir.INT },
     { "if", "_c",
@@ -287,17 +265,16 @@ local function grow_push(g, v)
           { { "alloc", "_b", 8 }, { "store", "_b", 0, v },
             { "store", g, KIND, G_VAL }, { "store", g, GROW_CAP, 8 }, { "store", g, GROW_BUF, "_b" }, { "store", g, LEN, 1 } } } } }
   }
-  local body = {
-    { "promote", "_k", g, KIND },
-    { "bin", "eq", "_c", "_k", G_I32 },
-    { "if", "_c", push_scalar("i32", 4, hir.INT),
-      { { "bin", "eq", "_c", "_k", G_F64 },
-        { "if", "_c", push_scalar("f64", 8, hir.FLOAT),
-          { { "bin", "eq", "_c", "_k", G_U8 },
-            { "if", "_c", push_scalar("u8", 1, hir.INT),
-              { { "bin", "eq", "_c", "_k", G_VAL },
-                { "if", "_c", val_grow_push(g, v), from_empty } } } } } } }
-  }
+  local body = dispatch_grow_kind(g, function(ctype, sz, req_tag)
+    return {
+      { "tag", "_t", v }, { "bin", "eq", "_c", "_t", req_tag },
+      { "if", "_c",
+        scalar_grow_push(g, v, ctype, sz),
+        cat(widen_to_val(g, ctype, sz, true),
+            { { "load", "_l", g, LEN }, { "load", "_b", g, GROW_BUF },
+              { "store", "_b", "_l", v }, { "bin", "add", "_l", "_l", 1 }, { "store", g, LEN, "_l" } }) }
+    }
+  end, { { "bin", "eq", "_c", "_k", G_VAL }, { "if", "_c", val_grow_push(g, v), from_empty } })
   return is(g, GROW, body)
 end
 
@@ -379,17 +356,21 @@ local library = {
       is("_e", GROW, val_grow_push("_e", v)),
       { { "store", t, SHAPE, "_y" } })
     local add_inline = {
+      { "kget", "_yi", "successor_i", "_s", sym },
+      { "kget", "_yf", "successor_f", "_s", sym },
+      { "kget", "_yg", "successor_g", "_s", sym },
+      { "kget", "_ya", "successor", "_s", sym },
       { "tag", "_tv", v },
       { "bin", "eq", "_c", "_tv", hir.INT },
       { "if", "_c",
-        { { "kget", "_y", "successor_i", "_s", sym }, { "store", t, "_x", v }, { "store", t, SHAPE, "_y" } },
+        { { "store", t, "_x", v }, { "store", t, SHAPE, "_yi" } },
         { { "bin", "eq", "_c", "_tv", hir.FLOAT },
           { "if", "_c",
-            { { "kget", "_y", "successor_f", "_s", sym }, { "store", t, "_x", v }, { "store", t, SHAPE, "_y" } },
+            { { "store", t, "_x", v }, { "store", t, SHAPE, "_yf" } },
             { { "bin", "eq", "_c", "_tv", GROW },
               { "if", "_c",
-                { { "kget", "_y", "successor_g", "_s", sym }, { "store", t, "_x", v }, { "store", t, SHAPE, "_y" } },
-                { { "kget", "_y", "successor", "_s", sym }, { "store", t, "_x", v }, { "store", t, SHAPE, "_y" } } } } } } }
+                { { "store", t, "_x", v }, { "store", t, SHAPE, "_yg" } },
+                { { "store", t, "_x", v }, { "store", t, SHAPE, "_ya" } } } } } } }
     }
     return is(t, hir.TABLE, cat(slot(t, sym), { { "bin", "le", "_c", 0, "_x" },
       { "if", "_c", tslot_set(t, "_s", "_x", v),

@@ -28,9 +28,16 @@ end
 
 local hir, vm, image, lbbv, alu = require "hir", require "vm", require "image", require "lbbv", require "alu"
 local t0 = os.clock()
-local f = assert(io.open(root .. "bench/awfy/lisp/" .. name .. ".lisp", "rb"))
-local prog, order = require("lisp").program(f:read("*a"))
-f:close()
+local prog, order
+if engine == "teal" then
+  local f = assert(io.open(root .. "bench/awfy/teal/" .. name .. ".tl", "rb"))
+  prog, order = require("teal").program(f:read("*a"), name .. ".tl")
+  f:close()
+else
+  local f = assert(io.open(root .. "bench/awfy/lisp/" .. name .. ".lisp", "rb"))
+  prog, order = require("lisp").program(f:read("*a"))
+  f:close()
+end
 local loaded = image.load(image.encode(image.compile(prog, order), order))
 local program = vm.instantiate(loaded)
 local input = extra and { alu.int(inner), alu.int(extra) } or { alu.int(inner) }

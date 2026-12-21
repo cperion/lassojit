@@ -1,4 +1,5 @@
 -- Small table helpers used by every module.
+table.unpack = table.unpack or unpack
 local util = {}
 
 -- A shallow copy.
@@ -21,16 +22,6 @@ function util.sorted_keys(set)
   for k in pairs(set) do l[#l + 1] = k end
   table.sort(l)
   return l
-end
-
--- The elements of `list` that are in `live` (all of them when `live` is nil).
-function util.only(list, live)
-  if not live then return list end
-  local keep = {}
-  for _, s in ipairs(live) do keep[s] = true end
-  local r = {}
-  for _, s in ipairs(list) do if keep[s] then r[#r + 1] = s end end
-  return r
 end
 
 -- The number of keys of a table.

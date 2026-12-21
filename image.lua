@@ -61,7 +61,7 @@ function image.compile(prog, order)
   end
   local expanded = {}
   for _, name in ipairs(order) do
-    local b = expand.list(prog[name].body)
+    local b = prog[name].expanded and prog[name].body or expand.list(prog[name].body)
     if name == "main" then b = calls(b) end
     expanded[name] = b
   end
@@ -83,9 +83,9 @@ function image.compile(prog, order)
   return { code = functions, params = params, locals = locals }
 end
 
-local OPS = { "pushl", "pushi", "pushf", "pushfn", "pop", "perm", "tag", "load", "store", "alloc", "promote",
+local OPS = { "pushl", "pushi", "pushf", "pushfn", "pop", "perm", "tag", "load", "loadk", "store", "alloc", "promote",
   "kget slots", "kget count", "kget fkind", "kget successor", "kget successor_i", "kget successor_f", "kget successor_g",
-  "kget widen", "kget ast", "call", "calli", "tail", "taili", "ret", "halt",
+  "kget widen", "kget ast", "call", "calli", "mcall", "mcalli", "mret", "tail", "taili", "ret", "halt",
   "if", "else", "end", "loop", "block", "break", "cont", "frame", "ffi", "ralloc", "rload", "rstore", "addr",
   "smark", "sreset", "cstr", "promotev" }
 for _, p in ipairs(util.sorted_keys(hir.PRIM)) do OPS[#OPS + 1] = "bin " .. p end
@@ -97,9 +97,10 @@ assert(#OPS <= 0x40)
 -- The image of a compiled program (image.compile), its functions in `order`.
 function image.encode(compiled, order)
   local out = {}
+  local floor = math.floor
   local function byte(b) out[#out + 1] = string.char(b) end
   local function uint(n)
-    while n >= 128 do byte((n & 127) | 128); n = n >> 7 end
+    while n >= 128 do byte((n % 128) + 128); n = floor(n / 128) end
     byte(n)
   end
   local function int(n) uint(n < 0 and -2 * n - 1 or 2 * n) end
@@ -119,12 +120,19 @@ function image.encode(compiled, order)
         if i.symbol then name = "pushfn" elseif type(i[2]) == "string" then name = "pushl"
         elseif alu.kind(i[2]) == "float" then name = "pushf" else name = "pushi" end
       elseif op == "bin" or op == "un" or op == "kget" then name = op .. " " .. i[2] end
-      byte(assert(OPCODE[name], name) | ((i.last or i.returned or i.to) and 0x40 or 0) | (i.inputs and 0x80 or 0))
+      byte(assert(OPCODE[name], name) + ((i.last or i.to) and 0x40 or 0) + (i.inputs and 0x80 or 0))
       if name == "pushl" or name == "pop" then loc(i[2])
       elseif name == "pushi" then int(i[2])
       elseif name == "pushf" then out[#out + 1] = alu.pack(i[2].float)
       elseif name == "pushfn" then uint(fnum[i[2]])
       elseif op == "call" or op == "tail" then uint(fnum[i[2]]); byte(i.dest or 0)
+      elseif op == "mcall" or op == "mcalli" then
+        if op == "mcall" then uint(fnum[i[2]]); byte(i.dest or 0) else uint(i[2]) end
+        uint(i.nret and (tonumber(i.nret:sub(2)) + 1) or 0)
+        byte(#i.rets)
+        for _, r in ipairs(i.rets) do loc(r) end
+      elseif op == "mret" then byte(i[2])
+      elseif op == "loadk" then byte(i[2])
       elseif op == "alloc" or op == "ralloc" then byte(i[2] or 0)
       elseif op == "perm" then for j = 2, 2 + i[2] do uint(i[j]) end
       elseif op == "promote" then int(i[2])
@@ -164,13 +172,14 @@ end
 --   params = name -> parameter count, locals = name -> local count, order }.
 function image.load(bytes)
   local pos = 1
+  local floor = math.floor
   local function byte() local b = bytes:byte(pos); pos = pos + 1; return b end
   local function uint()
     local n, scale, b = 0, 1, nil
-    repeat b = byte(); n = n + (b & 127) * scale; scale = scale * 128 until b < 128
+    repeat b = byte(); n = n + (b % 128) * scale; scale = scale * 128 until b < 128
     return n
   end
-  local function int() local z = uint(); return z % 2 == 0 and z // 2 or -(z + 1) // 2 end
+  local function int() local z = uint(); return z % 2 == 0 and floor(z / 2) or -floor((z + 1) / 2) end
   local function str() local n = uint(); local s = bytes:sub(pos, pos + n - 1); pos = pos + n; return s end
   local function loc() return "L" .. uint() end
   local syms, names, params, locals = {}, {}, {}, {}
@@ -187,14 +196,14 @@ function image.load(bytes)
     local l = {}
     while true do
       local ip, b = pos, byte()
-      local name = assert(OPS[(b & 0x3f) + 1], "bad opcode")
+      local name = assert(OPS[(b % 64) + 1], "bad opcode")
       if name == "else" or name == "end" then return l, name end
-      local flag, i = (b & 0x40) ~= 0, nil
+      local flag, i = floor(b / 64) % 2 == 1, nil
       if name == "pushl" then i = { "push", loc() }; i.last = flag or nil
       elseif name == "pushi" then i = { "push", int() }
       elseif name == "pushf" then i = { "push", alu.float(alu.unpack(bytes:sub(pos, pos + 7))) }; pos = pos + 8
       elseif name == "pushfn" then i = { "push", uint() }; i.symbol = true
-      elseif name == "pop" then i = { "pop", loc() }; i.returned = flag or nil
+      elseif name == "pop" then i = { "pop", loc() }
       elseif name == "perm" then
         i = { "perm", uint() }
         for j = 3, 2 + i[2] do i[j] = uint() end
@@ -207,6 +216,16 @@ function image.load(bytes)
       elseif name == "rload" or name == "rstore" then i = { name, str() }
       elseif name == "cstr" then i = { name, str() }
       elseif name == "call" or name == "tail" then i = { name, uint() }; i.symbol = true; i.dest = byte()
+      elseif name == "mcall" or name == "mcalli" then
+        i = { name, uint() }
+        if name == "mcall" then i.symbol = true; i.dest = byte() end
+        local nr = uint()
+        i.nret = nr > 0 and ("L" .. (nr - 1)) or nil
+        local k = byte()
+        i.rets = {}
+        for j = 1, k do i.rets[j] = loc() end
+      elseif name == "mret" then i = { name, byte() }
+      elseif name == "loadk" then i = { name, byte() }
       elseif name == "alloc" or name == "ralloc" then i = { name, byte() }
       elseif name == "break" or name == "cont" then i = { name, uint() }
       else i = { name } end
@@ -215,14 +234,14 @@ function image.load(bytes)
         i.bank = {}
         for _ = 1, uint() do local s = loc(); i.bank[s] = byte() end
       end
-      if (b & 0x80) ~= 0 then
+      if b >= 128 then
         i.inputs = {}
         for _ = 1, uint() do
           local k = uint()
-          local s = (k % 2 == 1 and "@" or "L") .. (k // 2)
+          local s = (k % 2 == 1 and "@" or "L") .. floor(k / 2)
           local f = uint()
-          if f % 2 == 0 then i.inputs[s] = { tag = f // 2 }
-          else local no = {}; for q = 1, f // 2 do no[q] = uint() end; i.inputs[s] = { not_tags = no } end
+          if f % 2 == 0 then i.inputs[s] = { tag = floor(f / 2) }
+          else local no = {}; for q = 1, floor(f / 2) do no[q] = uint() end; i.inputs[s] = { not_tags = no } end
         end
       end
       if name == "if" then i[2] = body("else"); i[3] = body("end")
@@ -270,8 +289,14 @@ function image.liveness(code)
   for ip, i in pairs(code) do
     local op = i[1]
     local dst = i.to or op == "pop" and i[2]
-    if dst then writes[ip] = tonumber(dst:sub(2)) end
-    if i.next and op ~= "tail" and op ~= "taili" and op ~= "ret" and op ~= "halt" then
+    if dst then writes[ip] = tonumber(dst:sub(2))
+    elseif op == "mcall" or op == "mcalli" then
+      local ws = {}
+      if i.nret then ws[tonumber(i.nret:sub(2))] = true end
+      for _, r in ipairs(i.rets) do ws[tonumber(r:sub(2))] = true end
+      writes[ip] = ws
+    end
+    if i.next and op ~= "tail" and op ~= "taili" and op ~= "ret" and op ~= "mret" and op ~= "halt" then
       local p = pred[i.next]
       p[#p + 1] = ip
     end
@@ -289,7 +314,9 @@ function image.liveness(code)
         while #work > 0 do
           local at = table.remove(work)
           for _, p in ipairs(pred[at]) do
-            if writes[p] ~= k and not live[p][k] then
+            local wp = writes[p]
+            local kills = type(wp) == "table" and wp[k] or wp == k
+            if not kills and not live[p][k] then
               live[p][k], work[#work + 1] = true, p
             end
           end

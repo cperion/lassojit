@@ -249,7 +249,7 @@ do
               consts = { r0 = 0, S0 = 0 } }
   local S = context.enter(c)
   for _, k in ipairs { 0, F(0.0), F(0.0), F(-0.0) } do
-    pe.materialize(S, { { "r0", { const = k } }, { "S0", { const = 0 } } })
+    pe.materialize(S, { { "r0", pe.const(k) }, { "S0", pe.const(0) } })
   end
   assert(#S.out == 2 and S.out[1][3] == F(0.0) and S.out[2][3] == F(-0.0))
 end
@@ -260,7 +260,7 @@ do
   local context, pe = require "context", require "pe"
   local function at(index)
     local S = pe.new_state()
-    S.env.fp = { base = "fp", offset = 0 }
+    S.env.fp = pe.addr("fp", 0)
     pe.data(S, { "load", "x", "S0", index })
     pe.bind_inputs(S, { x = { tag = hir.INT } })
     local _, _, facts = context.leave(S, { locals = 2 })
@@ -493,6 +493,35 @@ local lua_tests = {
       while node do s = s + node.value; node = node.next end
       return s
     end]], 50 },
+  -- multiple return values across t0..t2, r1..r7 + r0 (nret): ints, unboxed floats, padding, tail, dynamic
+  { "mret_loop", [[
+      local function step(x, y, z) return x + 0.5, y + 1.5, z + 2.0 end
+      local function ten(x) return x+1, x+2, x+3, x+4, x+5, x+6, x+7, x+8, x+9, x+10 end
+      local function wrap(x) return ten(x) end
+      local function one(x) return x + 1 end
+      return function(n)
+        local x, y, z = 0.0, 0.0, 0.0
+        for i = 1, n do x, y, z = step(x, y, z) end
+        local a, b, c, d, e, f, g, h, ii, j = wrap(n)
+        local p, q = one(n)
+        local r, s = (step(1.0, 2.0, 3.0))
+        local u = (q == nil and 1 or 0) + (s == nil and 2 or 0)
+        return x + y + z + a + b + c + d + e + f + g + h + ii + j + p + r + u
+      end
+    ]], 20 },
+  { "mret_dynamic", [[
+      local function f1(x) return x + 1 end
+      local function f2(x) return x + 1, x + 2, x + 3 end
+      return function(n)
+        local s = 0
+        for i = 1, n do
+          local fn = (i % 2 == 0) and f2 or f1
+          local a, b, c = fn(i)
+          s = s + a + (b or 0) + (c or 0)
+        end
+        return s
+      end
+    ]], 30 },
 }
 local lua = require "lua"
 for _, t in ipairs(lua_tests) do
@@ -701,6 +730,613 @@ for _, name in ipairs { "bodies", "sort", "queens", "sieve", "interp" } do
     if not (ok0 and ok and same(got, expect)) then
       fail(("FAIL gc stress lisp %s (fusion %s): expected %s, got %s"):format(name, fuse and "on" or "off",
         ok0 and show(expect) or expect, ok and show(got) or got))
+    end
+  end
+end
+
+-- mret scope-stack reset regression: a multi-return function with a local R_T allocation must emit sreset.
+do
+  local prog = {
+    pair_sum = {
+      params = { "n" },
+      body = {
+        { "bin", "mod", "m", "n", 2 },
+        { "bin", "add", "sz", "m", 8 },
+        { "anew", "a", "sz" },
+        { "aset", "a", 0, "n" },
+        { "aget", "x", "a", 0 },
+        { "bin", "add", "y", "x", 1 },
+        { "mret", { "x", "y" } },
+      },
+    },
+    main = {
+      params = { "n" },
+      body = {
+        { "const", "i", 0 },
+        { "const", "s", 0 },
+        { "loop", {
+          { "bin", "lt", "c", "i", "n" },
+          { "if", "c", {
+            { "mcall", nil, { "x", "y" }, "pair_sum", { "i" } },
+            { "bin", "add", "s", "s", "x" },
+            { "bin", "add", "s", "s", "y" },
+            { "bin", "add", "i", "i", 1 },
+          }, { { "break" } } },
+        } },
+        { "ret", "s" },
+      },
+    },
+  }
+  local input = { 200 }
+  local ok0, expect = pcall(reference.call, prog, "main", input)
+  for _, fuse in ipairs { false, true } do
+    local ok, got, col, used = pcall(jit, prog, input, fuse, { "pair_sum", "main" }, { audit = true, stress = 1 })
+    runs = runs + 1
+    if not (ok0 and ok and same(got, expect)) then
+      fail(("FAIL mret scope reset (fusion %s): expected %s, got %s"):format(
+        fuse and "on" or "off", ok0 and show(expect) or expect, ok and show(got) or got))
+    elseif col ~= 0 or used ~= 0 then
+      fail(("FAIL mret scope reset (fusion %s): expected 0 heap/GC, got col=%d used=%d"):format(
+        fuse and "on" or "off", col, used))
+    end
+  end
+end
+
+-- Vectorization regression tests (f64 dot+saxpy with non-multiple-of-4 tail, i32 overflow bailouts,
+-- prefix-sum reading a reducer accumulator, and store-before-overflowing-reduction).
+local vec_tests = {
+  { "vec f64 dot and saxpy", [[
+      (define (main n)
+        (let ((a (grow 'f64)) (b (grow 'f64)) (c (grow 'f64)))
+          (for (i 0 n)
+            (push! a (+ (* i 0.5) 1.0))
+            (push! b (+ (* i 0.25) 2.0))
+            (push! c 0.0))
+          (let ((dot 0.0) (k 2.5))
+            (for (i 0 n)
+              (let ((ai (aref a i)) (bi (aref b i)))
+                (set! dot (+ dot (* ai bi)))
+                (aset! c i (+ (* k ai) bi))))
+            (+ dot (aref c 0) (aref c (- n 1))))))]], 37 },
+  { "vec i32 v4i29ok reduction overflow", [[
+      (define (main n)
+        (let ((a (grow 'i32)) (s 0))
+          (for (i 0 n) (push! a 200000000))
+          (for (i 0 n) (set! s (+ s (aref a i))))
+          s))]], 37 },
+  { "vec i32 v4i32ok elementwise overflow", [[
+      (define (main n)
+        (let ((a (grow 'i32)) (b (grow 'i32)) (c (grow 'i32)))
+          (for (i 0 n)
+            (push! a 1500000000)
+            (push! b (if (< i 20) 100 1500000000))
+            (push! c 0))
+          (for (i 0 n)
+            (aset! c i (+ (aref a i) (aref b i))))
+          (+ (aref c 0) (aref c (- n 1)))))]], 37 },
+  { "vec prefix sum reducer read", [[
+      (define (main n)
+        (let ((a (grow 'f64)) (b (grow 'f64)) (s 0.0))
+          (for (i 0 n)
+            (push! a (+ (* i 1.0) 1.0))
+            (push! b 0.0))
+          (for (i 0 n)
+            (set! s (+ s (aref a i)))
+            (aset! b i s))
+          (+ s (aref b 0) (aref b (- n 1)))))]], 37 },
+  { "vec store before overflowing reduction", [[
+      (define (main n)
+        (let ((a (grow 'i32)) (b (grow 'i32)) (s 0))
+          (for (i 0 n)
+            (push! a 200000000)
+            (push! b 0))
+          (for (i 0 n)
+            (let ((v (aref a i)))
+              (aset! b i v)
+              (set! s (+ s v))))
+          (+ s (aref b 0) (aref b (- n 1)))))]], 37 },
+}
+for _, t in ipairs(vec_tests) do
+  local name, src, n = table.unpack(t)
+  local prog, order = lisp.program(src)
+  local input = { n }
+  local ok0, expect = pcall(reference.call, prog, "main", input)
+  for _, fuse in ipairs { false, true } do
+    local ok, got = pcall(jit, prog, input, fuse, order)
+    runs = runs + 1
+    if not (ok0 and ok and same(got, expect)) then
+      fail(("FAIL %s (fusion %s): expected %s, got %s"):format(
+        name, fuse and "on" or "off", ok0 and show(expect) or expect, ok and show(got) or got))
+    end
+  end
+end
+-- Teal frontend regression tests (strict Teal-first: typed grows, records, methods, zero-GC S0/S1).
+do
+  local teal = require "teal"
+  -- Type errors must be rejected.
+  local bad_ok = pcall(teal.program, [[
+    local function f(x: integer): integer
+      return x + "nope"
+    end
+    return f
+  ]], "bad.tl")
+  runs = runs + 1
+  if bad_ok then fail("FAIL teal type error was accepted") end
+
+  -- Language feature coverage: records, methods, typed arrays, table.insert, #, as, math.*, repeat/while/for/break.
+  local feat_src = [[
+    local record Acc
+      x: number
+      n: integer
+      ok: boolean
+    end
+    function Acc.new(x: number): Acc
+      return { x = x, n = 0, ok = true }
+    end
+    function Acc:step(dt: number): number
+      self.x = self.x + dt
+      self.n = self.n + 1
+      return self.x
+    end
+    local function run(n: integer): number
+      local b: Acc = Acc.new(1.0)
+      local a: {number} = { 2.0 }
+      local iv: {integer} = {}
+      local bv: {boolean} = { true, false }
+      table.insert(a, 3.5)
+      iv[1] = 10
+      local s: number = 0.0
+      for i = 1, n, 2 do
+        if not b.ok or not bv[1] then break end
+        s = s + b:step(-0.5) + (i as number) + math.sqrt(a[2] + 0.5) + math.abs(-1.25) + math.floor(1.9) + math.ceil(1.1)
+      end
+      local k: integer = n
+      repeat
+        k = k - 1
+      until k <= 0
+      return s + (iv[1] as number) + ((#a) as number)
+    end
+    return run
+  ]]
+  local fprog, forder = teal.program(feat_src, "feat.tl")
+  local ok0, expect = pcall(reference.call, fprog, "main", { 10 })
+  for _, fuse in ipairs { false, true } do
+    local ok, got = pcall(jit, fprog, { 10 }, fuse, forder)
+    runs = runs + 1
+    if not (ok0 and ok and same(got, expect)) then
+      fail(("FAIL teal features (fusion %s): expected %s, got %s"):format(
+        fuse and "on" or "off", ok0 and show(expect) or expect, ok and show(got) or got))
+    end
+  end
+
+  -- Zero-GC S0/S1 scope-stack allocation in Teal under audit + stress=1.
+  local scope_src = [[
+    local record Body
+      x: number
+      vx: number
+    end
+    function Body.new(x: number, vx: number): Body
+      return { x = x, vx = vx }
+    end
+    function Body:step(dt: number)
+      self.x = self.x + self.vx * dt
+    end
+    local function run(n: integer): number
+      local s: number = 0.0
+      for i = 1, n do
+        local b: Body = Body.new(i as number, 0.5)
+        local buf: {number} = {}
+        table.insert(buf, 1.5)
+        table.insert(buf, 2.5)
+        b:step(0.25)
+        s = s + b.x + buf[1] + buf[2]
+      end
+      return s
+    end
+    return run
+  ]]
+  local sprog, sorder = teal.program(scope_src, "scope.tl")
+  local sok0, sexpect = pcall(reference.call, sprog, "main", { 200 })
+  for _, fuse in ipairs { false, true } do
+    local ok, got, col, used = pcall(jit, sprog, { 200 }, fuse, sorder, { audit = true, stress = 1 })
+    runs = runs + 1
+    if not (sok0 and ok and same(got, sexpect)) then
+      fail(("FAIL teal zero-gc scope (fusion %s): expected %s, got %s"):format(
+        fuse and "on" or "off", sok0 and show(sexpect) or sexpect, ok and show(got) or got))
+    elseif col ~= 0 or used ~= 0 then
+      fail(("FAIL teal zero-gc scope (fusion %s): expected 0 heap/GC, got col=%d used=%d"):format(
+        fuse and "on" or "off", col, used))
+    end
+  end
+
+  -- Zero-GC S0/S1 checks on sieve.tl, queens.tl, and nbody.tl.
+  for _, item in ipairs {
+    { "sieve",  { 5, 5000 } },
+    { "queens", { 2 } },
+    { "nbody",  { 100 } },
+  } do
+    local name, input = item[1], item[2]
+    local f = assert(io.open(root .. "bench/awfy/teal/" .. name .. ".tl", "rb"))
+    local src = f:read("*a"); f:close()
+    local prog, order = teal.program(src, name .. ".tl")
+    local ok_r, exp = pcall(reference.call, prog, "main", input)
+    for _, fuse in ipairs { false, true } do
+      local ok, got, col, used = pcall(jit, prog, input, fuse, order, { audit = true, stress = 1 })
+      runs = runs + 1
+      if not (ok_r and ok and same(got, exp)) then
+        fail(("FAIL teal %s zero-gc (fusion %s): expected %s, got %s"):format(
+          name, fuse and "on" or "off", ok_r and show(exp) or exp, ok and show(got) or got))
+      elseif col ~= 0 or used ~= 0 then
+        fail(("FAIL teal %s zero-gc (fusion %s): expected 0 heap/GC, got col=%d used=%d"):format(
+          name, fuse and "on" or "off", col, used))
+      end
+    end
+  end
+
+  -- table.create across u8, f64, i32, and record (val) grows.
+  do
+    local tc_src = [[
+      local record Pt
+        x: number
+      end
+      local function run(n: integer): number
+        local b: {boolean} = table.create(n, true)
+        local f0: {number} = table.create(n, 0.0)
+        local f: {number} = table.create(n, 2.5)
+        local iv: {integer} = table.create(n, -1)
+        local p0: Pt = { x = 3.0 }
+        local ps: {Pt} = table.create(n, p0)
+        b[2] = false
+        return (b[1] and 1.0 or 0.0) + (b[2] and 1.0 or 0.0) + f0[n] + f[n] + (iv[n] as number) + ps[n].x
+      end
+      return run
+    ]]
+    local prog, order = teal.program(tc_src, "tc.tl")
+    local ok_r, exp = pcall(reference.call, prog, "main", { 10 })
+    for _, fuse in ipairs { false, true } do
+      local ok, got = pcall(jit, prog, { 10 }, fuse, order)
+      runs = runs + 1
+      if not (ok_r and ok and same(got, exp)) then
+        fail(("FAIL teal table.create (fusion %s): expected %s, got %s"):format(
+          fuse and "on" or "off", ok_r and show(exp) or exp, ok and show(got) or got))
+      end
+    end
+  end
+
+  -- Teal f64 dot-product + SAXPY (non-multiple-of-4 tail, vectorizable).
+  do
+    local dot_src = [[
+      local function run(n: integer): number
+        local a: {number} = {}
+        local b: {number} = {}
+        local c: {number} = {}
+        for i = 1, n do
+          table.insert(a, ((i - 1) as number) * 0.5 + 1.0)
+          table.insert(b, ((i - 1) as number) * 0.25 + 2.0)
+          table.insert(c, 0.0)
+        end
+        local dot: number = 0.0
+        local k: number = 2.5
+        for i = 1, n do
+          local ai: number = a[i]
+          local bi: number = b[i]
+          dot = dot + ai * bi
+          c[i] = k * ai + bi
+        end
+        return dot + c[1] + c[n]
+      end
+      return run
+    ]]
+    local prog, order = teal.program(dot_src, "dot.tl")
+    local ok_r, exp = pcall(reference.call, prog, "main", { 37 })
+    for _, fuse in ipairs { false, true } do
+      local ok, got = pcall(jit, prog, { 37 }, fuse, order)
+      runs = runs + 1
+      if not (ok_r and ok and same(got, exp)) then
+        fail(("FAIL teal vec f64 dot (fusion %s): expected %s, got %s"):format(
+          fuse and "on" or "off", ok_r and show(exp) or exp, ok and show(got) or got))
+      end
+    end
+  end
+
+  -- Teal f64 dot-product + SAXPY with table.create (zero-GC S0/S1 + vectorizable).
+  do
+    local dot_tc_src = [[
+      local function run(n: integer): number
+        local a: {number} = table.create(n, 0.0)
+        local b: {number} = table.create(n, 0.0)
+        local c: {number} = table.create(n, 0.0)
+        for i = 1, n do
+          a[i] = ((i - 1) as number) * 0.5 + 1.0
+          b[i] = ((i - 1) as number) * 0.25 + 2.0
+        end
+        local dot: number = 0.0
+        local k: number = 2.5
+        for i = 1, n do
+          local ai: number = a[i]
+          local bi: number = b[i]
+          dot = dot + ai * bi
+          c[i] = k * ai + bi
+        end
+        return dot + c[1] + c[n]
+      end
+      return run
+    ]]
+    local prog, order = teal.program(dot_tc_src, "dot_tc.tl")
+    local ok_r, exp = pcall(reference.call, prog, "main", { 37 })
+    for _, fuse in ipairs { false, true } do
+      local ok, got, col, used = pcall(jit, prog, { 37 }, fuse, order, { audit = true, stress = 1 })
+      runs = runs + 1
+      if not (ok_r and ok and same(got, exp)) then
+        fail(("FAIL teal vec f64 dot table.create (fusion %s): expected %s, got %s"):format(
+          fuse and "on" or "off", ok_r and show(exp) or exp, ok and show(got) or got))
+      elseif col ~= 0 or used ~= 0 then
+        fail(("FAIL teal vec f64 dot table.create zero-gc (fusion %s): expected 0 heap/GC, got col=%d used=%d"):format(
+          fuse and "on" or "off", col, used))
+      end
+    end
+  end
+
+  -- Teal f64 prefix-sum & read-before-update (backedge fmov hazard checks).
+  for _, item in ipairs {
+    { "teal vec f64 prefix read-before-update", [[
+      local function run(n: integer): number
+        local a: {number} = table.create(n, 0.0)
+        local c: {number} = table.create(n, 0.0)
+        for i = 1, n do a[i] = (i as number) * 0.5 end
+        local dot: number = 0.0
+        for i = 1, n do
+          local ai: number = a[i]
+          c[i] = dot + ai
+          dot = dot + ai
+        end
+        return dot + c[1] + c[n]
+      end
+      return run
+    ]] },
+    { "teal vec f64 prefix read-after-update", [[
+      local function run(n: integer): number
+        local a: {number} = table.create(n, 0.0)
+        local c: {number} = table.create(n, 0.0)
+        for i = 1, n do a[i] = (i as number) * 0.5 end
+        local dot: number = 0.0
+        for i = 1, n do
+          local ai: number = a[i]
+          dot = dot + ai
+          c[i] = dot
+        end
+        return dot + c[1] + c[n]
+      end
+      return run
+    ]] },
+  } do
+    local name, src = item[1], item[2]
+    local prog, order = teal.program(src, "prefix.tl")
+    local ok_r, exp = pcall(reference.call, prog, "main", { 37 })
+    for _, fuse in ipairs { false, true } do
+      local ok, got = pcall(jit, prog, { 37 }, fuse, order)
+      runs = runs + 1
+      if not (ok_r and ok and same(got, exp)) then
+        fail(("FAIL %s (fusion %s): expected %s, got %s"):format(
+          name, fuse and "on" or "off", ok_r and show(exp) or exp, ok and show(got) or got))
+      end
+    end
+  end
+
+  -- Teal i32 reductions: safe sum and v4i29ok overflow bailout.
+  for _, item in ipairs {
+    { "teal vec i32 safe sum", 100 },
+    { "teal vec i32 v4i29ok overflow", 200000000 },
+  } do
+    local name, val = item[1], item[2]
+    local src = ([[
+      local function run(n: integer): integer
+        local a: {integer} = table.create(n, %d)
+        local s: integer = 0
+        for i = 1, n do
+          s = s + a[i]
+        end
+        return s
+      end
+      return run
+    ]]):format(val)
+    local prog, order = teal.program(src, "isum.tl")
+    local ok_r, exp = pcall(reference.call, prog, "main", { 37 })
+    for _, fuse in ipairs { false, true } do
+      local ok, got = pcall(jit, prog, { 37 }, fuse, order)
+      runs = runs + 1
+      if not (ok_r and ok and same(got, exp)) then
+        fail(("FAIL %s (fusion %s): expected %s, got %s"):format(
+          name, fuse and "on" or "off", ok_r and show(exp) or exp, ok and show(got) or got))
+      end
+    end
+  end
+
+  -- 1. Parameter-array vectorization (dot_param.tl, zero-GC S0/S1).
+  -- 2. Inlined leaf helper in vectorized loop (dot_fma.tl).
+  -- 3. Scalar field load + non-inlined scalar-returning helper escape analysis (escape_scalar.tl, zero-GC S0/S1).
+  -- 4. TBAA distinct records + mixed {integer}/{number} loop (tbaa.tl).
+  -- 5. Outlined raw a[i] = v append across {number}/{integer}/{boolean} (grow_set.tl, zero-GC S0/S1).
+  for _, item in ipairs {
+    { "teal param-array vec dot", "dot_param.tl", true, [[
+      local function dot_saxpy(a: {number}, b: {number}, c: {number}, n: integer): number
+        local dot: number = 0.0
+        local k: number = 2.5
+        for i = 1, n do
+          local ai: number = a[i]
+          local bi: number = b[i]
+          dot = dot + ai * bi
+          c[i] = k * ai + bi
+        end
+        return dot + c[1] + c[n]
+      end
+      local function run(n: integer): number
+        local a: {number} = table.create(n, 0.0)
+        local b: {number} = table.create(n, 0.0)
+        local c: {number} = table.create(n, 0.0)
+        for i = 1, n do
+          a[i] = ((i - 1) as number) * 0.5 + 1.0
+          b[i] = ((i - 1) as number) * 0.25 + 2.0
+        end
+        return dot_saxpy(a, b, c, n)
+      end
+      return run
+    ]] },
+    { "teal param-array vec dot repeated", "dot_param_loop.tl", true, [[
+      local function dot_saxpy(a: {number}, b: {number}, c: {number}, n: integer): number
+        local dot: number = 0.0
+        local k: number = 2.5
+        for i = 1, n do
+          local ai: number = a[i]
+          local bi: number = b[i]
+          dot = dot + ai * bi
+          c[i] = k * ai + bi
+        end
+        return dot + c[1] + c[n]
+      end
+      local function run(n: integer): number
+        local a: {number} = table.create(n, 0.0)
+        local b: {number} = table.create(n, 0.0)
+        local c: {number} = table.create(n, 0.0)
+        for i = 1, n do
+          a[i] = ((i - 1) as number) * 0.5 + 1.0
+          b[i] = ((i - 1) as number) * 0.25 + 2.0
+        end
+        local s: number = 0.0
+        for r = 1, 5 do
+          s = s + dot_saxpy(a, b, c, n)
+        end
+        return s
+      end
+      return run
+    ]] },
+    { "teal inlined leaf fma vec dot", "dot_fma.tl", true, [[
+      local function fma(k: number, a: number, b: number): number
+        return k * a + b
+      end
+      local function run(n: integer): number
+        local a: {number} = table.create(n, 0.0)
+        local b: {number} = table.create(n, 0.0)
+        local c: {number} = table.create(n, 0.0)
+        for i = 1, n do
+          a[i] = ((i - 1) as number) * 0.5 + 1.0
+          b[i] = ((i - 1) as number) * 0.25 + 2.0
+        end
+        local dot: number = 0.0
+        local k: number = 2.5
+        for i = 1, n do
+          local ai: number = a[i]
+          local bi: number = b[i]
+          dot = dot + ai * bi
+          c[i] = fma(k, ai, bi)
+        end
+        return dot + c[1] + c[n]
+      end
+      return run
+    ]] },
+    { "teal escape scalar field and return", "escape_scalar.tl", true, [[
+      local record Box
+        x: number
+        data: {number}
+      end
+      local function sum_buf(b: {number}, n: integer): number
+        local s: number = 0.0
+        for i = 1, n do
+          s = s + b[i]
+        end
+        return s
+      end
+      local function run(n: integer): number
+        local total: number = 0.0
+        for i = 1, n do
+          local d: {number} = table.create(4, i as number)
+          local r: Box = { x = 1.5, data = d }
+          local vx: number = r.x
+          total = total + vx + sum_buf(r.data, 4)
+        end
+        return total
+      end
+      return run
+    ]] },
+    { "teal tbaa records and mixed raw arrays", "tbaa.tl", false, [[
+      local record A
+        x: number
+      end
+      local record B
+        x: number
+      end
+      local function run(n: integer): number
+        local ra: A = { x = 1.0 }
+        local rb: B = { x = 2.0 }
+        local iv: {integer} = table.create(n, 3)
+        local fv: {number} = table.create(n, 0.0)
+        local s: number = 0.0
+        for i = 1, n do
+          local ax: number = ra.x
+          rb.x = rb.x + 1.0
+          ra.x = ax + rb.x
+          local v: integer = iv[i]
+          fv[i] = (v as number) + ax
+          s = s + fv[i]
+        end
+        return s + ra.x + rb.x
+      end
+      return run
+    ]] },
+    { "teal outlined raw append grow_set", "grow_set.tl", true, [[
+      local function run(n: integer): number
+        local fv: {number} = {}
+        local iv: {integer} = {}
+        local bv: {boolean} = {}
+        for i = 1, n do
+          fv[i] = (i as number) * 0.5
+          iv[i] = i * 2
+          bv[i] = (i % 2) == 0
+        end
+        local s: number = 0.0
+        for i = 1, n do
+          s = s + fv[i] + (iv[i] as number) + (bv[i] and 1.0 or 0.0)
+        end
+        return s
+      end
+      return run
+    ]] },
+  } do
+    local name, fname, zero_gc, src = item[1], item[2], item[3], item[4]
+    local prog, order = teal.program(src, fname)
+    local ok_r, exp = pcall(reference.call, prog, "main", { 37 })
+    for _, fuse in ipairs { false, true } do
+      local ok, got, col, used = pcall(jit, prog, { 37 }, fuse, order, zero_gc and { audit = true, stress = 1 } or nil)
+      runs = runs + 1
+      if not (ok_r and ok and same(got, exp)) then
+        fail(("FAIL %s (fusion %s): expected %s, got %s"):format(
+          name, fuse and "on" or "off", ok_r and show(exp) or exp, ok and show(got) or got))
+      elseif zero_gc and (col ~= 0 or used ~= 0) then
+        fail(("FAIL %s zero-gc (fusion %s): expected 0 heap/GC, got col=%d used=%d"):format(
+          name, fuse and "on" or "off", col, used))
+      end
+    end
+  end
+
+  -- AWFY Teal benchmarks on small inputs checked against reference.
+  for _, item in ipairs {
+    { "sieve",      { 2, 5000 } },
+    { "mandelbrot", { 50 } },
+    { "queens",     { 2 } },
+    { "nbody",      { 100 } },
+  } do
+    local name, input = item[1], item[2]
+    local f = assert(io.open(root .. "bench/awfy/teal/" .. name .. ".tl", "rb"))
+    local src = f:read("*a"); f:close()
+    local prog, order = teal.program(src, name .. ".tl")
+    local ok_r, exp = pcall(reference.call, prog, "main", input)
+    for _, fuse in ipairs { false, true } do
+      local ok, got = pcall(jit, prog, input, fuse, order)
+      runs = runs + 1
+      if not (ok_r and ok and same(got, exp)) then
+        fail(("FAIL teal awfy %s (fusion %s): expected %s, got %s"):format(
+          name, fuse and "on" or "off", ok_r and show(exp) or exp, ok and show(got) or got))
+      end
     end
   end
 end

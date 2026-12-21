@@ -4,7 +4,6 @@ local hir = require "hir"
 local alu = require "alu"
 
 local expand = require "expand"
-local META = hir.META
 local SHAPES = hir.SHAPES
 
 local expanded = setmetatable({}, { __mode = "k" })   -- body -> its HIR over the primitives
@@ -81,6 +80,10 @@ function reference.call(prog, name, args)
         elseif op == "if" then
           local how, v = exec(alu.truth(h.read(st[2])) and st[3] or st[4])
           if how then return how, v end
+        elseif op == "block" then
+          local how, v = exec(st[2])
+          if how == "break" then if v > 0 then return how, v - 1 end
+          elseif how then return how, v end
         elseif op == "loop" then
           while true do
             local how, v = exec(st[2])
@@ -90,19 +93,27 @@ function reference.call(prog, name, args)
           end
         elseif op == "break" or op == "cont" then return op, st[2] or 0
         elseif op == "ret" then return "ret", h.read(st[2])
+        elseif op == "mret" then
+          local vs = {}
+          for i, x in ipairs(st[2]) do vs[i] = h.read(x) end
+          return "mret", vs
         elseif op == "halt" then return "halt", h.read(st[2])
-        elseif op == "call" then
+        elseif op == "call" or op == "calli" then
           local a = {}
           for i, x in ipairs(st[4]) do a[i] = h.read(x) end
-          local r, halted = reference.call(prog, st[3], a)
+          local callee = op == "call" and st[3] or h.read(st[3])
+          local r, halted = reference.call(prog, callee, a)
           if halted then return "halt", r end
           env[st[2]] = r
-        elseif op == "calli" then
+        elseif op == "mcall" or op == "mcalli" then
           local a = {}
-          for i, x in ipairs(st[4]) do a[i] = h.read(x) end
-          local r, halted = reference.call(prog, h.read(st[3]), a)
+          for i, x in ipairs(st[5]) do a[i] = h.read(x) end
+          local callee = op == "mcall" and st[4] or h.read(st[4])
+          local r, halted, multi = reference.call(prog, callee, a)
           if halted then return "halt", r end
-          env[st[2]] = r
+          local vals = multi or { r }
+          if st[2] then env[st[2]] = alu.int(#vals) end
+          for j, d in ipairs(st[3]) do env[d] = vals[j] or alu.int(0) end
         elseif op == "tail" then
           local a = {}
           for i, x in ipairs(st[3]) do a[i] = h.read(x) end
@@ -114,9 +125,11 @@ function reference.call(prog, name, args)
         else error("reference: " .. op) end
       end
     end
-    expanded[f.body] = expanded[f.body] or expand.list(f.body)
+    expanded[f.body] = expanded[f.body] or (f.expanded and f.body or expand.list(f.body))
     local how, v = exec(expanded[f.body])
-    if how == "tail" then name, args = v[1], v[2] else return v, how == "halt" end
+    if how == "tail" then name, args = v[1], v[2]
+    elseif how == "mret" then return v[1] or alu.int(0), false, v
+    else return v, how == "halt" end
   end
 end
 

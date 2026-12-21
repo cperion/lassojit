@@ -17,6 +17,9 @@
 -- concrete binding (reference.lua) runs it on values; the partial binding (pe.lua) runs it on
 -- known and unknown values. The two cannot disagree.
 local alu = require "alu"
+local util = require "util"
+local asdl = require "asdl"
+local copy = util.copy
 local hir = {}
 
 ---------------------------------------------------------------------------------------------------------
@@ -76,6 +79,7 @@ hir.SYM_ADD = hir.symbol("@add")                 -- the metatable hook `+` calls
 --   successor[shape][symbol]     next shape adding symbol as ANY
 --   successor_i[shape][symbol]   next shape adding symbol as INT
 --   successor_f[shape][symbol]   next shape adding symbol as FLOAT
+--   successor_g[shape][symbol]   next shape adding symbol as GROW
 --   widen[shape][slot]           next shape with inline slot widened to ANY (0)
 hir.SHAPES = { slots = {}, count = {}, fkind = {}, successor = {}, successor_i = {}, successor_f = {}, successor_g = {}, widen = {} }
 -- One more constant table: `ast`, the words of a program a frontend gives as data to an interpreter
@@ -132,12 +136,6 @@ hir.PRIM = alu.prim
 hir.UN = alu.un
 hir.CMP = { lt = true, le = true, eq = true, ne = true }
 
--- Small HIR fragments that handlers, promotions and guards share.
-function hir.has_tag(dst, v, tag)                 -- dst = (tag(v) == tag)
-  return { { "tag", dst, v }, { "bin", "eq", dst, dst, tag } }
-end
-function hir.shape(dst, v) return { "load", dst, v, hir.SHAPE } end
-
 -- The meaning of each data operation, written once against a binding `h`.
 hir.MEANING = {
   const = function(h, n) h.write(n[2], h.lit(n[3])) end,
@@ -147,7 +145,7 @@ hir.MEANING = {
   tag   = function(h, n) h.write(n[2], h.tag(h.read(n[3]))) end,
   -- memory: allocate n words (optional region R_HEAP/R_D/R_T), read and write word i of an object
   alloc = function(h, n) h.write(n[2], h.alloc(h.read(n[3]), n[4])) end,
-  load  = function(h, n) h.write(n[2], h.load(h.read(n[3]), h.read(n[4]))) end,
+  load  = function(h, n) h.write(n[2], h.load(h.read(n[3]), h.read(n[4]), n.kind)) end,
   store = function(h, n) h.store(h.read(n[2]), h.read(n[3]), h.read(n[4])) end,
   -- promote dst x off: dst = load x off, and the word is made known to what follows. Concretely it is
   -- the load; the partial evaluator, finding the word unknown, ends the version with an exit that
@@ -161,9 +159,8 @@ hir.MEANING = {
   end,
   -- a constant table: kget dst name i [j]  is  SHAPES[name][i][j]
   kget  = function(h, n) h.write(n[2], h.kget(n[3], h.read(n[4]), n[5] and h.read(n[5]))) end,
-  -- the VM's pointers move at a boundary; room on a stack is a matter of the unit that uses it
+  -- the VM's pointers move at a boundary
   bump  = function(h, n) h.write(n[2], h.prim("add", h.read(n[2]), h.lit(n[3]))) end,
-  ensure = function() end,
   -- a function reference
   fref     = function(h, n) h.write(n[2], h.fref(n[3])) end,
   -- C, which acts on the world: never folded, each keeps its place among the others. The arguments
@@ -218,14 +215,117 @@ function hir.signature(sig)
   return args, result
 end
 
--- The variables a statement writes.
-local WRITES_FIRST = { const = true, mov = true, kget = true, call = true, calli = true, alloc = true, load = true,
-  promote = true, tag = true, fref = true, ffi = true, ccall = true, ralloc = true, rload = true, addr = true,
-  smark = true, cstr = true, cget = true, gnew = true, glen = true, gget = true, snew = true }
+-- Declarative HIR statement schema (ASDL): one source of truth for dst, operand indices, and
+-- rewrites across `hir.form`, `hir.defs`, `hir.analyze`, and `regalloc`.
+local S = asdl.NewContext()
+S:Define [[
+  OpSpec = Fixed(number? dst, number* ops, boolean? barrier)
+         | VarArgs(number? dst, number from, boolean? barrier)
+         | CallLike(number? dst, number args, number? fn)
+]]
+
+function S.Fixed:form(st)
+  local ops = {}
+  for _, k in ipairs(self.ops) do ops[#ops + 1] = st[k] end
+  return { ops = ops, dst = self.dst and st[self.dst], barrier = self.barrier }
+end
+function S.VarArgs:form(st)
+  local ops = {}
+  for k = self.from, #st do ops[#ops + 1] = st[k] end
+  return { ops = ops, dst = self.dst and st[self.dst], barrier = self.barrier }
+end
+function S.CallLike:form(st)
+  local ops = self.fn and copy(st[self.args]) or st[self.args]
+  if self.fn then ops[#ops + 1] = st[self.fn] end
+  return { ops = ops, dst = self.dst and st[self.dst], barrier = true }
+end
+
+function S.Fixed:rewrite(st, c, remap)
+  if self.dst and type(st[self.dst]) == "string" and remap[st[self.dst]] then c[self.dst] = remap[st[self.dst]] end
+  for _, k in ipairs(self.ops) do
+    local v = st[k]
+    if type(v) == "string" and remap[v] then c[k] = remap[v] end
+  end
+end
+function S.VarArgs:rewrite(st, c, remap)
+  if self.dst and type(st[self.dst]) == "string" and remap[st[self.dst]] then c[self.dst] = remap[st[self.dst]] end
+  for k = self.from, #st do
+    local v = st[k]
+    if type(v) == "string" and remap[v] then c[k] = remap[v] end
+  end
+end
+function S.CallLike:rewrite(st, c, remap)
+  if self.dst and type(st[self.dst]) == "string" and remap[st[self.dst]] then c[self.dst] = remap[st[self.dst]] end
+  if self.fn and type(st[self.fn]) == "string" and remap[st[self.fn]] then c[self.fn] = remap[st[self.fn]] end
+end
+
+local L = asdl.List
+local OP_SPEC = {
+  const   = S.Fixed(2, L{3}),
+  mov     = S.Fixed(2, L{3}),
+  tag     = S.Fixed(2, L{3}),
+  promote = S.Fixed(2, L{3}), -- st[4] is an immediate word offset, not an eval-stack operand
+  alloc   = S.Fixed(2, L{3}),
+  ralloc  = S.Fixed(2, L{3}),
+  addr    = S.Fixed(2, L{3}),
+  load    = S.Fixed(2, L{3, 4}),
+  store   = S.Fixed(nil, L{2, 3, 4}),
+  bin     = S.Fixed(3, L{4, 5}),
+  un      = S.Fixed(3, L{4}),
+  kget    = S.Fixed(2, L{4, 5}),
+  rload   = S.Fixed(2, L{4, 5}),
+  rstore  = S.Fixed(nil, L{3, 4, 5}),
+  fref    = S.Fixed(2, L{}),
+  smark   = S.Fixed(2, L{}),
+  cstr    = S.Fixed(2, L{}),
+  sreset  = S.Fixed(nil, L{2}, true),
+  exit    = S.Fixed(nil, L{3}, true),
+  halt    = S.Fixed(nil, L{2}, true),
+  ret     = S.Fixed(nil, L{2}, true),
+  ["break"] = S.Fixed(nil, L{}, true),
+  cont    = S.Fixed(nil, L{}, true),
+  bump    = S.Fixed(nil, L{}, true),
+  v4fadd  = S.Fixed(2, L{3, 4}),
+  v4fsub  = S.Fixed(2, L{3, 4}),
+  v4fmul  = S.Fixed(2, L{3, 4}),
+  v4fdiv  = S.Fixed(2, L{3, 4}),
+  v4fsqrt = S.Fixed(2, L{3}),
+  v4bcast = S.Fixed(2, L{3}),
+  v4bcastg = S.Fixed(2, L{3}),
+  v4hadd  = S.Fixed(2, L{3}),
+  v4z     = S.Fixed(2, L{}),
+  v4f64ld = S.Fixed(2, L{3, 4}),
+  v4f64st = S.Fixed(nil, L{2, 3, 4}),
+  v4iadd  = S.Fixed(2, L{3, 4}),
+  v4isub  = S.Fixed(2, L{3, 4}),
+  v4imul  = S.Fixed(2, L{3, 4}),
+  v4ibcast = S.Fixed(2, L{3}),
+  v4iseed = S.Fixed(2, L{3}),
+  v4ihadd = S.Fixed(2, L{3}),
+  v4i32ld = S.Fixed(2, L{3, 4}),
+  v4i32st = S.Fixed(nil, L{2, 3, 4}),
+  v4i32ok = S.Fixed(2, L{3}),
+  v4i29ok = S.Fixed(2, L{3}),
+  ffi     = S.VarArgs(2, 5),
+  call    = S.CallLike(2, 4, nil),
+  calli   = S.CallLike(2, 4, 3),
+  mcall   = S.CallLike(nil, 5, nil),
+  mcalli  = S.CallLike(nil, 5, 4),
+  mret    = S.CallLike(nil, 2, nil),
+  tail    = S.CallLike(nil, 3, nil),
+  taili   = S.CallLike(nil, 3, 2),
+}
+
 function hir.defs(st)
   local op = st[1]
-  if op == "bin" or op == "un" then return { st[3] } end
-  if WRITES_FIRST[op] then return { st[2] } end
+  if op == "mcall" or op == "mcalli" then
+    local out = {}
+    if st[2] then out[#out + 1] = st[2] end
+    for _, d in ipairs(st[3]) do out[#out + 1] = d end
+    return out
+  end
+  local spec = OP_SPEC[op]
+  if spec and spec.dst then return { st[spec.dst] } end
   return {}
 end
 
@@ -238,6 +338,82 @@ function hir.assigned(list, set)
     elseif st[1] == "loop" or st[1] == "block" then hir.assigned(st[2], set) end
   end
   return set
+end
+
+function hir.form(st)
+  local op = st[1]
+  if op == "if" then return { ops = { st[2] }, nested = { st[3], st[4] }, barrier = true } end
+  if op == "loop" or op == "block" then return { ops = {}, nested = { st[2] }, barrier = true } end
+  local spec = OP_SPEC[op]
+  if spec then return spec:form(st) end
+  error("hir.form: " .. op)
+end
+
+function hir.rewrite_operands(st, c, remap)
+  local spec = OP_SPEC[st[1]]
+  if spec then spec:rewrite(st, c, remap) end
+end
+
+-- Structured backward liveness over HIR: `after[st]` is the set of variables live after `st`,
+-- `arms[st]` the set its nested arms read, and `inputs` the set live at entry.
+local function liveness(list, live, loops, exit_live, after, arms)
+  for j = #list, 1, -1 do
+    local st = list[j]
+    local op, f = st[1], hir.form(st)
+    after[st] = live
+    local l
+    if op == "if" then
+      l = liveness(st[3], live, loops, exit_live, after, arms)
+      for s in pairs(liveness(st[4], live, loops, exit_live, after, arms)) do l[s] = true end
+      arms[st] = copy(l)
+    elseif op == "loop" then
+      local L = { head = {}, after = live }
+      loops[#loops + 1] = L
+      while true do
+        local h, grew = liveness(st[2], L.head, loops, exit_live, after, arms), false
+        for s in pairs(h) do if not L.head[s] then grew = true end end
+        if not grew then break end
+        L.head = h
+      end
+      loops[#loops] = nil
+      arms[st] = L.head
+      l = copy(L.head)
+    elseif op == "block" then
+      loops[#loops + 1] = { after = live }
+      l = liveness(st[2], live, loops, exit_live, after, arms)
+      arms[st] = copy(l)
+      loops[#loops] = nil
+    elseif op == "break" then l = copy(loops[#loops - (st[2] or 0)].after)
+    elseif op == "cont" then l = copy(loops[#loops - (st[2] or 0)].head)
+    elseif op == "exit" then
+      l = {}
+      if exit_live then exit_live(st[2], l) end
+    elseif op == "halt" or op == "ret" or op == "mret" or op == "tail" or op == "taili" then l = {}
+    elseif op == "bump" then
+      l = {}
+      local dm = st[3]
+      for s in pairs(live) do
+        local k = s:match("^S(%-?%d+)$")
+        if k then l["S" .. (tonumber(k) + dm)] = true else l[s] = true end
+      end
+      if dm > 0 then
+        for k = 0, dm - 1 do l["S" .. k] = true end
+      end
+    else
+      l = copy(live)
+      for _, d in ipairs(hir.defs(st)) do l[d] = nil end
+    end
+    for _, x in ipairs(f.ops) do if type(x) == "string" then l[x] = true end end
+    live = l
+  end
+  arms[list] = live
+  return copy(live)
+end
+
+function hir.analyze(body, exit_live)
+  local after, arms = {}, {}
+  local inputs = liveness(body, {}, {}, exit_live, after, arms)
+  return { after = after, arms = arms, inputs = inputs }
 end
 
 -- A fresh variable name.

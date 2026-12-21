@@ -18,6 +18,7 @@
 -- `ipairs`), `goto`, metatables, bitwise operators. The compiler says so.
 local alu = require "alu"
 local hir = require "hir"
+local vm = require "vm"
 
 local lua = {}
 
@@ -163,7 +164,7 @@ function lua.parse(src)
   end
   local function name_expr(name, line)
     local v = resolve(name)
-    if not v then error(("lua:%d: global '%s': globals are not supported yet"):format(line, name), 0) end
+    if not v then return { k = "global", name = name, line = line } end
     local n = { k = "name", var = v }
     local refs = fs.node.refs
     refs[#refs + 1] = n
@@ -281,8 +282,7 @@ function lua.parse(src)
         local exprs = {}
         if not follows() and tok.t ~= ";" then repeat exprs[#exprs + 1] = expr() until not accept(",") end
         accept(";")
-        if #exprs > 1 then error(("lua:%d: returning several values is not supported yet"):format(line), 0) end
-        list[#list + 1] = { k = "return", e = exprs[1] }
+        list[#list + 1] = { k = "return", exprs = exprs, e = exprs[1] }
         if not follows() then err("'end' expected after return") end
         break
       end
@@ -410,7 +410,7 @@ function lua.parse(src)
       repeat exprs[#exprs + 1] = expr() until not accept(",")
       for _, x in ipairs(targets) do
         if x.k == "name" then x.var.assigned = true
-        elseif x.k ~= "index" then err("cannot assign to this") end
+        elseif x.k ~= "index" and x.k ~= "global" then err("cannot assign to this") end
       end
       return { k = "assign", targets = targets, exprs = exprs }
     end
@@ -465,6 +465,22 @@ local function captures(functions)
   for _, f in ipairs(functions) do
     for _, v in ipairs(f.ups) do if v.assigned then v.boxed = true end end
   end
+  -- Functions bound once to a local and only ever invoked directly need no closure or `self`.
+  local bound = {}
+  for _, f in ipairs(functions) do f.escaped = true end
+  for _, f in ipairs(functions) do
+    for _, r in ipairs(f.refs) do
+      local g = r.var.func
+      if g and static(r.var) then
+        if not bound[g] then bound[g] = true; g.escaped = false end
+        if not r.callee then g.escaped = true end
+      end
+    end
+  end
+  for _, f in ipairs(functions) do
+    f.static_only = not f.escaped
+    f.needs_self = f.escaped or #f.ups > 0
+  end
 end
 
 ---------------------------------------------------------------------------------------------------------
@@ -473,7 +489,7 @@ end
 local ARITH = { ["+"] = "add", ["-"] = "sub", ["*"] = "mul", ["/"] = "div" }
 local COMPARE = { ["<"] = { "lt" }, ["<="] = { "le" }, [">"] = { "lt", true }, [">="] = { "le", true },
                   ["=="] = { "eq" }, ["~="] = { "ne" } }
-local LIBRARY = { ["//"] = "lua-idiv", ["^"] = "lua-pow" }
+local LIBRARY = { ["//"] = "lua-idiv", ["^"] = "lua-pow", [".."] = "lua-concat" }
 
 local function unsupported(line, what) error(("lua:%s: %s is not supported yet"):format(line or "?", what), 0) end
 
@@ -528,24 +544,97 @@ local function compile_function(f)
     emit { "if", d, {}, { { "bin", "lt", d, FALSE, t } } }   -- true or a function
     return d
   end
-  -- Field `key` of table t, into d: nil when absent. Its shape promoted, the slot is a constant.
+  -- Direct own-field lookup on table `t` (no metatable fallback); runs `on_present` (with `d` loaded)
+  -- when present, `on_absent` when absent.
+  local function if_own_field(d, t, key, on_present, on_absent)
+    local s, x, c, e, b, i = temp(), temp(), temp(), temp(), temp(), temp()
+    emit { "promote", s, t, hir.SHAPE }
+    emit { "kget", x, "slots", s, hir.symbol(key) }
+    emit { "bin", "le", c, 0, x }
+    local present = {
+      { "bin", "lt", c, x, hir.INLINE_SLOTS },
+      { "if", c, { { "load", d, t, x } },
+        { { "load", e, t, hir.EXT }, { "load", b, e, hir.GROW_BUF },
+          { "bin", "sub", i, x, hir.INLINE_SLOTS }, { "load", d, b, i } } },
+    }
+    for _, st in ipairs(on_present) do present[#present + 1] = st end
+    emit { "if", c, present, on_absent }
+  end
+  local function own_field(d, t, key, on_absent)
+    if_own_field(d, t, key, {}, on_absent)
+  end
+  -- Field `key` of table t, into d: checks own shape, then metatable.__index table, else nil.
   local function field(d, t, key)
     check(t, hir.TABLE, function()
-      local s, x, c, e, b, i = temp(), temp(), temp(), temp(), temp(), temp()
-      emit { "promote", s, t, hir.SHAPE }
-      emit { "kget", x, "slots", s, hir.symbol(key) }
-      emit { "bin", "le", c, 0, x }
-      emit { "if", c, {
-          { "bin", "lt", c, x, hir.INLINE_SLOTS },
-          { "if", c, { { "load", d, t, x } },
-            { { "load", e, t, hir.EXT }, { "load", b, e, hir.GROW_BUF },
-              { "bin", "sub", i, x, hir.INLINE_SLOTS }, { "load", d, b, i } } } },
-        { { "load", d, "L", 0 } } }
+      own_field(d, t, key, nested(function()
+        local mt, idx, c, tag = temp(), temp(), temp(), temp()
+        emit { "tmeta", mt, t }
+        emit { "bin", "eq", c, mt, 0 }
+        emit { "if", c, { { "load", d, "L", 0 } }, nested(function()
+          own_field(idx, mt, "__index", { { "load", idx, "L", 0 } })
+          emit { "tag", tag, idx }
+          emit { "bin", "eq", c, tag, hir.TABLE }
+          emit { "if", c, nested(function()
+            own_field(d, idx, key, { { "load", d, "L", 0 } })
+          end), { { "load", d, "L", 0 } } }
+        end) }
+      end))
     end)
     return d
   end
-  -- t[key] = v; t.name = v
-  local function set(t, key, v) emit { "call", temp(), "lua-set", { "L", t, key, v } } end
+  -- Inline fast path for integer indexing into a table's @a0 (0-based) or @a1 (1-based) grow;
+  -- cold/general cases fall back to lib/lua.lisp.
+  local function with_array_fast(t, key, on_elem)
+    local done, tk, tt, ta, c = temp(), temp(), temp(), temp(), temp()
+    emit { "const", done, 0 }
+    emit { "tag", tk, key }
+    emit { "bin", "eq", c, tk, hir.INT }
+    emit { "if", c, nested(function()
+      emit { "tag", tt, t }
+      emit { "bin", "eq", c, tt, hir.TABLE }
+      emit { "if", c, nested(function()
+        local a, n = temp(), temp()
+        if_own_field(a, t, "@a0", nested(function()
+          emit { "tag", ta, a }
+          emit { "bin", "eq", c, ta, hir.GROW }
+          emit { "if", c, nested(function()
+            emit { "bin", "le", c, 0, key }
+            emit { "if", c, nested(function()
+              emit { "glen", n, a }
+              emit { "bin", "lt", c, key, n }
+              emit { "if", c, nested(function() on_elem(a, key); emit { "const", done, 1 } end), {} }
+            end), {} }
+          end), {} }
+        end), nested(function()
+          if_own_field(a, t, "@a1", nested(function()
+            emit { "tag", ta, a }
+            emit { "bin", "eq", c, ta, hir.GROW }
+            emit { "if", c, nested(function()
+              emit { "bin", "le", c, 1, key }
+              emit { "if", c, nested(function()
+                local idx = temp()
+                emit { "bin", "sub", idx, key, 1 }
+                emit { "glen", n, a }
+                emit { "bin", "lt", c, idx, n }
+                emit { "if", c, nested(function() on_elem(a, idx); emit { "const", done, 1 } end), {} }
+              end), {} }
+            end), {} }
+          end), {})
+        end))
+      end), {} }
+    end), {} }
+    return done
+  end
+  local function get_index(d, t, key)
+    local done = with_array_fast(t, key, function(a, idx) emit { "gget", d, a, idx } end)
+    emit { "if", done, {}, { { "call", d, "lua-get", { "L", t, key } } } }
+    return d
+  end
+  -- t[key] = v; t.name = v (inline fast path for in-bounds integer store on @a0/@a1, cold fallback to lua-set)
+  local function set(t, key, v)
+    local done = with_array_fast(t, key, function(a, idx) emit { "gset", a, idx, v } end)
+    emit { "if", done, {}, { { "call", temp(), "lua-set", { "L", t, key, v } } } }
+  end
   local function set_field(t, name, v) emit { "tset", t, name, v } end
   -- A closure of g: what g captures, from f's variables (a box, or the value).
   local function closure(g, dst)
@@ -573,11 +662,30 @@ local function compile_function(f)
     return d
   end
 
+  -- Direct control-flow branching on `e`: avoids materializing intermediate boolean temps for
+  -- `not`, `and`, `or`, `if`, `while`, and `repeat`.
+  local function branch(e, on_true, on_false)
+    local k = e.k
+    if k == "paren" then return branch(e.e, on_true, on_false) end
+    if k == "true" or k == "num" or k == "str" then return on_true() end
+    if k == "nil" or k == "false" then return on_false() end
+    if k == "unop" and e.op == "not" then return branch(e.a, on_false, on_true) end
+    if k == "binop" and e.op == "and" then
+      return branch(e.a, function() branch(e.b, on_true, on_false) end, on_false)
+    end
+    if k == "binop" and e.op == "or" then
+      return branch(e.a, on_true, function() branch(e.b, on_true, on_false) end)
+    end
+    local c = (k == "binop" and COMPARE[e.op]) and compare(e) or truth(expr(e))
+    if alu.is(c) then return alu.truth(c) and on_true() or on_false() end
+    emit { "if", c, nested(on_true), nested(on_false) }
+  end
+
   -- The truth of e, as HIR's: comparisons, `not`, `and` and `or` are tests, not values.
   cond = function(e)
     local k = e.k
     if k == "paren" then return cond(e.e) end
-    if k == "true" or k == "num" then return 1 end
+    if k == "true" or k == "num" or k == "str" then return 1 end
     if k == "nil" or k == "false" then return 0 end
     if k == "unop" and e.op == "not" then
       local c = cond(e.a)
@@ -589,10 +697,7 @@ local function compile_function(f)
     if k == "binop" and COMPARE[e.op] then return compare(e) end
     if k == "binop" and (e.op == "and" or e.op == "or") then
       local d = temp()
-      local c = cond(e.a)
-      local rest = nested(function() move(d, cond(e.b)) end)
-      if e.op == "and" then emit { "if", c, rest, { { "const", d, 0 } } }
-      else emit { "if", c, { { "const", d, 1 } }, rest } end
+      branch(e, function() emit { "const", d, 1 } end, function() emit { "const", d, 0 } end)
       return d
     end
     return truth(expr(e))
@@ -624,7 +729,11 @@ local function compile_function(f)
     elseif k == "nil" then return lit(0, dst)
     elseif k == "false" then return lit(1, dst)
     elseif k == "true" then return lit(2, dst)
-    elseif k == "str" then unsupported(e.line, "a string (but as a key)")
+    elseif k == "str" then local d = dst or temp(); emit { "snew", d, e.v }; return d
+    elseif k == "global" then
+      local g = temp()
+      emit { "load", g, "L", 3 }
+      return field(dst or temp(), g, e.name)
     elseif k == "paren" then return expr(e.e, dst)
     elseif k == "name" then return result(read(e.var), dst)
     elseif k == "function" then return closure(e.fn, dst)
@@ -633,16 +742,14 @@ local function compile_function(f)
       local t = expr(e.obj)
       local d = dst or temp()
       if e.key.k == "str" then return field(d, t, e.key.v) end
-      local key = expr(e.key)
-      emit { "call", d, "lua-get", { "L", t, key } }
-      return d
+      return get_index(d, t, expr(e.key))
     elseif k == "table" then
       local d, n = temp(), 0
       emit { "tnew", d }
       for _, it in ipairs(e.items) do
-        if it.key == nil then n = n + 1; set(d, n, expr(it.value))
+        if it.key == nil then n = n + 1; emit { "call", temp(), "lua-set", { "L", d, n, expr(it.value) } }
         elseif it.key.k == "str" then set_field(d, it.key.v, expr(it.value))
-        else local key = expr(it.key); set(d, key, expr(it.value)) end
+        else local key = expr(it.key); emit { "call", temp(), "lua-set", { "L", d, key, expr(it.value) } } end
       end
       return result(d, dst)
     elseif k == "binop" then
@@ -684,16 +791,16 @@ local function compile_function(f)
     elseif e.f.k == "name" and static(e.f.var) then callee = e.f.var
     else fv = expr(e.f) end
     for _, a in ipairs(e.args) do
-      local x = expr(a)
-      if a.k == "str" then unsupported(e.line, "a string argument") end
-      args[#args + 1] = x
+      args[#args + 1] = expr(a)
     end
     local d = not tail and (dst or temp())
     if callee then
       local g = callee.func
-      local self = #g.ups == 0 and 0 or g == f and "self" or read(callee)
-      local list = { "L", self }
-      for j = 1, #g.params do list[j + 2] = args[j] or lit(0) end
+      local list = { "L" }
+      if g.needs_self then
+        list[#list + 1] = #g.ups == 0 and 0 or g == f and "self" or read(callee)
+      end
+      for j = 1, #g.params do list[#list + 1] = args[j] or lit(0) end
       if tail then emit { "tail", g.hname, list } else emit { "call", d, g.hname, list } end
       return d
     end
@@ -709,6 +816,48 @@ local function compile_function(f)
       end), { { "halt", hir.ERR_TYPE } } }   -- a call with another number of arguments: not yet
     end)
     return d
+  end
+
+  -- A call expecting `need` (>= 2) return values in registers (t0..t2, r1..r7, count in r0).
+  local function call_multi(e, need)
+    local args, callee, fv = {}, nil, nil
+    if e.k == "method" then
+      local o = expr(e.obj)
+      fv = field(temp(), o, e.name)
+      args[1] = o
+    elseif e.f.k == "name" and static(e.f.var) then callee = e.f.var
+    else fv = expr(e.f) end
+    for _, a in ipairs(e.args) do args[#args + 1] = expr(a) end
+    local take = math.min(need, vm.MAX_RETS)
+    local nret, rets = temp(), {}
+    for j = 1, take do rets[j] = temp() end
+    if callee then
+      local g = callee.func
+      local list = { "L" }
+      if g.needs_self then
+        list[#list + 1] = #g.ups == 0 and 0 or g == f and "self" or read(callee)
+      end
+      for j = 1, #g.params do list[#list + 1] = args[j] or lit(0) end
+      emit { "mcall", nret, rets, g.hname, list }
+    else
+      local list = { "L", fv }
+      for j = 1, #args do list[j + 2] = args[j] end
+      check(fv, FUNC, function()
+        local n, code = temp(), temp()
+        emit { "load", n, fv, 1 }
+        emit { "bin", "eq", n, n, #args }
+        emit { "if", n, nested(function()
+          emit { "load", code, fv, 0 }
+          emit { "mcalli", nret, rets, code, list }
+        end), { { "halt", hir.ERR_TYPE } } }
+      end)
+    end
+    for j = 1, take do
+      local c = temp()
+      emit { "bin", "lt", c, nret, j }
+      emit { "if", c, { { "load", rets[j], "L", 0 } }, {} }
+    end
+    return rets
   end
 
   local stat
@@ -727,6 +876,18 @@ local function compile_function(f)
   stat = function(s)
     local k = s.k
     if k == "local" then
+      local nvars, nexprs = #s.vars, #s.exprs
+      local last = s.exprs[nexprs]
+      if nvars > nexprs and last and (last.k == "call" or last.k == "method") then
+        local vals = {}
+        for j = 1, nexprs - 1 do vals[j] = expr(s.exprs[j]) end
+        local mrets = call_multi(last, nvars - nexprs + 1)
+        for j = 1, #mrets do vals[nexprs - 1 + j] = mrets[j] end
+        for j, v in ipairs(s.vars) do
+          bind(v, vals[j] or lit(0))
+        end
+        return
+      end
       for j, v in ipairs(s.vars) do
         local e = s.exprs[j]
         if v.boxed then bind(v, e and expr(e) or lit(0))
@@ -736,10 +897,12 @@ local function compile_function(f)
           name[v] = n
         end
       end
-      for j = #s.vars + 1, #s.exprs do expr(s.exprs[j]) end
+      for j = nvars + 1, nexprs do expr(s.exprs[j]) end
     elseif k == "localfunc" then
       local v = s.var
-      if v.boxed then
+      if not s.fn.needs_self then
+        name[v] = local_name(v)
+      elseif v.boxed then
         bind(v, lit(0))
         emit { "store", name[v], 0, closure(s.fn) }
       else
@@ -765,10 +928,19 @@ local function compile_function(f)
         end
       end
       local values = {}
-      for j, e in ipairs(exprs) do values[j] = keep(expr(e)) end
+      local ntargets, nexprs = #targets, #exprs
+      local last = exprs[nexprs]
+      if ntargets > nexprs and last and (last.k == "call" or last.k == "method") then
+        for j = 1, nexprs - 1 do values[j] = keep(expr(exprs[j])) end
+        local mrets = call_multi(last, ntargets - nexprs + 1)
+        for j = 1, #mrets do values[nexprs - 1 + j] = mrets[j] end
+      else
+        for j, e in ipairs(exprs) do values[j] = keep(expr(e)) end
+      end
       for j, t in ipairs(targets) do
         local x = values[j] or lit(0)
         if t.k == "name" then write(t.var, x)
+        elseif t.k == "global" then local g = temp(); emit { "load", g, "L", 3 }; set_field(g, t.name, x)
         elseif places[j][3] then set_field(places[j][1], places[j][2], x)
         else set(places[j][1], places[j][2], x) end
       end
@@ -776,13 +948,12 @@ local function compile_function(f)
     elseif k == "do" then block(s.body)
     elseif k == "while" then
       loop(function()
-        local c = cond(s.cond)
-        emit { "if", c, nested(function() block(s.body) end), { { "break", 0 } } }
+        branch(s.cond, function() block(s.body) end, function() emit { "break", 0 } end)
       end)
     elseif k == "repeat" then
       loop(function()
         block(s.body)
-        emit { "if", cond(s.cond), { { "break", 0 } }, {} }
+        branch(s.cond, function() emit { "break", 0 } end, function() end)
       end)
     elseif k == "fornum" then
       -- the counter, the limit and the step are the loop's own; the variable is the counter when
@@ -828,22 +999,29 @@ local function compile_function(f)
     elseif k == "if" then
       local function arm(j)
         if j > #s.conds then if s.otherwise then block(s.otherwise) end return end
-        local c = cond(s.conds[j])
-        emit { "if", c, nested(function() block(s.blocks[j]) end), nested(function() arm(j + 1) end) }
+        branch(s.conds[j], function() block(s.blocks[j]) end, function() arm(j + 1) end)
       end
       arm(1)
     elseif k == "return" then
-      local e = s.e
-      if e == nil then emit { "ret", lit(0) }
-      elseif e.k == "call" or e.k == "method" then call(e, nil, true)
-      else emit { "ret", expr(e) } end
+      local exprs = s.exprs
+      if #exprs == 0 then emit { "ret", lit(0) }
+      elseif #exprs == 1 then
+        local e = exprs[1]
+        if e.k == "call" or e.k == "method" then call(e, nil, true)
+        else emit { "ret", expr(e) } end
+      else
+        if #exprs > vm.MAX_RETS then unsupported(s.line, "returning more than " .. vm.MAX_RETS .. " values") end
+        local vals = {}
+        for j, e in ipairs(exprs) do vals[j] = expr(e) end
+        emit { "mret", vals }
+      end
     elseif k == "break" then
       if #levels == 0 then error(("lua:%d: break outside a loop"):format(s.line), 0) end
       emit { "break", 0 }
     else error("lua: statement " .. tostring(k)) end
   end
 
-  local params = { "L", "self" }
+  local params = f.needs_self and { "L", "self" } or { "L" }
   for _, v in ipairs(f.params) do
     if v.boxed then
       local p = local_name(v) .. "p"
@@ -860,7 +1038,7 @@ local function compile_function(f)
     name[v] = x
   end
   block(f.body)
-  emit { "ret", lit(0) }
+  if #f.body == 0 or f.body[#f.body].k ~= "return" then emit { "ret", lit(0) } end
   return { params = params, body = out }
 end
 
@@ -888,14 +1066,98 @@ function lua.program(src)
     order[#order + 1] = n
   end
   for _, fn in ipairs(functions) do prog[fn.hname] = compile_function(fn) end
+  -- Strip unused `L` parameter from static-only functions (e.g. pure numeric helpers like fib/random).
+  local by_hname = {}
+  for _, fn in ipairs(functions) do
+    by_hname[fn.hname] = fn
+    fn.needs_L = not fn.static_only
+    fn.direct_callees = {}
+  end
+  local function scan_L(fn, list)
+    for _, st in ipairs(list) do
+      local op = st[1]
+      if op == "if" then
+        if st[2] == "L" then fn.needs_L = true end
+        scan_L(fn, st[3]); scan_L(fn, st[4])
+      elseif op == "loop" then
+        scan_L(fn, st[2])
+      elseif op == "call" or op == "tail" or op == "mcall" then
+        local callee = op == "call" and st[3] or (op == "mcall" and st[4] or st[2])
+        local args = op == "call" and st[4] or (op == "mcall" and st[5] or st[3])
+        local target = by_hname[callee]
+        local start = (target and target.static_only and args[1] == "L") and 2 or 1
+        if target and target.static_only then fn.direct_callees[target] = true end
+        for j = start, #args do if args[j] == "L" then fn.needs_L = true end end
+      elseif op == "calli" or op == "taili" or op == "mcalli" then
+        fn.needs_L = true
+      elseif op == "mret" then
+        for _, v in ipairs(st[2]) do if v == "L" then fn.needs_L = true end end
+      else
+        for j = 2, #st do if st[j] == "L" then fn.needs_L = true end end
+      end
+    end
+  end
+  for _, fn in ipairs(functions) do if not fn.needs_L then scan_L(fn, prog[fn.hname].body) end end
+  local changed = true
+  while changed do
+    changed = false
+    for _, fn in ipairs(functions) do
+      if not fn.needs_L then
+        for g in pairs(fn.direct_callees) do
+          if g.needs_L then fn.needs_L = true; changed = true; break end
+        end
+      end
+    end
+  end
+  local function strip_L(list)
+    for _, st in ipairs(list) do
+      local op = st[1]
+      if op == "if" then strip_L(st[3]); strip_L(st[4])
+      elseif op == "loop" then strip_L(st[2])
+      elseif op == "call" or op == "tail" or op == "mcall" then
+        local callee = op == "call" and st[3] or (op == "mcall" and st[4] or st[2])
+        local args = op == "call" and st[4] or (op == "mcall" and st[5] or st[3])
+        local target = by_hname[callee]
+        if target and not target.needs_L and args[1] == "L" then table.remove(args, 1) end
+      end
+    end
+  end
+  for _, fn in ipairs(functions) do
+    if not fn.needs_L then table.remove(prog[fn.hname].params, 1) end
+    strip_L(prog[fn.hname].body)
+  end
   for _, n in ipairs(runtime) do order[#order + 1] = n end
 
-  prog.main = { params = { "n" }, body = {
+  local function builtin_closure(dst, fn_name, arity)
+    return {
+      { "alloc", dst, 2 }, { "store", dst, hir.TAG, FUNC },
+      { "fref", "_cf", fn_name }, { "store", dst, 0, "_cf" }, { "store", dst, 1, arity },
+    }
+  end
+  local main_body = {
     { "alloc", "nil", 1 }, { "store", "nil", hir.TAG, NIL },
     { "alloc", "false", 1 }, { "store", "false", hir.TAG, FALSE },
     { "alloc", "true", 1 }, { "store", "true", hir.TAG, TRUE },
+    { "tnew", "_G" },
     { "tnew", "L" },
     { "tset", "L", "nil", "nil" }, { "tset", "L", "false", "false" }, { "tset", "L", "true", "true" },
+    { "tset", "L", "_G", "_G" },
+    { "tnew", "_math" },
+    { "tset", "_math", "pi", alu.float(math.pi) },
+    { "tset", "_math", "huge", alu.float(math.huge) },
+  }
+  local function add_builtin(tbl, field_name, fn_name, arity)
+    for _, st in ipairs(builtin_closure("_fn", fn_name, arity)) do main_body[#main_body + 1] = st end
+    main_body[#main_body + 1] = { "tset", tbl, field_name, "_fn" }
+  end
+  add_builtin("_G", "setmetatable", "lua-setmetatable", 2)
+  add_builtin("_G", "getmetatable", "lua-getmetatable", 1)
+  add_builtin("_math", "sqrt", "lua-math-sqrt", 1)
+  add_builtin("_math", "abs", "lua-math-abs", 1)
+  add_builtin("_math", "floor", "lua-math-floor", 1)
+  add_builtin("_math", "ceil", "lua-math-ceil", 1)
+  main_body[#main_body + 1] = { "tset", "_G", "math", "_math" }
+  for _, st in ipairs {
     { "call", "f", chunk.hname, { "L", 0 } },
     { "tag", "c", "f" }, { "bin", "eq", "c", "c", FUNC },
     { "if", "c", {
@@ -903,7 +1165,8 @@ function lua.program(src)
         { "if", "c", { { "load", "code", "f", 0 }, { "calli", "r", "code", { "L", "f", "n" } }, { "ret", "r" } },
                      { { "halt", hir.ERR_TYPE } } } },
       { { "halt", hir.ERR_TYPE } } },
-  } }
+  } do main_body[#main_body + 1] = st end
+  prog.main = { params = { "n" }, body = main_body }
   return prog, order
 end
 

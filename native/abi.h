@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <immintrin.h>
 #if !defined(__linux__) || !defined(__x86_64__) || defined(__ILP32__)
 #error lassojit requires Linux x86-64 System V
 #endif
@@ -90,6 +91,27 @@ static inline AI int truth(Val x) {
 #error lassojit's handlers need Clang's preserve_none with 12 argument registers
 #endif
 #define VM_CC __attribute__((preserve_none))
+typedef double Vec4 __attribute__((vector_size(32)));
+typedef int64_t Vec4l __attribute__((vector_size(32)));
+static inline AI Vec4 mkvec4(double x) { return (Vec4){ x, 0.0, 0.0, 0.0 }; }
+static inline AI Vec4 mkscalar(double x) { Vec4 u; u[0] = x; return u; }
+static inline AI Vec4l v4_to_l4(Vec4 v) { Vec4l r; memcpy(&r, &v, 32); return r; }
+static inline AI Vec4  l4_to_v4(Vec4l v) { Vec4 r; memcpy(&r, &v, 32); return r; }
+static inline AI int v4i32_ok(Vec4 v) {
+    __m256i x = (__m256i)v4_to_l4(v);
+    __m256i s = _mm256_shuffle_epi32(_mm256_srai_epi32(x, 31), 0xa0);
+    __m256i d = _mm256_srli_epi64(_mm256_xor_si256(x, s), 32);
+    return _mm256_testz_si256(d, d);
+}
+static inline AI int v4i29_ok(Vec4 v) {
+    __m256i x = (__m256i)v4_to_l4(v);
+    __m256i s29 = _mm256_srai_epi32(x, 29);
+    __m256i s31 = _mm256_srai_epi32(x, 31);
+    __m256i d1 = _mm256_xor_si256(s29, s31);
+    __m256i d2 = _mm256_srli_epi64(_mm256_xor_si256(x, _mm256_shuffle_epi32(s29, 0xa0)), 32);
+    __m256i d = _mm256_or_si256(_mm256_slli_epi64(d1, 32), d2);
+    return _mm256_testz_si256(d, d);
+}
 
 typedef struct Slab Slab;
 typedef struct {
@@ -112,7 +134,7 @@ struct State {
     int audit;                               // mirror of heap.audit for fast sreset check
     Scope scope[2];                          // Goose-style destination scope stacks S0, S1
     Val r[NREGS], t[NTEMPS], out;
-    double f[NFREGS];                        // the float registers, across an exit (vm.lua: cells' homes)
+    Vec4 f[NFREGS];                          // 256-bit YMM registers (lane 0 = scalar double, lanes 0..3 = Vec4)
 };
 
 // A C function, called through the FFI. System V passes integers in rdi, rsi, ... and doubles in xmm0,
@@ -127,6 +149,6 @@ typedef float CFunF(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, ...);
 #define CARGS(i, d) i[0], i[1], i[2], i[3], i[4], i[5], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
 
 #define PARAMS Val *fp, Val r0, Val r1, Val r2, Val r3, Val r4, Val r5, Val r6, Val r7, Val t0, Val t1, Val t2, \
-    double f0, double f1, double f2, double f3, double f4, double f5, double f6, double f7
+    Vec4 f0, Vec4 f1, Vec4 f2, Vec4 f3, Vec4 f4, Vec4 f5, Vec4 f6, Vec4 f7
 #define ARGS fp, r0, r1, r2, r3, r4, r5, r6, r7, t0, t1, t2, f0, f1, f2, f3, f4, f5, f6, f7
 typedef VM_CC uintptr_t Handler(PARAMS);

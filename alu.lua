@@ -32,23 +32,29 @@ local floats = {}                                -- interned, by the double's by
 
 -- The FLOAT x.
 function alu.float(x)
-  if math.type(x) == "integer" then x = x + 0.0 end
+  if math.type and math.type(x) == "integer" then x = x + 0.0 end
   local key = alu.pack(x)
   local f = floats[key]
   if not f then f = { float = x }; floats[key] = f end
   return f
 end
 
+local tointeger = math.tointeger or function(n)
+  if type(n) == "number" and n == math.floor(n) and n > -9007199254740992 and n < 9007199254740992 then
+    return n
+  end
+end
+
 -- The number an integer is: an INT if it is one, else the nearest FLOAT.
 local function number(i)
   if i == 0 then return 0 end
-  if i >= -0x80000000 and i <= 0x7fffffff then return math.tointeger(i) end
+  if i >= -0x80000000 and i <= 0x7fffffff then return tointeger(i) end
   return alu.float(i + 0.0)
 end
 
 -- Return an integral Lua integer in signed 64-bit range, or nil.
 function alu.integer(n)
-  if type(n) == "number" then return math.tointeger(n) end
+  if type(n) == "number" then return tointeger(n) end
 end
 
 function alu.int(n) return number(alu.integer(n) or error("not an integer: " .. tostring(n))) end
@@ -60,8 +66,7 @@ function alu.kind(v)
 end
 function alu.is(v) return alu.kind(v) ~= nil end
 
--- An INT as a Lua integer, a number as a double.
-function alu.i64(v) return v end
+-- A number as a double.
 function alu.double(v)
   if type(v) == "table" then return v.float end
   return v + 0.0
@@ -75,7 +80,7 @@ end
 
 -- Exact text of a number, by kind: "12", "0x1.8p+1"; and back.
 function alu.lit(v)
-  if type(v) ~= "table" then return ("%d"):format(math.tointeger(v)) end
+  if type(v) ~= "table" then return ("%d"):format(tointeger(v)) end
   local x = v.float
   if x ~= x then return "nan" elseif x == math.huge then return "inf" elseif x == -math.huge then return "-inf" end
   return ("%a"):format(x)
